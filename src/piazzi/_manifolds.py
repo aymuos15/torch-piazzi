@@ -616,8 +616,17 @@ class Product(Manifold):
         return torch.cat([m.entry_scale(b).reshape(-1) for m, b in blocks]).reshape(x.shape)
 
 
+def scaled_manifold(manifold: Manifold | None, x_scale) -> Manifold | None:
+    """The manifold for ``x_scale=``: ``manifold`` (or plain vectors) with scaled tangent coordinates."""
+    return manifold if x_scale is None else Scaled(Euclidean() if manifold is None else manifold, x_scale)
+
+
 class Scaled(Manifold):
     """Another manifold with its tangent coordinates rescaled: ``plus(x, y) = manifold.plus(x, scale * y)``.
+
+    This is what the ``x_scale`` argument of :func:`piazzi.least_squares`, :func:`piazzi.lbfgs`,
+    :func:`piazzi.minimize` and :func:`piazzi.finite_difference` builds. Use the class itself to scale one factor of a
+    :class:`piazzi.Product`, or to build a system for a solver by hand.
 
     The solvers work in the tangent coordinates ``y``, and several of their ingredients depend on how
     those are scaled: the identity Hessian that L-BFGS starts from, the identity damping of

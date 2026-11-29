@@ -7,7 +7,7 @@ from collections.abc import Callable
 import torch
 
 from ._common import quiet_jvp_warnings, transfer
-from ._manifolds import Manifold
+from ._manifolds import Manifold, scaled_manifold
 
 __all__ = ["finite_difference"]
 
@@ -152,12 +152,12 @@ def _pinv(ctx):
 class FiniteDifference:
     """The callable returned by :func:`finite_difference`; ``n_evals`` counts calls of the wrapped function."""
 
-    def __init__(self, fun: Callable, eps: float | None, scheme: str, manifold: Manifold | None):
+    def __init__(self, fun: Callable, eps: float | None, scheme: str, manifold: Manifold | None, x_scale=None):
         if scheme not in _SCHEMES:
             raise ValueError(f"scheme must be one of {_SCHEMES}, got {scheme!r}")
         if eps is not None and not eps > 0:
             raise ValueError(f"eps must be positive, got {eps!r}")
-        self._state = _Counter(fun, eps, scheme, manifold)
+        self._state = _Counter(fun, eps, scheme, scaled_manifold(manifold, x_scale))
 
     @property
     def n_evals(self) -> int:
@@ -169,7 +169,12 @@ class FiniteDifference:
 
 
 def finite_difference(
-    fun: Callable, *, eps: float | None = None, scheme: str = "central", manifold: Manifold | None = None
+    fun: Callable,
+    *,
+    eps: float | None = None,
+    scheme: str = "central",
+    manifold: Manifold | None = None,
+    x_scale=None,
 ) -> Callable:
     """Make a black-box function look differentiable, so that any solver can use it.
 
@@ -216,6 +221,11 @@ def finite_difference(
             solver has just computed). Default: ``"central"``
         manifold (Manifold, optional): the :class:`piazzi.Manifold` that the solver is given,
             if any, as above. Default: ``None``
+        x_scale (float or Tensor, optional): the ``x_scale`` that the solver is given, if any (see
+            :func:`piazzi.least_squares`). The step is then ``eps`` in the scaled coordinates, that is
+            ``eps * x_scale`` in those of ``x`` (or of the manifold's tangent space), like the manifold's
+            steps above: not relative to ``abs(x)``. Pass it here as well as to the solver, as with
+            ``manifold``. Default: ``None``
 
     Returns:
         Callable: ``fd_fun(x) -> Tensor`` with the values of ``fun`` and finite-difference
@@ -235,4 +245,4 @@ def finite_difference(
         >>> fd_fun.n_evals > res.n_system  # every difference calls simulate
         True
     """
-    return FiniteDifference(fun, eps, scheme, manifold)
+    return FiniteDifference(fun, eps, scheme, manifold, x_scale)

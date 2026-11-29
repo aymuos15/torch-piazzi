@@ -38,6 +38,7 @@ def minimize(
     *,
     has_aux: bool = False,
     manifold: Manifold | None = None,
+    x_scale: Any = None,
     bounds: Any = None,
     callback: Callback | None = None,
     verbose: bool | int = False,
@@ -80,6 +81,10 @@ def minimize(
         manifold (Manifold, optional): keeps ``x`` on a manifold such as
             :class:`piazzi.SE3`; see :func:`piazzi.lbfgs`. Not supported with
             :class:`torch.optim.Optimizer` methods. Default: ``None``
+        x_scale (float or Tensor, optional): the characteristic size of each variable, as in
+            :func:`scipy.optimize.least_squares`; see :func:`piazzi.lbfgs`. Only ``method="lbfgs"`` supports it, and
+            it does not combine with ``bounds``; other methods and the ``torch.optim`` optimisers raise a
+            :class:`ValueError` (scale the variables in ``fun`` instead). Default: ``None``
         bounds (tuple or Tensor, optional): as in :func:`piazzi.lbfgs`: ``(lb, ub)``, an ``(n, 2)`` tensor or a
             :class:`scipy.optimize.Bounds`, to
             minimise subject to ``lb <= x <= ub``. Only ``method="lbfgs"`` supports it (L-BFGS-B, see
@@ -117,6 +122,8 @@ def minimize(
             raise ValueError("manifold= is not supported with torch.optim optimisers; use method='lbfgs'")
         if bounds is not None:
             raise ValueError("bounds= is not supported with torch.optim optimisers; use method='lbfgs'")
+        if x_scale is not None:
+            raise ValueError("x_scale= is not supported with torch.optim optimisers; use method='lbfgs'")
         return torch_optimizer(fun, x0, method, has_aux=has_aux, callback=callback, **(options or {}))
     if not isinstance(method, str):
         raise TypeError(
@@ -131,6 +138,10 @@ def minimize(
     if key not in MINIMIZE_METHODS:
         raise ValueError(f"method must be one of {sorted(MINIMIZE_METHODS)}, got {method!r}")
     extra: dict[str, Any] = {} if manifold is None else {"manifold": manifold}  # methods need not know manifolds
+    if x_scale is not None:
+        if key != "lbfgs":
+            raise ValueError(f"x_scale= is only supported with method='lbfgs', got {method!r}")
+        extra["x_scale"] = x_scale
     if bounds is not None:
         if key != "lbfgs":
             raise ValueError(f"bounds= is only supported with method='lbfgs', got {method!r}")

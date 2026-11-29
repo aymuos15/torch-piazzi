@@ -122,3 +122,93 @@ def test_finite_differences_step_in_the_scaled_coordinates():
     )
     assert res.converged
     assert torch.allclose(res.x, T_true, atol=1e-2)
+
+
+# --- x_scale= -----------------------------------------------------------------------------------
+
+
+def stretched_quadratic(x):
+    return 0.5 * (1e4 * x[0] ** 2 + x[1] ** 2)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_x_scale_fixes_the_conditioning_of_a_plain_vector_problem(dtype):
+    x0 = torch.tensor([1.0, 1.0], dtype=dtype)
+    options = {"max_iter": 200, "max_step": 1e3}  # max_step is measured in the scaled coordinates
+    plain = piazzi.minimize(stretched_quadratic, x0, "lbfgs", options=options)
+    scaled = piazzi.minimize(stretched_quadratic, x0, "lbfgs", x_scale=[0.01, 1.0], options=options)
+    assert scaled.converged and scaled.x.shape == x0.shape and scaled.x.dtype == dtype
+    assert scaled.x.abs().max().item() < 1e-3
+    assert scaled.n_fun_grad <= 0.5 * plain.n_fun_grad
+
+
+def test_x_scale_is_the_same_as_wrapping_the_manifold_for_lbfgs_and_least_squares():
+    cost, residual, _ = registration_problem(D)
+    x0 = torch.eye(4, dtype=D)
+    kw = {"max_iter": 500, "max_step": 1e3}
+    a = piazzi.minimize(cost, x0, "lbfgs", manifold=piazzi.SE3(), x_scale=SCALE6.to(D), options=kw)
+    b = piazzi.minimize(cost, x0, "lbfgs", manifold=piazzi.Scaled(piazzi.SE3(), SCALE6.to(D)), options=kw)
+    assert a.x.equal(b.x) and (a.n_fun_grad, a.n_fun, a.n_iter) == (b.n_fun_grad, b.n_fun, b.n_iter)
+    a = piazzi.least_squares(residual, x0, manifold=piazzi.SE3(), x_scale=SCALE6.to(D), max_step=1e3)
+    b = piazzi.least_squares(residual, x0, manifold=piazzi.Scaled(piazzi.SE3(), SCALE6.to(D)), max_step=1e3)
+    assert a.x.equal(b.x) and (a.n_system, a.n_fun, a.n_iter) == (b.n_system, b.n_fun, b.n_iter)
+
+
+@pytest.mark.parametrize("method", ["lm", "gn", "dogleg"])
+def test_least_squares_x_scale_solves_the_rescaled_problem(method):
+    t = torch.linspace(0, 1, 30, dtype=D)
+    y = 3.0 * torch.exp(-5.0 * t) + 40.0 * t
+
+    def model(p):
+        return p[0] * torch.exp(-p[1] * t) + p[2] * t - y
+
+    s = torch.tensor([1.0, 1.0, 100.0], dtype=D)
+    x0 = torch.tensor([1.0, 1.0, 10.0], dtype=D)
+    scaled = piazzi.least_squares(model, x0, method=method, x_scale=s, max_iter=200)
+    rescaled = piazzi.least_squares(lambda q: model(s * q), x0 / s, method=method, max_iter=200)
+    assert scaled.converged
+    assert torch.allclose(scaled.x, torch.tensor([3.0, 5.0, 40.0], dtype=D), atol=1e-5)
+    assert torch.allclose(scaled.x, s * rescaled.x, rtol=1e-8)
+    assert scaled.n_iter == rescaled.n_iter
+
+
+def test_callbacks_and_the_objective_see_x_in_its_own_units():
+    seen = []
+    res = piazzi.minimize(
+        lambda x: stretched_quadratic(x), torch.tensor([1.0, 1.0], dtype=D), "lbfgs", x_scale=[0.01, 1.0],
+        callback=lambda info: seen.append(info.x.clone()),
+    )  # fmt: skip
+    assert torch.equal(seen[-1], res.x)
+    assert seen[0].abs().max().item() <= 1.0  # the first step is of the size of x, not of y
+
+
+@pytest.mark.parametrize(
+    ("call", "match"),
+    [
+        (lambda: piazzi.least_squares(lambda x: x, torch.ones(2), method="trf", x_scale=2.0), "trf"),
+        (lambda: piazzi.lbfgs(lambda x: x.sum(), torch.ones(2), x_scale=2.0, bounds=(0.0, 3.0)), "bounds"),
+        (lambda: piazzi.minimize(lambda x: x.sum(), torch.ones(2), torch.optim.Adam, x_scale=2.0), "torch.optim"),
+        (lambda: piazzi.lbfgs(lambda x: x.sum(), torch.ones(2), x_scale=[1.0, 2.0, 3.0]), "3 entries"),
+        (lambda: piazzi.lbfgs(lambda x: x.sum(), torch.ones(2), x_scale=-1.0), "positive"),
+    ],
+    ids=["trf", "bounds", "torch.optim", "wrong-length", "negative"],
+)
+def test_x_scale_errors(call, match):
+    with pytest.raises(ValueError, match=match):
+        call()
+
+
+def test_finite_difference_takes_x_scale_like_a_scaled_manifold():
+    _, residual, _ = registration_problem(torch.float32)
+    M = piazzi.Scaled(piazzi.SE3(), SCALE6.to(torch.float32))
+    kw = {"max_step": 1e3, "max_iter": 100}
+    a = piazzi.least_squares(
+        piazzi.finite_difference(residual, manifold=piazzi.SE3(), x_scale=SCALE6),
+        torch.eye(4), manifold=piazzi.SE3(), x_scale=SCALE6, **kw,
+    )  # fmt: skip
+    b = piazzi.least_squares(piazzi.finite_difference(residual, manifold=M), torch.eye(4), manifold=M, **kw)
+    assert a.x.equal(b.x) and a.n_iter == b.n_iter
+    # a plain vector problem: the step is eps in the scaled coordinates, not relative to abs(x)
+    f = piazzi.finite_difference(lambda x: x**2, eps=1e-3, scheme="forward", x_scale=[10.0, 1.0])
+    J = torch.func.jacfwd(f)(torch.tensor([1.0, 1.0], dtype=D))
+    assert torch.allclose(J, torch.diag(torch.tensor([2.0, 2.0], dtype=D)), rtol=1e-2)

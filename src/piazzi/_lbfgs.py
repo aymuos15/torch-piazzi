@@ -26,7 +26,7 @@ from ._common import (
 )
 from ._lbfgsb import bounded_direction, parse_bounds, projected_gradient_norm
 from ._line_search import armijo_search, hager_zhang_search, wolfe_search
-from ._manifolds import Manifold
+from ._manifolds import Manifold, scaled_manifold
 from ._progress import with_progress
 
 __all__ = ["lbfgs"]
@@ -55,6 +55,7 @@ def lbfgs(
     *,
     has_aux: bool = False,
     manifold: Manifold | None = None,
+    x_scale: Any = None,
     bounds: Any = None,
     value_fun: Callable | None = None,
     max_iter: int = 100,
@@ -160,6 +161,15 @@ def lbfgs(
             coordinates without vector transport (as in Ceres Solver's line-search
             solver). ``max_step`` and ``step_tol`` apply to the tangent step.
             Default: ``None``
+        x_scale (float or Tensor, optional): the characteristic size of each variable, as in
+            :func:`scipy.optimize.least_squares`: the solver works in ``y = x / x_scale``, that is, ``x`` changes by
+            ``x_scale * y``. L-BFGS starts from an identity Hessian and measures ``max_step`` and ``step_tol`` in
+            the coordinates it works in, so variables of very different sizes or units (a translation in mm and a
+            rotation in radians) are best given a scale, the size of a unit change of each. A float, or a tensor
+            with one entry per variable (per tangent coordinate with a ``manifold``, for example 6 for
+            :class:`piazzi.SE3`), positive and finite. The result, the callbacks and ``fun`` see ``x`` itself.
+            Equivalent to wrapping the manifold in :class:`piazzi.Scaled`. Does not combine with ``bounds``.
+            Default: ``None``
         bounds (tuple or Tensor, optional): the box ``lb <= x <= ub`` to minimise in, with L-BFGS-B (see above):
             a ``(lb, ub)`` pair, each a float or a tensor of the shape of ``x0`` (``-inf`` / ``inf`` for
             none), an ``(n, 2)`` tensor of ``(min, max)`` rows, or an object with ``lb`` and ``ub``
@@ -263,6 +273,9 @@ def lbfgs(
     check_tolerances(ftol, gtol, xtol)
     callback = with_progress(callback, verbose)
     x, shape = check_x0(x0)
+    if x_scale is not None and bounds is not None:
+        raise ValueError("x_scale does not combine with bounds")
+    manifold = scaled_manifold(manifold, x_scale)
     bounded = bounds is not None
     lb = ub = lb_h = ub_h = torch.empty(0)  # unused without bounds
     if bounded:
