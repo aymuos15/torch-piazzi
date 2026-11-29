@@ -1,0 +1,75 @@
+"""Non-regression test on the NIST StRD benchmark, for every piazzi solver (slow: not run by default).
+
+Run it with ``uv run pytest -m slow tests/test_nist_benchmark.py`` whenever a change could affect how a
+solver behaves (iteration logic, damping, trust regions, line searches, linear solvers, tolerances,
+stopping rules, the finite-difference or Jacobian code) and when a solver is added: see AGENTS.md.
+
+Each (solver, problem, start) run is compared with ``tests/nist_baseline.json``:
+
+- a run that reached 5 correct digits must not lose more than one digit (platforms differ in rounding), so it
+  stays solved unless it was close to the threshold;
+- it must not need many more evaluations (25 % and a few more): evaluations are what piazzi saves;
+- a run that did not solve the problem must not newly claim ``converged=True``.
+
+Improvements pass. After a confirmed improvement, regenerate the baseline (``uv run python scripts/nist_baseline.py``)
+to keep it: see AGENTS.md.
+The problems, the scoring and the solver settings come from the tagged cells of
+``notebooks/nist_strd.ipynb`` (see ``nist_benchmark.py``).
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+from nist_benchmark import Benchmark, key, read_baseline
+
+pytestmark = pytest.mark.slow
+
+BASELINE = read_baseline()
+DIGITS_SLACK = 1.0  # digits a solved run may lose, for platform differences in rounding
+EVALS_SLACK = 1.25, 5  # a solved run may use this factor of its baseline evaluations, plus this many
+
+
+@pytest.fixture(scope="module")
+def bench():
+    default_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)  # the notebook runs in float64
+    try:
+        try:
+            yield Benchmark()
+        except (OSError, ValueError) as err:  # the NIST files are downloaded the first time (or are not NIST files)
+            pytest.skip(f"NIST data is not available: {err}")
+    finally:
+        torch.set_default_dtype(default_dtype)
+
+
+def test_baseline_covers_the_notebook(bench):
+    """Adding a solver or a problem to the notebook needs a regenerated baseline."""
+    expected = {key(s, p, st) for s in bench.solvers for p in bench.problems for st in (0, 1)}
+    assert expected == set(BASELINE), (
+        "tests/nist_baseline.json is out of date: run uv run python scripts/nist_baseline.py. "
+        f"Missing: {sorted(expected - set(BASELINE))[:5]}; stale: {sorted(set(BASELINE) - expected)[:5]}"
+    )
+
+
+@pytest.mark.parametrize("run_key", sorted(BASELINE))
+def test_no_regression(bench, run_key):
+    solver, problem, start = run_key.split("|")
+    if solver.startswith("torchmin"):
+        pytest.importorskip("torchmin")
+    before = BASELINE[run_key]
+    after = bench.run(solver, problem, int(start) - 1)
+    solved = bench.solved
+    if before["lre"] >= solved:
+        # No separate "still solved" test: a run just above the threshold may lose a digit on another platform.
+        assert after["lre"] >= before["lre"] - DIGITS_SLACK, (
+            f"{run_key} lost digits or is no longer solved: {before} -> {after}"
+        )
+        factor, extra = EVALS_SLACK
+        assert after["evals"] <= factor * before["evals"] + extra, (
+            f"{run_key} needs more evaluations: {before} -> {after}"
+        )
+    else:
+        known_plateau = before["converged"]  # it already claimed convergence on a wrong answer
+        new_claim = after["converged"] and after["lre"] < solved and not known_plateau
+        assert not new_claim, f"{run_key} now reports converged=True on a wrong answer: {before} -> {after}"

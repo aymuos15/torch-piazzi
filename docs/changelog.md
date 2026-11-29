@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- New example notebook, `notebooks/nist_strd.ipynb`: the 27 NIST StRD nonlinear regression problems, scored by correct digits, with `lm`, `gn`, `dogleg` and `trf` compared with SciPy, Ceres Solver 2.2.0 and the generic solvers of `piazzi.minimize`. A slow test (`pytest -m slow tests/test_nist_benchmark.py`, not run by default) checks every piazzi solver on the benchmark against a stored baseline.
 - `varpro_residual` and `correlation_residual` (#46): differentiable residuals that eliminate linear parameters, for use with `least_squares`. `varpro_residual(Phi, y)` is variable projection (Golub and Pereyra), with the full or Kaufman Jacobian, weights and batched blocks, and returns the coefficients for `has_aux=True`. `correlation_residual(f, g)` maximises the weighted correlation coefficient of two signals that may both depend on the parameters, or by default its absolute value, whose residual is a better Gauss-Newton model far from the solution. A new notebook, *Variable projection*, compares them with the joint fit.
 - `least_squares` raises a `TypeError` that suggests `has_aux=True` when the residual function returns a tuple, and a `ValueError` when it returns anything but a pair (tuple or list) with `has_aux=True`.
 - `piazzi.scipy.least_squares` gains `has_aux`, as in `least_squares`: `aux` comes from SciPy's last evaluation at the final point (with one more evaluation if SciPy did not end there), and reaches the callback when SciPy's last evaluation was at the iterate.
