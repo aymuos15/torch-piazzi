@@ -8,13 +8,10 @@ dist/
 .ipynb_checkpoints/
 .DS_Store
 src/piazzi/_version.py
-# Data downloaded by the notebooks
-notebooks/*.bz2
 # Copied from notebooks/ by docs/conf.py at build time
 docs/examples/*.ipynb
 docs/_build/
 docs/jupyter_execute/
-notebooks/nist/
 # Local scratch space: git worktrees, clones and other throwaway checkouts (see AGENTS.md)
 local_sandbox/
 # Data downloaded by notebooks, tests and scripts (the `data/downloads/` folder under `data/`)
