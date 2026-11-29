@@ -1,4 +1,4 @@
-"""Levenberg-Marquardt from a far start on NIST MGH17 (Osborne 1), a regression test for #54.
+"""Levenberg-Marquardt from far starts on NIST MGH17 (Osborne 1) and MGH10 (Meyer), regression tests for #54.
 
 The data are NIST StRD's MGH17 (public domain, https://www.itl.nist.gov/div898/strd/nls/data/mgh17.shtml); the
 model is ``y = b1 + b2 exp(-b4 x) + b3 exp(-b5 x)``. NIST's start 1 is far from the minimum: with a damping scaled
@@ -142,3 +142,39 @@ def test_lm_marquardt_scales_by_the_largest_curvature_seen():
     # damping = lam * (the largest diag(H) seen so far): the ratio between coordinates follows the running maxima.
     largest = torch.cummax(curvature, dim=0).values
     assert torch.allclose(damping[:, 1] / damping[:, 0], largest[:, 1] / largest[:, 0], rtol=1e-9)
+
+
+# NIST StRD MGH10 (public domain, https://www.itl.nist.gov/div898/strd/nls/data/mgh10.shtml): y = b1 exp(b2 / (x + b3)).
+X10 = torch.tensor([50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100, 105, 110, 115, 120, 125], dtype=torch.float64)
+Y10 = torch.tensor(
+    [34780, 28610, 23650, 19630, 16370, 13720, 11540, 9744, 8261, 7030, 6005, 5147, 4427, 3820, 3307, 2872],
+    dtype=torch.float64,
+)
+CERTIFIED_10 = torch.tensor([5.6096364710e-03, 6.1813463463e03, 3.4522363462e02], dtype=torch.float64)
+START_1_MGH10 = torch.tensor([2.0, 4.0e5, 2.5e4], dtype=torch.float64)
+
+
+def residuals_10(b):
+    return b[0] * torch.exp(b[1] / (X10 + b[2])) - Y10
+
+
+def test_lm_with_a_tiny_initial_damping_solves_mgh10_from_the_far_start():
+    """A tiny ``tau`` starts from an almost undamped trial and raises the damping until a trial is accepted.
+
+    The default ``tau`` accepts a short first step and runs into a valley where b1 -> 0, creeping until the iteration
+    limit; the first accepted step of the undamped start is longer and leads to the minimum.
+    """
+    res = piazzi.least_squares(
+        residuals_10,
+        START_1_MGH10,
+        method="lm",
+        damping="marquardt",
+        tau=1e-14,
+        max_step=float("inf"),
+        max_iter=2000,
+        step_tol=1e-8,
+        ftol=1e-14,
+    )
+    assert res.fun.item() == pytest.approx(0.5 * 87.945855171, rel=1e-6), res.message
+    digits = -torch.log10(((res.x - CERTIFIED_10).abs() / CERTIFIED_10.abs()).max()).item()
+    assert digits > 5

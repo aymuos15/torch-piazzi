@@ -154,7 +154,13 @@ def gauss_newton(
         gn_ridge (float, optional): ridge added to ``H`` for ``method="gn"``, relative to
             ``mean(diag H)`` (or to ``D`` with ``damping="marquardt"``). Default: ``1e-6``
         tau (float, optional): initial Levenberg-Marquardt damping, relative to
-            ``max(diag H)`` (or to ``D`` with ``damping="marquardt"``). Default: ``1e-3``
+            ``max(diag H)`` (or to ``D`` with ``damping="marquardt"``). A tiny value such as ``1e-14``
+            starts from an almost undamped Gauss-Newton trial and raises the damping, through rejected
+            trials, until one is accepted: the first step is then a long one that still decreases the
+            loss, which gets some far starts out of a valley that the default ends in (NIST's MGH10),
+            at the price of several rejected, value-only trials in the first iteration (and of up to
+            twice the evaluations on easy problems). The path depends on ``tau`` abruptly on such
+            problems. Default: ``1e-3``
         max_rejections (int, optional): stop after this many rejected Levenberg-Marquardt
             steps in a row. Default: ``20``
         damping (str, optional): ``"identity"`` (``D = I``) or ``"marquardt"``
