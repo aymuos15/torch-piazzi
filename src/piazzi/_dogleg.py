@@ -323,12 +323,12 @@ def dogleg(
         with torch.no_grad():
             out = system(xv.reshape(shape))
         counts["sys"] += 1
-        # from_system_output copies: a system may write into the same output buffers at every call, and
+        # _from_system_output copies: a system may write into the same output buffers at every call, and
         # the solver keeps g and H of the current point while it evaluates trial points.
-        m = LocalQuadraticModel.from_system_output(out, has_aux)
+        m = LocalQuadraticModel._from_system_output(out, has_aux)
         # On the solve device, in the solve dtype, at once: the copy on the objective's side is not kept
         # (when nothing needs casting, ``to`` shares the tensors, so there is a single copy of H).
-        return m.loss, m.aux, m.to(solve_device, solve_dtype)
+        return m.loss, m.aux, m._to(solve_device, solve_dtype)
 
     def eval_value(xv):
         with torch.no_grad():
@@ -351,7 +351,7 @@ def dogleg(
         return -(torch.dot(gc, d) + 0.5 * torch.dot(d, matvec(Hc, d))).item()
 
     def solve(mc, ridge):
-        return mc.solve(ridge, linear_solver)
+        return mc._solve(ridge, linear_solver)
 
     def result(n_iter, converged, message):
         return OptimizeResult(

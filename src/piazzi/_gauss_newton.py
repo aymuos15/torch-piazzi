@@ -227,12 +227,12 @@ def gauss_newton(
         with torch.no_grad():
             out = system(xv.reshape(shape))
         counts["sys"] += 1
-        # from_system_output copies: a system may write into the same output buffers at every call, and
+        # _from_system_output copies: a system may write into the same output buffers at every call, and
         # the solver keeps g and H of the current point while it evaluates trial points.
-        m = LocalQuadraticModel.from_system_output(out, has_aux)
+        m = LocalQuadraticModel._from_system_output(out, has_aux)
         # On the solve device, in the solve dtype, at once: the copy on the objective's side is not kept
         # (when nothing needs casting, ``to`` shares the tensors, so there is a single copy of H).
-        return m.loss, m.aux, m.to(solve_device, solve_dtype)
+        return m.loss, m.aux, m._to(solve_device, solve_dtype)
 
     def eval_value(xv):
         with torch.no_grad():
@@ -316,7 +316,7 @@ def gauss_newton(
         return d is not None and unmoved(manifold, x, retract(manifold, x, transfer(d, x.device, x.dtype)))
 
     def solve(mc, lam, current=False):
-        d = mc.solve(damping_vector(mc.H, lam, current), linear_solver)
+        d = mc._solve(damping_vector(mc.H, lam, current), linear_solver)
         return d * min(1.0, max_step / max(d.abs().max().item(), 1e-12))
 
     def result(n_iter, converged, message):

@@ -30,7 +30,8 @@ class LocalQuadraticModel:
 
     The model only holds data: damping, line searches and trust regions belong to the solver. It
     offers what a solver needs from the curvature without caring whether ``H`` is dense or sparse:
-    :meth:`diag`, :meth:`matvec`, :meth:`is_finite` and :meth:`to`.
+    :meth:`diag` and :meth:`matvec`; the solvers also use private helpers that move the model to the solve
+    device and dtype, check it for non-finite values and solve the damped system.
 
     Attributes:
         loss (Tensor): the loss at the point (a scalar tensor).
@@ -66,7 +67,7 @@ class LocalQuadraticModel:
         return cls(loss.detach(), g.detach().reshape(-1).clone(), H.detach().clone(), detach_tree(aux))
 
     @classmethod
-    def from_system_output(cls, out: Any, has_aux: bool) -> LocalQuadraticModel:
+    def _from_system_output(cls, out: Any, has_aux: bool) -> LocalQuadraticModel:
         """Convert what a ``system`` returned: a model, which is kept as it is, or a tuple, which is copied.
 
         A returned model owns its tensors (see the class docstring): only detached views are taken, no
@@ -81,7 +82,7 @@ class LocalQuadraticModel:
             (loss, g, H), aux = out, None
         return cls.from_normal(loss, g, H, aux)
 
-    def to(self, device: str | torch.device, dtype: torch.dtype) -> LocalQuadraticModel:
+    def _to(self, device: str | torch.device, dtype: torch.dtype) -> LocalQuadraticModel:
         """The model on ``device`` in ``dtype`` (``g`` and ``H``; ``loss`` and ``aux`` stay where they are).
 
         Casts on the side that supports the wider dtype, so that nothing is ever created in float64
@@ -91,7 +92,7 @@ class LocalQuadraticModel:
             self.loss, transfer(self.g, device, dtype), transfer(self.H, device, dtype), self.aux
         )
 
-    def is_finite(self) -> bool:
+    def _is_finite(self) -> bool:
         """Whether every entry of ``g`` and ``H`` is finite (for a sparse ``H``, every stored value)."""
         return all_finite(self.g) and all_finite(self.H)
 
@@ -104,7 +105,7 @@ class LocalQuadraticModel:
         return matvec(self.H, v)
 
     @property
-    def is_sparse(self) -> bool:
+    def _is_sparse(self) -> bool:
         """Whether ``H`` has a sparse layout."""
         return is_sparse(self.H)
 
@@ -113,7 +114,7 @@ class LocalQuadraticModel:
         """The set of what this model gives a linear solver. It holds ``"H"``, the curvature matrix, dense or sparse."""
         return frozenset({"H"})
 
-    def solve(self, damping: torch.Tensor, linear_solver: LinearSolver | None = None) -> torch.Tensor:
+    def _solve(self, damping: torch.Tensor, linear_solver: LinearSolver | None = None) -> torch.Tensor:
         """The step ``d`` that solves ``(H + diag(damping)) d = -g``.
 
         The model chooses the algorithm unless ``linear_solver`` prescribes one: CG
@@ -135,7 +136,7 @@ class LocalQuadraticModel:
         Returns:
             Tensor: the step, of shape ``(n,)``.
         """
-        solver = linear_solver if linear_solver is not None else _default_solver(self.is_sparse)
+        solver = linear_solver if linear_solver is not None else _default_solver(self._is_sparse)
         missing = frozenset(getattr(solver, "requires", ())) - self.capabilities
         if missing:
             raise ValueError(

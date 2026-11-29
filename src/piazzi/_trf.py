@@ -363,12 +363,12 @@ def trf(
         with torch.no_grad():
             out = system(xv.reshape(shape))
         counts["sys"] += 1
-        # from_system_output copies: a system may write into the same output buffers at every call, and
+        # _from_system_output copies: a system may write into the same output buffers at every call, and
         # the solver keeps g and H of the current point while it evaluates trial points.
-        m = LocalQuadraticModel.from_system_output(out, has_aux)
+        m = LocalQuadraticModel._from_system_output(out, has_aux)
         # On the solve device, in the solve dtype, at once: the copy on the objective's side is not kept
         # (when nothing needs casting, ``to`` shares the tensors, so there is a single copy of H).
-        return m.loss, m.aux, m.to(solve_device, solve_dtype)
+        return m.loss, m.aux, m._to(solve_device, solve_dtype)
 
     def eval_value(xv):
         with torch.no_grad():
@@ -388,7 +388,7 @@ def trf(
         return pred <= noise(f_val) and math.isfinite(f_new) and f_new <= f_val + noise(f_val)
 
     def solve(mc, ridge):
-        return mc.solve(ridge, linear_solver)
+        return mc._solve(ridge, linear_solver)
 
     def result(n_iter, converged, message):
         return OptimizeResult(
@@ -552,7 +552,7 @@ def trf(
     if mc.g.numel() == 0:
         return result(0, True, "no free parameters")
     gc, Hc = mc.g, mc.H
-    if tr_solver == "exact" and mc.is_sparse:  # the layout is only known once the system has been evaluated
+    if tr_solver == "exact" and mc._is_sparse:  # the layout is only known once the system has been evaluated
         raise ValueError("tr_solver='exact' needs a dense H; use tr_solver='subspace' for a sparse one")
     radius = initial_radius if initial_radius is not None else _default_radius(host(x), gc, Hc, lb_h, ub_h, damping)
     radius0 = radius

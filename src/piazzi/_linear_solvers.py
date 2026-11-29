@@ -3,10 +3,10 @@
 ``H`` is a dense tensor or a sparse COO/CSR tensor and ``damping`` a vector (n,) added to
 its diagonal (``lam`` everywhere for identity damping, ``lam * diag(H)`` for Marquardt
 damping). A solver is any callable ``solver(model, damping) -> d`` on a
-:class:`~piazzi.LocalQuadraticModel`, whose :meth:`~piazzi.LocalQuadraticModel.solve` picks
+:class:`~piazzi.LocalQuadraticModel`, which the solvers call to pick
 :func:`dense_solver` for a dense ``H`` and :func:`cg_solver` for a sparse one, unless
 ``linear_solver`` says otherwise. A solver may set a ``requires`` attribute, a set of the
-:attr:`~piazzi.LocalQuadraticModel.capabilities` it needs, which ``solve`` checks.
+:attr:`~piazzi.LocalQuadraticModel.capabilities` it needs, which the model checks before the solver runs.
 """
 
 from __future__ import annotations
