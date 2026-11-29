@@ -356,3 +356,92 @@ def test_varpro_gradient_is_exact_for_kaufman_too(weights):
     expected = -torch.einsum("nkp,k,n->p", dPhi, c, sw * r)
     torch.testing.assert_close(grads[0], expected)
     torch.testing.assert_close(grads[1], expected)
+
+
+# -- review fixes ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("weights", [torch.tensor([[2.0], [3.0]], dtype=F64), torch.tensor(4.0, dtype=F64)])
+def test_correlation_uniform_broadcast_weights_change_nothing(weights):
+    # Regression: the weighted mean divided by weights.sum(-1) before broadcasting, so a weight per
+    # block (B, 1) or a scalar summed one entry instead of N.
+    f = torch.stack([bump(torch.tensor([0.3, 1.2], dtype=F64)), bump(torch.tensor([0.0, 0.5], dtype=F64))])
+    g = torch.stack([X**2, torch.sin(X)])
+    for absolute in (True, False):
+        torch.testing.assert_close(
+            piazzi.correlation_residual(f, g, weights=weights, absolute=absolute),
+            piazzi.correlation_residual(f, g, absolute=absolute),
+        )
+
+
+def test_integer_and_boolean_weights_use_the_dtype_of_the_data():
+    y = noisy_data()
+    Phi = basis(torch.tensor([0.4, 2.0], dtype=F64))
+    w_int = torch.tensor([1, 2] * 30)
+    r, c = piazzi.varpro_residual(Phi, y, weights=w_int)
+    r_ref, c_ref = piazzi.varpro_residual(Phi, y, weights=w_int.to(F64))
+    assert r.dtype == F64
+    torch.testing.assert_close(r, r_ref, atol=0, rtol=0)
+    torch.testing.assert_close(c, c_ref, atol=0, rtol=0)
+    mask = T < 4.0
+    f, g = bump(torch.tensor([0.3, 1.2], dtype=F64), T), T**2
+    torch.testing.assert_close(
+        piazzi.correlation_residual(f, g, weights=mask), piazzi.correlation_residual(f, g, weights=mask.to(F64))
+    )
+
+
+def test_negative_weights_raise():
+    y = noisy_data()
+    w = WEIGHTS.clone()
+    w[3] = -1.0
+    with pytest.raises(ValueError, match="non-negative"):
+        piazzi.varpro_residual(basis(RATES), y, weights=w)
+    with pytest.raises(ValueError, match="non-negative"):
+        piazzi.correlation_residual(T, y, weights=w)
+
+
+@pytest.mark.parametrize("jac", ["full", "kaufman"])
+def test_varpro_rank_deficient_basis_gives_nan(jac):
+    # Regression: QR without pivoting returned a finite residual, projected off an arbitrary extra
+    # direction, with a cost below the true one, which a solver could accept.
+    y = noisy_data()
+    r, c = piazzi.varpro_residual(basis(torch.tensor([1.0, 1.0], dtype=F64)), y, jacobian=jac)
+    assert torch.isnan(r).all() and torch.isnan(c).all()
+    # A basis whose columns are merely close is fine.
+    r, c = piazzi.varpro_residual(basis(torch.tensor([1.0, 1.0001], dtype=F64)), y, jacobian=jac)
+    assert torch.isfinite(r).all() and torch.isfinite(c).all()
+    # Only the deficient block of a batch is NaN.
+    Phi = torch.stack([basis(torch.tensor([1.0, 1.0], dtype=F64)), basis(RATES)])
+    r, c = piazzi.varpro_residual(Phi, torch.stack([y, y]), jacobian=jac)
+    assert torch.isnan(r[0]).all() and torch.isfinite(r[1]).all() and torch.isfinite(c[1]).all()
+    res = piazzi.least_squares(
+        lambda x: piazzi.varpro_residual(basis(x), y, jacobian=jac), torch.tensor([1.0, 1.0], dtype=F64), has_aux=True
+    )
+    assert not res.converged
+
+
+def test_least_squares_accepts_a_list_with_has_aux():
+    y = noisy_data()
+    res = piazzi.least_squares(
+        lambda x: list(piazzi.varpro_residual(basis(x), y)), torch.tensor([0.4, 2.5], dtype=F64), has_aux=True
+    )
+    assert res.converged
+    torch.testing.assert_close(res.aux, piazzi.varpro_residual(basis(res.x), y)[1])
+
+
+def test_scipy_least_squares_with_varpro_and_has_aux():
+    pzs = pytest.importorskip("piazzi.scipy")
+    y = noisy_data()
+    x0 = torch.tensor([0.4, 2.5], dtype=F64)
+
+    def fun(x):
+        return piazzi.varpro_residual(basis(x), y)
+
+    infos = []
+    res = pzs.least_squares(fun, x0, has_aux=True, callback=infos.append)
+    ref = piazzi.least_squares(fun, x0, has_aux=True)
+    torch.testing.assert_close(res.x, ref.x, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(res.aux, piazzi.varpro_residual(basis(res.x), y)[1])
+    assert any(info.aux is not None for info in infos)
+    with pytest.raises(TypeError, match="has_aux=True"):
+        pzs.least_squares(fun, x0)

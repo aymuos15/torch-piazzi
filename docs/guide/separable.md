@@ -16,15 +16,15 @@ res = piazzi.least_squares(residuals, torch.tensor([0.1, 1.0]), has_aux=True)
 rates, coefficients = res.x, res.aux
 ```
 
-Forgetting `has_aux=True` raises a {class}`TypeError` that says so.
+Forgetting `has_aux=True` raises a {class}`TypeError` that says so. {func}`piazzi.scipy.least_squares` takes `has_aux` too.
 
 It is a differentiable tensor function, not a solver, so everything else is unchanged: the Jacobian comes from autodiff through the projection, value-only evaluations (rejected steps) skip the Jacobian, and methods, robust losses, manifolds and callbacks work as usual. It adds a QR factorisation of the `(N, k)` basis to each evaluation, which is negligible next to an expensive model.
 
 - **Jacobian.** `jacobian="full"` (the default) differentiates through the QR factorisation, which gives the exact Jacobian of Golub and Pereyra. `jacobian="kaufman"` gives Kaufman's approximation $-P^\perp (\partial\Phi)\, c$, which drops a term proportional to the residual. The two agree when the fit is exact, and the residuals and coefficients are the same for both. In the {doc}`notebook <../examples/variable_projection>`, the full Jacobian converges from slightly more starts, in slightly fewer iterations.
 - **Other solvers.** The reduced cost $\tfrac12 \lVert r \rVert^2$ is an ordinary function of $\theta$, so {func}`piazzi.minimize` (L-BFGS) can minimise it too. Its gradient is $-(\partial\Phi\, c)^\top r$: since the cost is minimal in $c$, its derivative is that at fixed $c$. Both Jacobian options give this exact gradient and differ only in the Gauss-Newton curvature $J^\top J$, so `jacobian` matters only for {func}`piazzi.least_squares`.
-- **Weights.** `weights` (non-negative, of shape `(N,)`) weigh the squared residuals, and the residual is $W^{1/2}(y - \Phi c)$. A weight may depend on $\theta$, such as a mask of the region where two signals overlap: where it is zero, the residual and its derivative are zero.
+- **Weights.** `weights` (non-negative, of shape `(N,)`, cast to the dtype of `Phi`, so a boolean mask works) weigh the squared residuals, and the residual is $W^{1/2}(y - \Phi c)$. A weight may depend on $\theta$, such as a mask of the region where two signals overlap: where it is zero, the residual and its derivative are zero. A negative weight raises a {class}`ValueError`.
 - **Blocks.** Leading dimensions are batch dimensions with their own coefficients: `Phi` of shape `(B, N, k)` and `y` of shape `(B, N)` fit `B` independent blocks.
-- **Rank.** The basis needs full column rank (at least `k` rows with a positive weight, independent columns). A rank-deficient basis gives non-finite coefficients; at such a point, the solver rejects the step.
+- **Rank.** The basis needs full column rank (at least `k` rows with a positive weight, independent columns). Where the basis is rank-deficient to working precision (two equal rates, say), the coefficients are not determined, and `r` and `c` are NaN, so the solver rejects that trial point. Without this check, QR would return a finite residual projected off an arbitrary extra direction, with a cost below the true one.
 
 ## Correlation
 
@@ -35,7 +35,7 @@ When the linear parameters are a gain and an offset, $g \approx a f + b$, the fi
 | `absolute=True` (default) | $v - \rho\, u$ | $\tfrac12 (1 - \rho^2)$ | $\lvert\rho\rvert$ |
 | `absolute=False` | $u - v$ | $1 - \rho$ | $\rho$ |
 
-Here $u$ and $v$ are `f` and `g`, centred and normalised with the weights. With `g` fixed, `absolute=True` is VarPro with the basis $[f,\ 1]$ divided by a constant, so it takes the same steps. `absolute=False` keeps the sign of the correlation, which matters when a negatively correlated alignment is wrong rather than inverted. Its cost is a poorer Gauss-Newton model far from the solution, and in the notebook it took up to twice as many iterations from far-off starts. Recover the gain and offset afterwards with one call of {func}`piazzi.varpro_residual` at the solution.
+Here $u$ and $v$ are `f` and `g`, centred and normalised with the weights. With `g` fixed, `absolute=True` is VarPro with the basis $[f,\ 1]$ divided by a constant, so it takes the same steps. `absolute=False` keeps the sign of the correlation, which matters when a negatively correlated alignment is wrong rather than inverted. Its cost is a poorer Gauss-Newton model far from the solution, and in the notebook it needed more than twice as many evaluations from some far-off starts, and ran out of iterations from two. Recover the gain and offset afterwards with one call of {func}`piazzi.varpro_residual` at the solution.
 
 ## Gauge directions
 

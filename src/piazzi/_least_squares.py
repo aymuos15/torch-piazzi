@@ -21,7 +21,7 @@ __all__ = ["least_squares", "least_squares_system"]
 def _residuals(out, has_aux: bool) -> torch.Tensor:
     """The residual tensor of ``fun``'s output, with a clear error for a forgotten ``has_aux``."""
     if has_aux:
-        if not isinstance(out, tuple) or len(out) != 2:
+        if not isinstance(out, (tuple, list)) or len(out) != 2:
             raise ValueError("with has_aux=True the residual function must return (residuals, aux)")
         out = out[0]
     elif not isinstance(out, torch.Tensor):

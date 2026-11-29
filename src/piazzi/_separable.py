@@ -12,6 +12,22 @@ import torch
 __all__ = ["correlation_residual", "varpro_residual"]
 
 
+def _check_weights(weights: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
+    """``weights`` in the dtype of ``like`` (an integer or boolean mask included), checked to be non-negative.
+
+    The check needs a concrete value, which a weight that depends on the parameters lacks inside
+    :func:`torch.func.jacfwd` (it is batched over the tangent directions); there it is skipped.
+    """
+    weights = weights.to(like.dtype)
+    try:
+        negative = bool((weights < 0).any())
+    except RuntimeError:  # data-dependent control flow on a batched tensor, under torch.func transforms
+        negative = False
+    if negative:
+        raise ValueError("weights must be non-negative")
+    return weights
+
+
 def _sqrt_weights(weights: torch.Tensor) -> torch.Tensor:
     """``sqrt(weights)``, with a zero derivative where a weight is zero.
 
@@ -21,6 +37,19 @@ def _sqrt_weights(weights: torch.Tensor) -> torch.Tensor:
     """
     positive = weights > 0
     return torch.where(positive, torch.where(positive, weights, 1).sqrt(), 0)
+
+
+def _rank_deficient(R: torch.Tensor, n_rows: int) -> torch.Tensor:
+    """Whether the triangular factor ``R`` of shape ``(..., k, k)`` is singular to working precision.
+
+    Returns a boolean tensor of shape ``(..., 1)``. Without pivoting, QR of a rank-deficient
+    matrix still returns an orthonormal ``Q``, whose extra columns span arbitrary directions, so
+    the projected residual would be finite but wrong. The test is
+    ``min |R_ii| <= eps * N * max |R_ii|``, as for the numerical rank in LAPACK's ``gelsy``.
+    """
+    d = torch.diagonal(R.detach(), dim1=-2, dim2=-1).abs()
+    tol = torch.finfo(R.dtype).eps * n_rows * d.amax(-1, keepdim=True)
+    return d.amin(-1, keepdim=True) <= tol
 
 
 def varpro_residual(
@@ -43,10 +72,12 @@ def varpro_residual(
     :func:`piazzi.least_squares`, and ``result.aux`` holds the coefficients at the solution.
 
     The projection uses a QR factorisation of ``W^(1/2) Phi``, which needs full column rank
-    (at least ``k`` rows with a positive weight, and independent columns); a rank-deficient
-    ``Phi`` gives non-finite coefficients. Leading dimensions are batch dimensions, each with
-    its own coefficients: ``Phi`` of shape ``(B, N, k)`` and ``y`` of shape ``(B, N)`` fit
-    ``B`` independent blocks.
+    (at least ``k`` rows with a positive weight, and independent columns). Where it is
+    rank-deficient to working precision (``min |R_ii| <= eps * N * max |R_ii|`` for the
+    triangular factor ``R``), the coefficients are not determined and ``r`` and ``c`` are NaN, so
+    a solver rejects such a trial point (and stops if it is the starting point). Leading
+    dimensions are batch dimensions, each with its own coefficients: ``Phi`` of shape
+    ``(B, N, k)`` and ``y`` of shape ``(B, N)`` fit ``B`` independent blocks.
 
     The Jacobian of ``r`` with respect to ``theta`` comes from autodiff, in forward or reverse
     mode, through ``Phi`` (and ``y`` or ``weights`` if they depend on ``theta`` too):
@@ -75,9 +106,11 @@ def varpro_residual(
 
     Keyword Args:
         weights (Tensor, optional): non-negative weights of the squared residuals, of shape
-            ``(..., N)`` or broadcastable to it. Where a weight is zero, its residual is zero
-            and so is its derivative, so a mask may depend on ``theta``. ``None`` weighs every
-            residual by 1. Default: ``None``
+            ``(..., N)`` or broadcastable to it, cast to the dtype of ``Phi`` (an integer or
+            boolean mask works). Where a weight is zero, its residual is zero and so is its
+            derivative, so a mask may depend on ``theta``. A negative weight raises a
+            :class:`ValueError`, except inside :func:`torch.func.jacfwd` when the weights depend on
+            ``theta``. ``None`` weighs every residual by 1. Default: ``None``
         jacobian (str, optional): ``"full"`` (Golub-Pereyra) or ``"kaufman"``.
             Default: ``"full"``
 
@@ -110,13 +143,16 @@ def varpro_residual(
     if weights is None:
         A, b = Phi, y
     else:
-        sw = _sqrt_weights(weights)
+        sw = _sqrt_weights(_check_weights(weights, Phi))
         A, b = sw.unsqueeze(-1) * Phi, sw * y
+    nan = float("nan")
     if jacobian == "full":
         Q, R = torch.linalg.qr(A)
         Qtb = (Q.mT @ b.unsqueeze(-1)).squeeze(-1)
         c = torch.linalg.solve_triangular(R, Qtb.unsqueeze(-1), upper=True).squeeze(-1)
-        return b - (Q @ Qtb.unsqueeze(-1)).squeeze(-1), c
+        r = b - (Q @ Qtb.unsqueeze(-1)).squeeze(-1)
+        bad = _rank_deficient(R, A.shape[-2])
+        return torch.where(bad, nan, r), torch.where(bad, nan, c)
     # Kaufman: with Q and c held constant, r0 = b - A c has derivative db - dA c, and projecting
     # it off the columns of A leaves its value unchanged (b - A c is already orthogonal to them)
     # and gives the derivative P^⊥ (db - dA c).
@@ -124,7 +160,8 @@ def varpro_residual(
     c = torch.linalg.solve_triangular(R, Q.mT @ b.detach().unsqueeze(-1), upper=True)
     r0 = b - (A @ c).squeeze(-1)
     r = r0 - (Q @ (Q.mT @ r0.unsqueeze(-1))).squeeze(-1)
-    return r, c.squeeze(-1)
+    bad = _rank_deficient(R, A.shape[-2])
+    return torch.where(bad, nan, r), torch.where(bad, nan, c.squeeze(-1))
 
 
 def correlation_residual(
@@ -177,7 +214,8 @@ def correlation_residual(
 
     Keyword Args:
         weights (Tensor, optional): non-negative weights, of shape ``(..., N)`` or
-            broadcastable to it, as in :func:`piazzi.varpro_residual`; a mask may depend on
+            broadcastable to it (one weight per block, of shape ``(B, 1)``, weighs every entry
+            of the block alike), as in :func:`piazzi.varpro_residual`; a mask may depend on
             ``theta``. ``None`` weighs every entry by 1. Default: ``None``
         absolute (bool, optional): maximise ``|rho|`` (``True``) or ``rho`` (``False``).
             Default: ``True``
@@ -206,10 +244,12 @@ def correlation_residual(
         u = f - f.mean(-1, keepdim=True)
         v = g - g.mean(-1, keepdim=True)
     else:
-        sw = _sqrt_weights(weights)
-        total = weights.sum(-1, keepdim=True)
-        u = sw * (f - (weights * f).sum(-1, keepdim=True) / total)
-        v = sw * (g - (weights * g).sum(-1, keepdim=True) / total)
+        # Broadcast first: the weighted means sum the weights over all N entries.
+        f, g, w = torch.broadcast_tensors(f, g, _check_weights(weights, f))
+        sw = _sqrt_weights(w)
+        total = w.sum(-1, keepdim=True)
+        u = sw * (f - (w * f).sum(-1, keepdim=True) / total)
+        v = sw * (g - (w * g).sum(-1, keepdim=True) / total)
     u = u / torch.linalg.vector_norm(u, dim=-1, keepdim=True)
     v = v / torch.linalg.vector_norm(v, dim=-1, keepdim=True)
     if absolute:
