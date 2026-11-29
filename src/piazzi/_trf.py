@@ -366,7 +366,9 @@ def trf(
         # from_system_output copies: a system may write into the same output buffers at every call, and
         # the solver keeps g and H of the current point while it evaluates trial points.
         m = LocalQuadraticModel.from_system_output(out, has_aux)
-        return m.loss, m.aux, m.g, m.H
+        # On the solve device, in the solve dtype, at once: the copy on the objective's side is not kept
+        # (when nothing needs casting, ``to`` shares the tensors, so there is a single copy of H).
+        return m.loss, m.aux, m.to(solve_device, solve_dtype)
 
     def eval_value(xv):
         with torch.no_grad():
@@ -387,10 +389,6 @@ def trf(
 
     def solve(mc, ridge):
         return mc.solve(ridge, linear_solver)
-
-    def host_model(g_, H_):
-        """The model of the current point on the solve device, in the solve dtype: f is the loss there."""
-        return LocalQuadraticModel(f, host(g_), host(H_))
 
     def result(n_iter, converged, message):
         return OptimizeResult(
@@ -548,14 +546,13 @@ def trf(
                 return r, r_h, -r_value
             return ag, ag_h, -ag_value
 
-    f, aux, g, H = eval_sys(x)
+    f, aux, mc = eval_sys(x)
     if not torch.isfinite(f):
         return result(0, False, "objective is not finite at x0")
-    if g.numel() == 0:
+    if mc.g.numel() == 0:
         return result(0, True, "no free parameters")
-    mc = host_model(g, H)
     gc, Hc = mc.g, mc.H
-    if tr_solver == "exact" and is_sparse(H):  # the layout is only known once the system has been evaluated
+    if tr_solver == "exact" and mc.is_sparse:  # the layout is only known once the system has been evaluated
         raise ValueError("tr_solver='exact' needs a dense H; use tr_solver='subspace' for a sparse one")
     radius = initial_radius if initial_radius is not None else _default_radius(host(x), gc, Hc, lb_h, ub_h, damping)
     radius0 = radius
@@ -563,7 +560,7 @@ def trf(
     model: Model | None = None
     gn_unmoved: bool | None = None
     full_first = first_trial != "value"
-    aux_new, g_new, H_new = aux, g, H
+    aux_new, mc_new = aux, mc
     for it in range(max_iter):
         f_val, f_start = f.item(), f
         if new_model:
@@ -585,7 +582,7 @@ def trf(
         if not moved:
             f_new, have_sys = f, False
         elif rejections == 0 and full_first:
-            f_new, aux_new, g_new, H_new = eval_sys(x_new)
+            f_new, aux_new, mc_new = eval_sys(x_new)
             have_sys = True
         else:
             f_new, have_sys = eval_value(x_new), False
@@ -612,7 +609,7 @@ def trf(
             model.alpha *= radius_before / radius  # SciPy keeps the multiplier in step with the radius
         if accept:
             if not have_sys:
-                f_new, aux_new, g_new, H_new = eval_sys(x_new)
+                f_new, aux_new, mc_new = eval_sys(x_new)
             d_gn = model.distance
             converged = d_gn is not None and (
                 d_gn.abs().max().item() < step_tol
@@ -620,7 +617,7 @@ def trf(
             )
             ftol_hit = function_change_small(ftol, f_val, fn)
             x, f, aux = x_new, f_new, aux_new
-            mc = host_model(g_new, H_new)
+            mc = mc_new
             gc, Hc = mc.g, mc.H
             new_model, rejections = True, 0
             stop = notify(it, f_start, True)

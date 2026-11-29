@@ -125,3 +125,37 @@ def test_a_solver_that_requires_something_missing_stops_the_run_before_any_step(
         piazzi.gauss_newton(
             quadratic_system, torch.tensor([3.0, 3.0], dtype=torch.float64), linear_solver=needs_jacobian
         )
+
+
+def test_a_returned_model_is_kept_and_a_returned_tuple_is_copied():
+    from piazzi._local_quadratic_model import LocalQuadraticModel as M
+
+    loss, g, H = torch.tensor(1.0), torch.ones(2), torch.eye(2)
+    kept = M.from_system_output(M(loss, g, H), has_aux=False)
+    assert kept.g.data_ptr() == g.data_ptr() and kept.H.data_ptr() == H.data_ptr()
+    copied = M.from_system_output((loss, g, H), has_aux=False)
+    assert copied.g.data_ptr() != g.data_ptr() and copied.H.data_ptr() != H.data_ptr()
+    assert M.from_normal(loss, g, H).H.data_ptr() != H.data_ptr()
+
+
+@pytest.mark.parametrize("method", ["lm", "gn"])
+def test_a_tuple_system_that_reuses_its_buffers_is_safe_and_a_model_system_needs_no_copy(method):
+    x0 = torch.tensor([3.0, 3.0], dtype=torch.float64)
+    reference = piazzi.gauss_newton(quadratic_system, x0, method=method)
+
+    g_buf, H_buf = torch.zeros(2, dtype=torch.float64), torch.zeros(2, 2, dtype=torch.float64)
+
+    def reusing(x):  # writes into the same buffers at every call, as a fused kernel might
+        loss, g, H = quadratic_system(x)
+        g_buf.copy_(g), H_buf.copy_(H)
+        return loss, g_buf, H_buf
+
+    res = piazzi.gauss_newton(reusing, x0, method=method)
+    assert torch.equal(res.x, reference.x) and res.n_system == reference.n_system
+
+    def fresh_model(x):  # new tensors at every call: the solver may keep them without a copy
+        loss, g, H = quadratic_system(x)
+        return piazzi.LocalQuadraticModel(loss, g, H)
+
+    res = piazzi.gauss_newton(fresh_model, x0, method=method)
+    assert torch.equal(res.x, reference.x) and res.n_system == reference.n_system

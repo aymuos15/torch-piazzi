@@ -326,7 +326,9 @@ def dogleg(
         # from_system_output copies: a system may write into the same output buffers at every call, and
         # the solver keeps g and H of the current point while it evaluates trial points.
         m = LocalQuadraticModel.from_system_output(out, has_aux)
-        return m.loss, m.aux, m.g, m.H
+        # On the solve device, in the solve dtype, at once: the copy on the objective's side is not kept
+        # (when nothing needs casting, ``to`` shares the tensors, so there is a single copy of H).
+        return m.loss, m.aux, m.to(solve_device, solve_dtype)
 
     def eval_value(xv):
         with torch.no_grad():
@@ -350,10 +352,6 @@ def dogleg(
 
     def solve(mc, ridge):
         return mc.solve(ridge, linear_solver)
-
-    def host_model(g_, H_):
-        """The model of the current point on the solve device, in the solve dtype: f is the loss there."""
-        return LocalQuadraticModel(f, host(g_), host(H_))
 
     def result(n_iter, converged, message):
         return OptimizeResult(
@@ -426,12 +424,11 @@ def dogleg(
                 ss = _traditional_step(self.gs, self.gns, self.alpha, radius)
             return ss / self.scale, ss.norm().item()
 
-    f, aux, g, H = eval_sys(x)
+    f, aux, mc = eval_sys(x)
     if not torch.isfinite(f):
         return result(0, False, "objective is not finite at x0")
-    if g.numel() == 0:
+    if mc.g.numel() == 0:
         return result(0, True, "no free parameters")
-    mc = host_model(g, H)
     gc, Hc = mc.g, mc.H
     radius = min(initial_radius, max_radius)
     new_model, rejections = True, 0
@@ -439,7 +436,7 @@ def dogleg(
     gn_unmoved: bool | None = None
     # Whether the first trial from a linearisation evaluates the full system: a bet that it is accepted.
     full_first = first_trial != "value"
-    aux_new, g_new, H_new = aux, g, H
+    aux_new, mc_new = aux, mc
     for it in range(max_iter):
         f_val, f_start = f.item(), f
         if new_model:
@@ -459,7 +456,7 @@ def dogleg(
         if not moved:  # nothing to evaluate: a step that does not change x is never accepted
             f_new, have_sys = f, False
         elif rejections == 0 and full_first:
-            f_new, aux_new, g_new, H_new = eval_sys(x_new)
+            f_new, aux_new, mc_new = eval_sys(x_new)
             have_sys = True
         else:
             f_new, have_sys = eval_value(x_new), False
@@ -475,7 +472,7 @@ def dogleg(
             full_first = accept  # bet on the full system after a first trial that was accepted, else value-only
         if accept:
             if not have_sys:
-                f_new, aux_new, g_new, H_new = eval_sys(x_new)
+                f_new, aux_new, mc_new = eval_sys(x_new)
             if rho < 0.25:
                 radius *= 0.5
             elif rho > 0.75:
@@ -490,7 +487,7 @@ def dogleg(
             )
             ftol_hit = function_change_small(ftol, f_val, fn)
             x, f, aux = x_new, f_new, aux_new
-            mc = host_model(g_new, H_new)
+            mc = mc_new
             gc, Hc = mc.g, mc.H
             new_model, rejections = True, 0
             stop = notify(it, f_start, True)

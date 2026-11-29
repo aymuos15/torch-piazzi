@@ -230,7 +230,9 @@ def gauss_newton(
         # from_system_output copies: a system may write into the same output buffers at every call, and
         # the solver keeps g and H of the current point while it evaluates trial points.
         m = LocalQuadraticModel.from_system_output(out, has_aux)
-        return m.loss, m.aux, m.g, m.H
+        # On the solve device, in the solve dtype, at once: the copy on the objective's side is not kept
+        # (when nothing needs casting, ``to`` shares the tensors, so there is a single copy of H).
+        return m.loss, m.aux, m.to(solve_device, solve_dtype)
 
     def eval_value(xv):
         with torch.no_grad():
@@ -317,10 +319,6 @@ def gauss_newton(
         d = mc.solve(damping_vector(mc.H, lam, current), linear_solver)
         return d * min(1.0, max_step / max(d.abs().max().item(), 1e-12))
 
-    def host_model(g_, H_):
-        """The model of the current point on the solve device, in the solve dtype: f is the loss there."""
-        return LocalQuadraticModel(f, host(g_), host(H_))
-
     def result(n_iter, converged, message):
         return OptimizeResult(
             x=x.reshape(shape),
@@ -339,19 +337,18 @@ def gauss_newton(
         info = IterationInfo(it, x.reshape(shape), f, f_start, aux, accepted, n_fun=counts["f"], n_system=counts["sys"])
         return bool(callback(info))
 
-    f, aux, g, H = eval_sys(x)
+    f, aux, mc = eval_sys(x)
     if not torch.isfinite(f):
         return result(0, False, "objective is not finite at x0")
-    if g.numel() == 0:  # a manifold with no degrees of freedom (e.g. Subset with every entry fixed)
+    if mc.g.numel() == 0:  # a manifold with no degrees of freedom (e.g. Subset with every entry fixed)
         return result(0, True, "no free parameters")
-    mc = host_model(g, H)
     gc, Hc = mc.g, mc.H
     lam = tau * (diagonal(Hc).max().item() if damping == "identity" else 1.0)
     nu, rejections, have_sys = 2.0, 0, True
     # Levenberg-Marquardt state carried across rejected trials. It is set whenever rejections == 0,
     # which holds at the first iteration and after every accepted step, before it is read.
     pred_first, first_unmoved, gn_checked, gn_pred = math.inf, False, None, None
-    aux_new, g_new, H_new = aux, g, H
+    aux_new, mc_new = aux, mc
     for it in range(max_iter):
         f_val, f_start = f.item(), f
         if not (all_finite(gc) and all_finite(Hc)):
@@ -377,7 +374,7 @@ def gauss_newton(
                 if distance:
                     return result(it + 1, True, "step below the resolution of x")
                 return result(it + 1, False, "line search failed")
-            f_new, aux_new, g_new, H_new = eval_sys(x_new)
+            f_new, aux_new, mc_new = eval_sys(x_new)
             full_unmoved = distance and math.isfinite(f_new.item()) and unmoved(manifold, x, x_new)
             n_bt = 0
 
@@ -386,7 +383,7 @@ def gauss_newton(
                 x_new = retract(manifold, x, t * dx)
                 if torch.equal(x_new, x):  # backtracked to a step that does not change x: failure
                     break
-                f_new, g_new = eval_value(x_new), None
+                f_new, mc_new = eval_value(x_new), None
                 n_bt += 1
             if torch.equal(x_new, x) or not armijo_ok(f_new.item(), f_val, t, gtd, d):
                 notify(it, f_start, False)
@@ -395,8 +392,8 @@ def gauss_newton(
                 if below_noise(-gtd, f_new.item(), f_val):
                     return result(it + 1, True, "predicted decrease below rounding noise")
                 return result(it + 1, False, "line search failed")
-            if g_new is None:
-                f_new, aux_new, g_new, H_new = eval_sys(x_new)
+            if mc_new is None:
+                f_new, aux_new, mc_new = eval_sys(x_new)
             # The full step, not the backtracked t * d: backtracking shortens the step without the
             # minimiser being any closer, so only the full step estimates the distance to it. A
             # large gn_ridge damps the step itself: then the lightly ridged one is judged instead.
@@ -406,7 +403,7 @@ def gauss_newton(
             small_step = step_vec is not None and short(step_vec, x)
             ftol_hit = function_change_small(ftol, f_val, f_new.item())
             x, f, aux = x_new, f_new, aux_new
-            mc = host_model(g_new, H_new)
+            mc = mc_new
             gc, Hc = mc.g, mc.H
             stop = notify(it, f_start, True)
             if small_step:
@@ -437,7 +434,7 @@ def gauss_newton(
         if not moved:
             f_new, have_sys = f, False
         elif rejections == 0:  # after an accepted step the trial is usually accepted too
-            f_new, aux_new, g_new, H_new = eval_sys(x_new)
+            f_new, aux_new, mc_new = eval_sys(x_new)
             have_sys = True
         else:
             f_new, have_sys = eval_value(x_new), False
@@ -450,7 +447,7 @@ def gauss_newton(
         accept = rho > 0 or (pred <= 0 and fn <= f_val) or at_noise_floor(fn, f_val, d.abs().max().item())
         if moved and math.isfinite(fn) and accept:
             if not have_sys:
-                f_new, aux_new, g_new, H_new = eval_sys(x_new)
+                f_new, aux_new, mc_new = eval_sys(x_new)
             lam *= max(1.0 / 3.0, 1.0 - (2.0 * rho - 1.0) ** 3)
             nu, rejections = 2.0, 0
             converged = False
@@ -463,7 +460,7 @@ def gauss_newton(
                 converged = d_gn is not None and short(d_gn, x)
             ftol_hit = function_change_small(ftol, f_val, fn)
             x, f, aux = x_new, f_new, aux_new
-            mc = host_model(g_new, H_new)
+            mc = mc_new
             gc, Hc = mc.g, mc.H
             stop = notify(it, f_start, True)
             if converged:

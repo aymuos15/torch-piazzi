@@ -22,7 +22,11 @@ class LocalQuadraticModel:
     model ``H`` (usually ``J^T J`` for least squares), from which the solvers build the damped steps
     ``-(H + D) d = g``. A system may return a :class:`LocalQuadraticModel`, or the plain tuple
     ``(loss, g, H)`` (``(loss, g, H, aux)`` with ``has_aux=True``), which the solvers convert with
-    :meth:`from_normal`; both mean the same.
+    :meth:`from_normal`; both mean the same except for memory: the solvers **copy** the tensors of a
+    tuple, because a ``system`` may reuse its output buffers, but **keep** those of a model as they
+    are. Return a model built with the constructor (which copies nothing) when ``system`` creates new
+    tensors at every call, as the sparse ``H`` of a bundle adjustment does, and the solver saves a
+    whole copy of ``H``; the tensors must then not be modified afterwards.
 
     The model only holds data: damping, line searches and trust regions belong to the solver. It
     offers what a solver needs from the curvature without caring whether ``H`` is dense or sparse:
@@ -63,9 +67,14 @@ class LocalQuadraticModel:
 
     @classmethod
     def from_system_output(cls, out: Any, has_aux: bool) -> LocalQuadraticModel:
-        """Convert what a ``system`` returned: a model, or the tuple ``(loss, g, H[, aux])``."""
+        """Convert what a ``system`` returned: a model, which is kept as it is, or a tuple, which is copied.
+
+        A returned model owns its tensors (see the class docstring): only detached views are taken, no
+        copy. The tuple ``(loss, g, H[, aux])`` goes through :meth:`from_normal`, which copies.
+        """
         if isinstance(out, LocalQuadraticModel):
-            return cls.from_normal(out.loss, out.g, out.H, out.aux if has_aux else None)
+            aux = detach_tree(out.aux) if has_aux else None
+            return cls(out.loss.detach(), out.g.detach().reshape(-1), out.H.detach(), aux)
         if has_aux:
             loss, g, H, aux = out
         else:
