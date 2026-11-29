@@ -1,4 +1,4 @@
-"""Operations on a curvature matrix ``H`` that is dense or sparse (COO, CSR or CSC)."""
+"""Operations on a curvature matrix ``H`` that is dense or sparse (COO or CSR)."""
 
 from __future__ import annotations
 
@@ -12,19 +12,26 @@ def is_sparse(H: torch.Tensor) -> bool:
 
 
 def diagonal(H: torch.Tensor) -> torch.Tensor:
-    """Diagonal of a dense or sparse (COO, CSR or CSC) square matrix.
+    """Diagonal of a dense or sparse (COO or CSR) square matrix.
 
-    A sparse matrix that is not COO is converted to it, which holds the entries once and in order. The COO
-    entries are read as stored, without coalescing (a sort and a copy); ``index_add_`` sums the duplicates
-    of an uncoalesced tensor, as ``H @ v`` does.
+    The entries are read as stored: a COO tensor is not coalesced (a sort and a copy) and a CSR tensor is not
+    converted to COO, only its row indices are uncompressed. ``index_add_`` sums the duplicates of an
+    uncoalesced COO tensor, as ``H @ v`` does.
     """
     if not is_sparse(H):
         return H.diagonal()
-    coo = H if H.layout == torch.sparse_coo else H.to_sparse_coo()
-    rows, cols = coo._indices()
+    if H.layout == torch.sparse_coo:
+        rows, cols = H._indices()  # as stored, without coalescing
+        values = H._values()
+    elif H.layout == torch.sparse_csr:
+        cols, values = H.col_indices(), H.values()
+        crow = H.crow_indices()
+        rows = torch.repeat_interleave(torch.arange(H.shape[0], device=H.device), crow[1:] - crow[:-1])
+    else:
+        raise ValueError(f"unsupported sparse layout {H.layout}: use COO or CSR")
     on_diag = rows == cols
     out = torch.zeros(H.shape[0], dtype=H.dtype, device=H.device)
-    return out.index_add_(0, rows[on_diag], coo._values()[on_diag])
+    return out.index_add_(0, rows[on_diag], values[on_diag])
 
 
 def matvec(H: torch.Tensor, v: torch.Tensor) -> torch.Tensor:

@@ -46,12 +46,12 @@ def test_diagonal_and_matvec_sparse(layout):
 
 
 @CSR_BETA
-@pytest.mark.parametrize("layout", ["coo", "csr", "csc"])
+@pytest.mark.parametrize("layout", ["coo", "csr"])
 def test_diagonal_reads_each_layout(layout):
     H = spd(40, 3)
     H[5] = 0  # an empty row: its diagonal entry is zero
     H[:, 5] = 0
-    Hs = {"coo": H.to_sparse_coo, "csr": H.to_sparse_csr, "csc": H.to_sparse_csc}[layout]()
+    Hs = {"coo": H.to_sparse_coo, "csr": H.to_sparse_csr}[layout]()
     torch.testing.assert_close(diagonal(Hs), H.diagonal())
 
 
@@ -200,3 +200,9 @@ def test_all_finite_looks_at_the_stored_values_of_an_uncoalesced_coo():
         assert not H.is_coalesced()
         assert all_finite(H) is finite
         assert not H.is_coalesced()  # and nothing was sorted or copied to find out
+
+
+@CSR_BETA
+def test_diagonal_rejects_other_sparse_layouts():
+    with pytest.raises(ValueError, match="COO or CSR"):
+        diagonal(spd(4).to_sparse_csc())
