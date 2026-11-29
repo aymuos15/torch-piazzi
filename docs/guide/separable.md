@@ -1,0 +1,45 @@
+# Separable problems and correlation
+
+Many models are linear in some of their parameters: a sum of exponentials with unknown amplitudes, a spline with unknown coefficients, a warped signal with an unknown gain and offset. Write such a model as $y \approx \Phi(\theta)\, c$, where the basis $\Phi(\theta)$ of shape `(N, k)` depends nonlinearly on $\theta$ and the coefficients $c$ enter linearly. For a given $\theta$, the best $c$ is a linear least-squares fit, so it need not be an optimisation variable.
+
+## Variable projection
+
+{func}`piazzi.varpro_residual` returns the residual of that inner fit, $r = P^\perp_{\Phi(\theta)}\, y$, together with the best coefficients. Minimising $\tfrac12 \lVert r \rVert^2$ over $\theta$ alone is the variable projection (VarPro) method of Golub and Pereyra: the same minimisers as the joint fit over $(\theta, c)$, with fewer parameters and no starting guess for $c$. Call it inside your residual function and pass `has_aux=True`, so that the coefficients at the solution come back in `res.aux`:
+
+```python
+def residuals(rates):
+    Phi = torch.stack([torch.exp(-rates[0] * t), torch.exp(-rates[1] * t), torch.ones_like(t)], -1)
+    return piazzi.varpro_residual(Phi, y)  # (r, c)
+
+
+res = piazzi.least_squares(residuals, torch.tensor([0.1, 1.0]), has_aux=True)
+rates, coefficients = res.x, res.aux
+```
+
+Forgetting `has_aux=True` raises a {class}`TypeError` that says so.
+
+It is a differentiable tensor function, not a solver, so everything else is unchanged: the Jacobian comes from autodiff through the projection, value-only evaluations (rejected steps) skip the Jacobian, and methods, robust losses, manifolds and callbacks work as usual. It adds a QR factorisation of the `(N, k)` basis to each evaluation, which is negligible next to an expensive model.
+
+- **Jacobian.** `jacobian="full"` (the default) differentiates through the QR factorisation, which gives the exact Jacobian of Golub and Pereyra. `jacobian="kaufman"` gives Kaufman's approximation $-P^\perp (\partial\Phi)\, c$, which drops a term proportional to the residual. The two agree when the fit is exact, and the residuals and coefficients are the same for both. In the {doc}`notebook <../examples/variable_projection>`, the full Jacobian converges from slightly more starts, in slightly fewer iterations.
+- **Weights.** `weights` (non-negative, of shape `(N,)`) weigh the squared residuals, and the residual is $W^{1/2}(y - \Phi c)$. A weight may depend on $\theta$, such as a mask of the region where two signals overlap: where it is zero, the residual and its derivative are zero.
+- **Blocks.** Leading dimensions are batch dimensions with their own coefficients: `Phi` of shape `(B, N, k)` and `y` of shape `(B, N)` fit `B` independent blocks.
+- **Rank.** The basis needs full column rank (at least `k` rows with a positive weight, independent columns). A rank-deficient basis gives non-finite coefficients; at such a point, the solver rejects the step.
+
+## Correlation
+
+When the linear parameters are a gain and an offset, $g \approx a f + b$, the fit is a correlation: {func}`piazzi.correlation_residual` returns residuals whose cost decreases with the weighted Pearson correlation $\rho$ of `f` and `g`, and is unchanged by any gain and offset of either. Both signals may depend on $\theta$, as when two images are warped towards each other.
+
+| Mode | Residual | Cost $\tfrac12 \lVert r \rVert^2$ | Maximises |
+|---|---|---|---|
+| `absolute=False` (default) | $u - v$ | $1 - \rho$ | $\rho$ |
+| `absolute=True` | $v - \rho\, u$ | $\tfrac12 (1 - \rho^2)$ | $\lvert\rho\rvert$ |
+
+Here $u$ and $v$ are `f` and `g`, centred and normalised with the weights. With `g` fixed, `absolute=True` is VarPro with the basis $[f,\ 1]$ divided by a constant, so it takes the same steps. `absolute=False` keeps the sign of the correlation, which matters when a negatively correlated alignment is wrong rather than inverted. Its cost is a poorer Gauss-Newton model far from the solution, and in the notebook it took up to twice as many iterations from far-off starts. Recover the gain and offset afterwards with one call of {func}`piazzi.varpro_residual` at the solution.
+
+## Gauge directions
+
+A parameter of $\theta$ that only rescales or mixes the columns of $\Phi$, or that only rescales or offsets `f` or `g`, does not change the residual: it is a null direction of the Jacobian. It belongs in $c$, not in $\theta$. Levenberg-Marquardt copes if one is left in (its damping keeps the step finite), but the solution along it is arbitrary.
+
+## Example
+
+The {doc}`variable projection notebook <../examples/variable_projection>` fits a sum of two exponentials from 120 starts (VarPro converges from 106, the joint fit from 73, in about half the iterations), compares the full and Kaufman Jacobians, and aligns two signals with an unknown gain and offset, including an inverted contrast.

@@ -1,0 +1,331 @@
+"""Tests of the residuals with eliminated linear parameters: varpro_residual and correlation_residual."""
+
+import pytest
+import torch
+
+import piazzi
+
+F64 = torch.float64
+
+
+def central_jacobian(fun, x, eps=1e-6):
+    cols = [(fun(x + eps * e) - fun(x - eps * e)) / (2 * eps) for e in torch.eye(x.numel(), dtype=x.dtype)]
+    return torch.stack(cols, -1)
+
+
+def jacobian(fun, x):
+    with piazzi._common.quiet_jvp_warnings():
+        return torch.func.jacfwd(fun)(x)
+
+
+# A sum of two exponentials and an offset: rates are nonlinear, amplitudes and offset linear.
+T = torch.linspace(0, 5, 60, dtype=F64)
+RATES = torch.tensor([0.5, 3.0], dtype=F64)
+COEFFS = torch.tensor([2.0, 1.0, 0.3], dtype=F64)
+
+
+def basis(rates, t=T):
+    return torch.stack([torch.exp(-rates[0] * t), torch.exp(-rates[1] * t), torch.ones_like(t)], -1)
+
+
+def noisy_data(dtype=F64, sigma=0.01):
+    gen = torch.Generator().manual_seed(0)
+    y = basis(RATES) @ COEFFS + sigma * torch.randn(T.shape, generator=gen, dtype=F64)
+    return y.to(dtype)
+
+
+WEIGHTS = torch.linspace(0.2, 2.0, 60, dtype=F64)
+
+
+# -- varpro_residual -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("weights", [None, WEIGHTS])
+def test_varpro_matches_weighted_lstsq(weights):
+    y = noisy_data()
+    Phi = basis(torch.tensor([0.4, 2.0], dtype=F64))
+    r, c = piazzi.varpro_residual(Phi, y, weights=weights)
+    w = torch.ones_like(y) if weights is None else weights
+    c_ref = torch.linalg.lstsq(w.sqrt()[:, None] * Phi, w.sqrt() * y).solution
+    torch.testing.assert_close(c, c_ref)
+    torch.testing.assert_close(r, w.sqrt() * (y - Phi @ c_ref))
+    _, c_k = piazzi.varpro_residual(Phi, y, weights=weights, jacobian="kaufman")
+    torch.testing.assert_close(c_k, c_ref)
+
+
+@pytest.mark.parametrize("weights", [None, WEIGHTS])
+def test_varpro_full_jacobian_matches_finite_differences(weights):
+    y = noisy_data()
+
+    def fun(rates):
+        return piazzi.varpro_residual(basis(rates), y, weights=weights)[0]
+
+    x = torch.tensor([0.4, 2.0], dtype=F64)
+    torch.testing.assert_close(jacobian(fun, x), central_jacobian(fun, x), atol=1e-8, rtol=1e-6)
+
+
+@pytest.mark.parametrize("weights", [None, WEIGHTS])
+def test_varpro_kaufman_jacobian_is_projected_basis_derivative(weights):
+    y = noisy_data()
+    x = torch.tensor([0.4, 2.0], dtype=F64)
+    sw = torch.ones_like(y) if weights is None else weights.sqrt()
+    A = sw[:, None] * basis(x)
+    dA = sw[:, None, None] * jacobian(basis, x)  # (N, k, p)
+    Q, _ = torch.linalg.qr(A)
+    _, c = piazzi.varpro_residual(basis(x), y, weights=weights, jacobian="kaufman")
+    expected = -torch.einsum("nkp,k->np", dA, c)
+    expected = expected - Q @ (Q.T @ expected)
+    J = jacobian(lambda z: piazzi.varpro_residual(basis(z), y, weights=weights, jacobian="kaufman")[0], x)
+    torch.testing.assert_close(J, expected)
+    # The dropped term is linear in the residual, so the two Jacobians agree for an exact fit.
+    y_exact = basis(x) @ COEFFS
+    J_full = jacobian(lambda z: piazzi.varpro_residual(basis(z), y_exact)[0], x)
+    J_kauf = jacobian(lambda z: piazzi.varpro_residual(basis(z), y_exact, jacobian="kaufman")[0], x)
+    torch.testing.assert_close(J_full, J_kauf)
+
+
+@pytest.mark.parametrize("jac", ["full", "kaufman"])
+def test_varpro_reverse_mode_matches_forward_mode(jac):
+    y = noisy_data()
+    x = torch.tensor([0.4, 2.0], dtype=F64)
+
+    def fun(rates):
+        return piazzi.varpro_residual(basis(rates), y, jacobian=jac)[0]
+
+    torch.testing.assert_close(torch.autograd.functional.jacobian(fun, x), jacobian(fun, x))
+
+
+@pytest.mark.parametrize("jac", ["full", "kaufman"])
+def test_varpro_batched_blocks_are_independent(jac):
+    y = noisy_data()
+    xs = torch.tensor([[0.4, 2.0], [0.6, 3.5]], dtype=F64)
+    Phi = torch.stack([basis(x) for x in xs])
+    Y = torch.stack([y, 2 * y + 1])
+    W = torch.stack([WEIGHTS, WEIGHTS.flip(0)])
+    r, c = piazzi.varpro_residual(Phi, Y, weights=W, jacobian=jac)
+    for i in range(2):
+        r_i, c_i = piazzi.varpro_residual(Phi[i], Y[i], weights=W[i], jacobian=jac)
+        torch.testing.assert_close(r[i], r_i)
+        torch.testing.assert_close(c[i], c_i)
+
+
+@pytest.mark.parametrize("jac", ["full", "kaufman"])
+@pytest.mark.parametrize("method", ["lm", "dogleg"])
+def test_varpro_optimum_matches_joint_fit(jac, method):
+    y = noisy_data()
+
+    def joint(p):
+        return basis(p[:2]) @ p[2:] - y
+
+    ref = piazzi.least_squares(joint, torch.tensor([0.4, 2.5, 1.0, 1.0, 0.0], dtype=F64), method=method)
+    assert ref.converged
+    res = piazzi.least_squares(
+        lambda x: piazzi.varpro_residual(basis(x), y, jacobian=jac),
+        torch.tensor([0.4, 2.5], dtype=F64),
+        has_aux=True,
+        method=method,
+    )
+    assert res.converged, res.message
+    torch.testing.assert_close(res.x, ref.x[:2], atol=1e-7, rtol=1e-7)
+    torch.testing.assert_close(res.aux, ref.x[2:], atol=1e-7, rtol=1e-7)
+    torch.testing.assert_close(res.fun, ref.fun, atol=1e-12, rtol=1e-9)
+
+
+@pytest.mark.parametrize("jac", ["full", "kaufman"])
+def test_varpro_float32(jac):
+    y = noisy_data(torch.float32)
+    t = T.float()
+    res = piazzi.least_squares(
+        lambda x: piazzi.varpro_residual(basis(x, t), y, jacobian=jac),
+        torch.tensor([0.4, 2.5]),
+        has_aux=True,
+    )
+    assert res.converged, res.message
+    ref = piazzi.least_squares(
+        lambda x: piazzi.varpro_residual(basis(x), y.double()), torch.tensor([0.4, 2.5], dtype=F64), has_aux=True
+    )
+    torch.testing.assert_close(res.x.double(), ref.x, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(res.aux.double(), ref.aux, atol=2e-3, rtol=2e-3)
+
+
+def test_varpro_parameter_dependent_mask_with_zeros_has_finite_jacobian():
+    y = noisy_data()
+
+    def fun(x):
+        # A window that depends on a parameter and is exactly zero outside it.
+        w = torch.relu(1 - ((T - 2.5) / x[2]) ** 2)
+        return piazzi.varpro_residual(basis(x[:2]), y, weights=w)[0]
+
+    x = torch.tensor([0.4, 2.0, 2.0], dtype=F64)
+    J = jacobian(fun, x)
+    assert torch.isfinite(J).all()
+    assert (J[T > 4.5] == 0).all()
+    torch.testing.assert_close(J, central_jacobian(fun, x), atol=1e-7, rtol=1e-6)
+
+
+def test_varpro_gauge_parameter_is_a_null_direction():
+    y = noisy_data()
+
+    def fun(x):  # x[2] rescales the first column: it does not change the span
+        Phi = basis(x[:2])
+        Phi = torch.cat([x[2] * Phi[:, :1], Phi[:, 1:]], -1)
+        return piazzi.varpro_residual(Phi, y)[0]
+
+    x = torch.tensor([0.4, 2.0, 1.7], dtype=F64)
+    J = jacobian(fun, x)
+    assert J[:, 2].abs().max() < 1e-12 * J.abs().max()
+    res = piazzi.least_squares(fun, x)  # Levenberg-Marquardt damping copes
+    assert res.converged, res.message
+    torch.testing.assert_close(res.x[:2], RATES, atol=0.05, rtol=0.05)
+
+
+def test_varpro_rejects_bad_arguments():
+    y = noisy_data()
+    with pytest.raises(ValueError, match="jacobian"):
+        piazzi.varpro_residual(basis(RATES), y, jacobian="golub")
+    with pytest.raises(ValueError, match="shape"):
+        piazzi.varpro_residual(basis(RATES), y[:-1])
+    with pytest.raises(ValueError, match="rows"):
+        piazzi.varpro_residual(torch.ones(2, 3, dtype=F64), torch.ones(2, dtype=F64))
+
+
+# -- correlation_residual --------------------------------------------------------------------
+
+X = torch.linspace(-3, 3, 200, dtype=F64)
+
+
+def bump(p, x=X):
+    """A Gaussian bump with centre p[0] and width p[1]."""
+    return torch.exp(-(((x - p[0]) / p[1]) ** 2))
+
+
+def weighted_pearson(f, g, w):
+    """The weighted correlation coefficient, from torch.cov rather than the formula under test."""
+    C = torch.cov(torch.stack([f, g]), aweights=w)
+    return (C[0, 1] / torch.sqrt(C[0, 0] * C[1, 1])).item()
+
+
+@pytest.mark.parametrize("weights", [None, torch.linspace(0.1, 1.0, 200, dtype=F64)])
+@pytest.mark.parametrize("absolute", [False, True])
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_correlation_cost_matches_weighted_pearson(weights, absolute, sign):
+    f = bump(torch.tensor([0.3, 1.2], dtype=F64))
+    g = sign * bump(torch.tensor([-0.2, 0.9], dtype=F64)) + 0.1 * torch.sin(3 * X)
+    r = piazzi.correlation_residual(f, g, weights=weights, absolute=absolute)
+    rho = weighted_pearson(f, g, torch.ones_like(f) if weights is None else weights)
+    expected = 0.5 * (1 - rho**2) if absolute else 1 - rho
+    assert 0.5 * torch.dot(r, r).item() == pytest.approx(expected, abs=1e-12)
+
+
+def test_correlation_is_invariant_to_gain_and_offset():
+    f = bump(torch.tensor([0.3, 1.2], dtype=F64))
+    g = bump(torch.tensor([-0.2, 0.9], dtype=F64))
+    torch.testing.assert_close(piazzi.correlation_residual(3 * f - 2, g), piazzi.correlation_residual(f, g))
+    torch.testing.assert_close(
+        piazzi.correlation_residual(-3 * f - 2, g, absolute=True), piazzi.correlation_residual(f, g, absolute=True)
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["both", "fixed_g", "fixed_f", "weighted", "inverted", "mask"],
+)
+def test_correlation_jacobian_matches_finite_differences(case):
+    fixed = 2.0 - 0.5 * bump(torch.tensor([0.4, 1.1], dtype=F64))
+    weights = torch.linspace(0.1, 1.0, 200, dtype=F64) if case == "weighted" else None
+    absolute = case == "inverted"
+
+    def fun(p):
+        if case == "both":
+            return piazzi.correlation_residual(bump(p[:2]), bump(p[2:]) + 0.3 * X)
+        if case == "fixed_f":
+            return piazzi.correlation_residual(fixed, bump(p))
+        if case == "mask":
+            w = torch.relu(1 - (X / p[2]) ** 2)
+            return piazzi.correlation_residual(bump(p[:2]), fixed, weights=w)
+        sign = -1.0 if absolute else 1.0
+        return piazzi.correlation_residual(bump(p), sign * fixed, weights=weights, absolute=absolute)
+
+    p = {"both": [0.1, 1.3, -0.2, 0.8], "mask": [0.1, 1.3, 2.0]}.get(case, [0.1, 1.3])
+    p = torch.tensor(p, dtype=F64)
+    J = jacobian(fun, p)
+    assert torch.isfinite(J).all()
+    torch.testing.assert_close(J, central_jacobian(fun, p), atol=1e-8, rtol=1e-6)
+
+
+@pytest.mark.parametrize("dtype", [F64, torch.float32])
+def test_correlation_optimum_matches_joint_and_varpro_fits(dtype):
+    gen = torch.Generator().manual_seed(1)
+    x = X.to(dtype)
+    p_true = torch.tensor([0.4, 0.8], dtype=dtype)
+    g = 3.0 * bump(p_true, x) - 1.0 + 0.05 * torch.randn(x.shape, generator=gen, dtype=dtype)
+    p0 = torch.tensor([0.0, 1.2], dtype=dtype)
+
+    res = piazzi.least_squares(lambda p: piazzi.correlation_residual(bump(p, x), g), p0)
+    assert res.converged, res.message
+    vp = piazzi.least_squares(
+        lambda p: piazzi.varpro_residual(torch.stack([bump(p, x), torch.ones_like(x)], -1), g), p0, has_aux=True
+    )
+    joint = piazzi.least_squares(
+        lambda q: q[2] * bump(q[:2], x) + q[3] - g, torch.tensor([0.0, 1.2, 1.0, 0.0], dtype=dtype)
+    )
+    tol = 1e-8 if dtype == F64 else 2e-4
+    torch.testing.assert_close(res.x, joint.x[:2], atol=tol, rtol=tol)
+    torch.testing.assert_close(vp.x, joint.x[:2], atol=tol, rtol=tol)
+    torch.testing.assert_close(vp.aux, joint.x[2:], atol=10 * tol, rtol=10 * tol)
+
+
+def test_correlation_absolute_with_fixed_g_is_scaled_varpro():
+    g = 2.0 - 0.5 * bump(torch.tensor([0.4, 1.1], dtype=F64)) + 0.1 * torch.sin(3 * X)
+    f = bump(torch.tensor([0.1, 1.3], dtype=F64))
+    r = piazzi.correlation_residual(f, g, absolute=True)
+    r_vp, _ = piazzi.varpro_residual(torch.stack([f, torch.ones_like(f)], -1), g)
+    torch.testing.assert_close(r, r_vp / (g - g.mean()).norm())
+
+
+def test_correlation_absolute_aligns_inverted_contrast():
+    fixed = 5.0 - 2.0 * bump(torch.tensor([0.4, 1.0], dtype=F64))
+    p0 = torch.tensor([0.0, 1.5], dtype=F64)
+    res = piazzi.least_squares(lambda p: piazzi.correlation_residual(bump(p), fixed, absolute=True), p0)
+    assert res.converged, res.message
+    torch.testing.assert_close(res.x, torch.tensor([0.4, 1.0], dtype=F64), atol=1e-6, rtol=1e-6)
+    assert res.fun.item() < 1e-10  # rho = -1
+    # Without absolute=True, the solver maximises rho, and moves the bump away from the dip.
+    plain = piazzi.least_squares(lambda p: piazzi.correlation_residual(bump(p), fixed), p0)
+    assert abs(plain.x[0].item() - 0.4) > 1.0
+
+
+def test_correlation_batched_blocks_are_independent():
+    f = torch.stack([bump(torch.tensor([0.3, 1.2], dtype=F64)), bump(torch.tensor([0.0, 0.5], dtype=F64))])
+    g = torch.stack([X**2, torch.sin(X)])
+    w = torch.linspace(0.1, 1.0, 200, dtype=F64)
+    r = piazzi.correlation_residual(f, g, weights=w)
+    for i in range(2):
+        torch.testing.assert_close(r[i], piazzi.correlation_residual(f[i], g[i], weights=w))
+
+
+def test_correlation_gauge_parameter_is_a_null_direction():
+    fixed = 2.0 + bump(torch.tensor([0.4, 0.8], dtype=F64))
+
+    def fun(p):  # p[2] and p[3] rescale and offset the moving signal
+        return piazzi.correlation_residual(p[2] * bump(p[:2]) + p[3], fixed)
+
+    p = torch.tensor([0.0, 1.2, 1.5, 0.3], dtype=F64)
+    J = jacobian(fun, p)
+    assert J[:, 2:].abs().max() < 1e-12 * J.abs().max()
+    res = piazzi.least_squares(fun, p)
+    assert res.converged, res.message
+    torch.testing.assert_close(res.x[:2], torch.tensor([0.4, 0.8], dtype=F64), atol=1e-6, rtol=1e-6)
+
+
+def test_correlation_rejects_mismatched_shapes():
+    with pytest.raises(ValueError, match="last dimension"):
+        piazzi.correlation_residual(torch.ones(3), torch.ones(4))
+
+
+def test_least_squares_explains_a_forgotten_has_aux():
+    y = noisy_data()
+    with pytest.raises(TypeError, match="has_aux=True"):
+        piazzi.least_squares(lambda x: piazzi.varpro_residual(basis(x), y), torch.tensor([0.4, 2.5], dtype=F64))
+    with pytest.raises(ValueError, match=r"\(residuals, aux\)"):
+        piazzi.least_squares(lambda x: basis(x) @ COEFFS - y, torch.tensor([0.4, 2.5], dtype=F64), has_aux=True)

@@ -5,6 +5,7 @@
 
 solvers
 least-squares
+separable
 manifolds
 sparse
 devices-precision

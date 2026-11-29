@@ -32,13 +32,13 @@ Install piazzi, run a first fit, and read the result.
 :::{grid-item-card} User guide
 :link: guide/index
 :link-type: doc
-Solvers, robust losses, manifolds, sparse problems, devices and backends.
+Solvers, robust losses, separable problems, manifolds, sparse problems, devices and backends.
 :::
 
 :::{grid-item-card} Examples
 :link: examples/index
 :link-type: doc
-Executed notebooks: robust regression, Rosenbrock, bundle adjustment.
+Executed notebooks: robust regression, Rosenbrock, variable projection, bundle adjustment.
 :::
 
 :::{grid-item-card} API reference
