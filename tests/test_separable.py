@@ -1,5 +1,7 @@
 """Tests of the residuals with eliminated linear parameters: varpro_residual and correlation_residual."""
 
+import inspect
+
 import pytest
 import torch
 
@@ -430,18 +432,22 @@ def test_least_squares_accepts_a_list_with_has_aux():
 
 
 def test_scipy_least_squares_with_varpro_and_has_aux():
-    pzs = pytest.importorskip("piazzi.scipy")
+    scipy_optimize = pytest.importorskip("scipy.optimize")  # piazzi.scipy raises ImportError, which does not skip
+    import piazzi.scipy as pzs
+
     y = noisy_data()
     x0 = torch.tensor([0.4, 2.5], dtype=F64)
 
     def fun(x):
         return piazzi.varpro_residual(basis(x), y)
 
-    infos = []
-    res = pzs.least_squares(fun, x0, has_aux=True, callback=infos.append)
+    res = pzs.least_squares(fun, x0, has_aux=True)
     ref = piazzi.least_squares(fun, x0, has_aux=True)
     torch.testing.assert_close(res.x, ref.x, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(res.aux, piazzi.varpro_residual(basis(res.x), y)[1])
-    assert any(info.aux is not None for info in infos)
     with pytest.raises(TypeError, match="has_aux=True"):
         pzs.least_squares(fun, x0)
+    if "callback" in inspect.signature(scipy_optimize.least_squares).parameters:  # SciPy 1.16 or later
+        infos = []
+        pzs.least_squares(fun, x0, has_aux=True, callback=infos.append)
+        assert any(info.aux is not None for info in infos)
