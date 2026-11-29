@@ -17,6 +17,7 @@ SciPy-style entry points: give residuals or a scalar objective, choose the metho
    :nosignatures:
 
    least_squares
+   least_squares_system
    minimize
    finite_difference
 
@@ -37,7 +38,8 @@ build the normal equations yourself.
    trf
    lbfgs
    bfgs
-   least_squares_system
+   residual_model
+   LocalQuadraticModel
 
 :doc:`Separable problems <separable>`
 -------------------------------------------
@@ -68,6 +70,7 @@ to :func:`least_squares`.
    :nosignatures:
 
    robust_cost
+   robust_weights
 
 The built-in losses by name are in :data:`LOSSES`.
 
@@ -97,6 +100,8 @@ The built-in losses by name are in :data:`LOSSES`.
 
    dense_solver
    cg_solver
+   qr_solver
+   lsmr_solver
 
 Custom solvers follow the :data:`LinearSolver` signature.
 

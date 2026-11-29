@@ -5,11 +5,12 @@ High-level interfaces
 
 The SciPy-style entry points, and where to start. They take the objective in its most natural
 form (residuals, or a scalar), choose a method by name and pass that method's settings
-through: :func:`least_squares` forwards its other keyword arguments, and :func:`minimize`
-forwards ``options``. The :doc:`method-specific solvers <methods>` they run document every
+through: :func:`least_squares` and :func:`least_squares_system` forward their other keyword
+arguments, and :func:`minimize` forwards ``options``. The :doc:`method-specific solvers <methods>` they run document every
 setting.
 
 .. autofunction:: least_squares
+.. autofunction:: least_squares_system
 .. autofunction:: minimize
 .. autofunction:: finite_difference
 

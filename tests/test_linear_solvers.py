@@ -5,10 +5,16 @@ import pytest
 import torch
 
 import piazzi
-from piazzi._linear_solvers import diagonal, matvec
+from piazzi._sparse import diagonal, matvec
 
 D = torch.float64
-CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse CSR tensor support is in beta:UserWarning")
+
+
+def model(H, g):
+    return piazzi.LocalQuadraticModel(torch.tensor(0.0, dtype=D), g, H)
+
+
+CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse (CSR|CSC|BSR|BSC) tensor support is in beta:UserWarning")
 # cg_solver, the default solver for a sparse H, needs the optional "sparse" extra.
 NEEDS_CG = pytest.mark.skipif(
     importlib.util.find_spec("torchsparsegradutils") is None, reason="needs torchsparsegradutils (piazzi[sparse])"
@@ -30,13 +36,33 @@ def spd(n, seed=0):
 
 
 @CSR_BETA
-@pytest.mark.parametrize("layout", ["coo", "csr"])
+@pytest.mark.parametrize("layout", ["coo", "csr", "csc"])
 def test_diagonal_and_matvec_sparse(layout):
     H = spd(12)
-    Hs = H.to_sparse_coo() if layout == "coo" else H.to_sparse_csr()
+    Hs = {"coo": H.to_sparse_coo, "csr": H.to_sparse_csr, "csc": H.to_sparse_csc}[layout]()
     v = torch.arange(12, dtype=D)
     torch.testing.assert_close(diagonal(Hs), H.diagonal())
     torch.testing.assert_close(matvec(Hs, v), H @ v)
+
+
+@CSR_BETA
+@pytest.mark.parametrize("layout", ["coo", "csr", "csc"])
+def test_diagonal_reads_each_layout(layout):
+    H = spd(40, 3)
+    H[5] = 0  # an empty row: its diagonal entry is zero
+    H[:, 5] = 0
+    Hs = {"coo": H.to_sparse_coo, "csr": H.to_sparse_csr, "csc": H.to_sparse_csc}[layout]()
+    torch.testing.assert_close(diagonal(Hs), H.diagonal())
+
+
+def test_diagonal_sums_the_duplicates_of_an_uncoalesced_coo_without_coalescing():
+    indices = torch.tensor([[0, 1, 1, 0, 1], [0, 1, 1, 1, 0]])
+    H = torch.sparse_coo_tensor(
+        indices, torch.tensor([1.0, 2.0, 3.0, 9.0, 9.0], dtype=D), (2, 2), check_invariants=True
+    )
+    assert not H.is_coalesced()
+    torch.testing.assert_close(diagonal(H), torch.tensor([1.0, 5.0], dtype=D))
+    assert not H.is_coalesced()  # diagonal did not coalesce (and so sort and copy) the caller's matrix
 
 
 @NEEDS_CG
@@ -52,15 +78,15 @@ def test_cg_solver_matches_dense(preconditioner):
             return lambda v: M @ v
 
     solver = piazzi.cg_solver(tol=1e-12, max_iter=200, preconditioner=preconditioner)
-    expected = piazzi.dense_solver(H, g, damping)
-    torch.testing.assert_close(solver(H.to_sparse_coo(), g, damping), expected, atol=1e-9, rtol=0)
-    torch.testing.assert_close(piazzi.dense_solver(H.to_sparse_csr(), g, damping), expected)
+    expected = piazzi.dense_solver(model(H, g), damping)
+    torch.testing.assert_close(solver(model(H.to_sparse_coo(), g), damping), expected, atol=1e-9, rtol=0)
+    torch.testing.assert_close(piazzi.dense_solver(model(H.to_sparse_csr(), g), damping), expected)
 
 
 @NEEDS_CG
 def test_cg_solver_inexact_step_is_silent():
     H, g = spd(30, 2), torch.ones(30, dtype=D)
-    d = piazzi.cg_solver(tol=1e-14, max_iter=2)(H.to_sparse_coo(), g, torch.zeros(30, dtype=D))
+    d = piazzi.cg_solver(tol=1e-14, max_iter=2)(model(H.to_sparse_coo(), g), torch.zeros(30, dtype=D))
     assert torch.isfinite(d).all()  # no warning (pytest turns warnings into errors)
 
 
@@ -76,11 +102,11 @@ def test_cg_solver_rejects_bad_preconditioner():
 @pytest.mark.parametrize("layout", ["coo", "csr"])
 def test_gauss_newton_with_sparse_hessian(method, damping, layout):
     fun, x0 = exp_problem()
-    dense_system = piazzi.least_squares_system(fun)
+    dense_system = piazzi.residual_model(fun)
 
     def sparse_system(x):
-        loss, g, H = dense_system(x)
-        return loss, g, H.to_sparse_coo() if layout == "coo" else H.to_sparse_csr()
+        m = dense_system(x)
+        return m.loss, m.g, m.H.to_sparse_coo() if layout == "coo" else m.H.to_sparse_csr()
 
     kwargs = {"method": method, "damping": damping, "step_tol": 1e-10}
     a = piazzi.gauss_newton(dense_system, x0, **kwargs)
@@ -116,9 +142,9 @@ def test_custom_linear_solver_is_used():
     fun, x0 = exp_problem()
     calls = []
 
-    def solver(H, g, damping):
+    def solver(model, damping):
         calls.append(damping.shape)
-        return piazzi.dense_solver(H, g, damping)
+        return piazzi.dense_solver(model, damping)
 
     res = piazzi.least_squares(fun, x0, linear_solver=solver)
     assert res.converged and calls and calls[0] == (2,)
@@ -139,7 +165,7 @@ def test_cg_solver_rejects_non_positive_tol():
 def test_cg_solver_breakdown_falls_back_to_gradient_step():
     H = torch.zeros(3, 3, dtype=D).to_sparse_coo()  # damped system is singular: p^T A p = 0
     g = torch.tensor([1.0, -2.0, 0.5], dtype=D)
-    d = piazzi.cg_solver(preconditioner=None)(H, g, torch.zeros(3, dtype=D))
+    d = piazzi.cg_solver(preconditioner=None)(model(H, g), torch.zeros(3, dtype=D))
     torch.testing.assert_close(d, -g)
 
 
@@ -163,3 +189,22 @@ def test_cg_solver_without_the_extra_says_how_to_install_it(monkeypatch):
     monkeypatch.setitem(sys.modules, "torchsparsegradutils.utils", None)
     with pytest.raises(ImportError, match=r"piazzi\[sparse\]"):
         piazzi.cg_solver()
+
+
+def test_all_finite_looks_at_the_stored_values_of_an_uncoalesced_coo():
+    from piazzi._sparse import all_finite
+
+    indices = torch.tensor([[0, 1, 1], [0, 1, 1]])
+    for value, finite in [(2.0, True), (float("nan"), False), (float("inf"), False)]:
+        H = torch.sparse_coo_tensor(indices, torch.tensor([1.0, 3.0, value], dtype=D), (2, 2), check_invariants=True)
+        assert not H.is_coalesced()
+        assert all_finite(H) is finite
+        assert not H.is_coalesced()  # and nothing was sorted or copied to find out
+
+
+@CSR_BETA
+@pytest.mark.parametrize("layout", ["bsr", "bsc"])
+def test_diagonal_falls_back_to_the_conversion_for_block_layouts(layout):
+    H = spd(8)
+    Hs = H.to_sparse_bsr((2, 2)) if layout == "bsr" else H.to_sparse_bsc((2, 2))
+    torch.testing.assert_close(diagonal(Hs), H.diagonal())

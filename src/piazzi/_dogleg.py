@@ -19,7 +19,6 @@ from ._common import (
     OptimizeResult,
     check_tolerances,
     check_x0,
-    detach_tree,
     function_change_small,
     gradient_small,
     relative_step_small,
@@ -27,9 +26,11 @@ from ._common import (
     transfer,
     unmoved,
 )
-from ._linear_solvers import LinearSolver, cg_solver, dense_solver, diagonal, is_sparse, matvec
+from ._linear_solvers import LinearSolver, resolve_linear_solver
+from ._local_quadratic_model import LocalQuadraticModel, system_loss
 from ._manifolds import Manifold
 from ._progress import with_progress
+from ._sparse import all_finite, diagonal, matvec
 
 __all__ = ["dogleg"]
 
@@ -164,7 +165,7 @@ def dogleg(
     damping: str = "identity",
     solve_dtype: torch.dtype = torch.float64,
     solve_device: str | torch.device = "cpu",
-    linear_solver: LinearSolver | None = None,
+    linear_solver: LinearSolver | str | None = None,
     callback: Callback | None = None,
     verbose: bool | int = False,
 ) -> OptimizeResult:
@@ -229,9 +230,11 @@ def dogleg(
     ``H`` may be a sparse COO or CSR tensor, as for :func:`piazzi.gauss_newton`.
 
     Args:
-        system (Callable): ``system(x) -> (loss, g, H)``, or ``(loss, g, H, aux)`` with
-            ``has_aux=True``, as for :func:`piazzi.gauss_newton`. ``H`` should be positive
-            semi-definite for the trust-region guarantees; an indefinite ``H`` is tolerated.
+        system (Callable): ``system(x) -> model``, a :class:`piazzi.LocalQuadraticModel`, or the
+            tuple ``(loss, g, H)`` (``(loss, g, H, aux)`` with ``has_aux=True``), as for
+            :func:`piazzi.gauss_newton`. A Jacobian model is turned into its normal equations at
+            once, since dog-leg works on ``H``. ``H`` should be positive semi-definite for the
+            trust-region guarantees; an indefinite ``H`` is tolerated.
         x0 (Tensor): starting point, of any shape. ``n`` is its number of elements, or the
             tangent size of ``manifold``.
 
@@ -278,7 +281,7 @@ def dogleg(
             Default: ``torch.float64``
         solve_device (str or torch.device, optional): device of the linear solve.
             Default: ``"cpu"``
-        linear_solver (LinearSolver, optional): ``solver(H, g, damping) -> d``, as for
+        linear_solver (LinearSolver or str, optional): ``solver(model, damping) -> d``, as for
             :func:`piazzi.gauss_newton`. The Gauss-Newton step should be accurate, so use an
             exact solver (the default for a dense ``H``) or a tight ``tol`` for
             :func:`piazzi.cg_solver`. Default: ``None``
@@ -300,7 +303,7 @@ def dogleg(
 
         >>> t = torch.linspace(0, 1, 20, dtype=torch.float64)
         >>> y = 2 * torch.exp(-3 * t)
-        >>> system = piazzi.least_squares_system(lambda p: p[0] * torch.exp(-p[1] * t) - y)
+        >>> system = piazzi.residual_model(lambda p: p[0] * torch.exp(-p[1] * t) - y)
         >>> res = piazzi.dogleg(system, torch.tensor([1.0, 1.0], dtype=torch.float64))
         >>> res.x
         tensor([2.0000, 3.0000], dtype=torch.float64)
@@ -315,30 +318,29 @@ def dogleg(
         raise ValueError("initial_radius and max_radius must be positive")
     check_tolerances(ftol, gtol, xtol)
     callback = with_progress(callback, verbose)
+    linear_solver = resolve_linear_solver(linear_solver)
     x, shape = check_x0(x0)
     counts = {"sys": 0, "f": 0}
 
     def eval_sys(xv):
         with torch.no_grad():
             out = system(xv.reshape(shape))
-        if has_aux:
-            loss, g, H, aux = out
-        else:
-            (loss, g, H), aux = out, None
         counts["sys"] += 1
-        return loss.detach(), detach_tree(aux), g.detach().reshape(-1).clone(), H.detach().clone()
+        # _from_system_output copies: a system may write into the same output buffers at every call, and
+        # the solver keeps g and H of the current point while it evaluates trial points.
+        m = LocalQuadraticModel._from_system_output(out, has_aux)
+        m = m._as_normal()  # H is formed in the objective's dtype, as the system used to; J is let go
+        # On the solve device, in the solve dtype, at once: the copy on the objective's side is not kept
+        # (when nothing needs casting, ``to`` shares the tensors, so there is a single copy of H).
+        return m.loss, m.aux, m._to(solve_device, solve_dtype)
 
     def eval_value(xv):
         with torch.no_grad():
-            loss = value_fun(xv.reshape(shape)) if value_fun is not None else system(xv.reshape(shape))[0]
+            loss = value_fun(xv.reshape(shape)) if value_fun is not None else system_loss(system(xv.reshape(shape)))
         if isinstance(loss, tuple):
             loss = loss[0]
         counts["f"] += 1
         return loss.detach()
-
-    def all_finite(t):
-        values = t if not is_sparse(t) else (t.coalesce().values() if t.layout == torch.sparse_coo else t.values())
-        return bool(torch.isfinite(values).all())
 
     def host(t):
         return transfer(t, solve_device, solve_dtype)
@@ -352,18 +354,8 @@ def dogleg(
     def predicted_decrease(Hc, gc, d):
         return -(torch.dot(gc, d) + 0.5 * torch.dot(d, matvec(Hc, d))).item()
 
-    solvers = {}
-
-    def solve(Hc, gc, ridge):
-        if linear_solver is not None:
-            solver = linear_solver
-        else:
-            key = is_sparse(Hc)
-            if key not in solvers:
-                solvers[key] = cg_solver() if key else dense_solver
-            solver = solvers[key]
-        with torch.no_grad():
-            return solver(Hc, gc, ridge)
+    def solve(mc, ridge):
+        return mc._solve(ridge, linear_solver)
 
     def result(n_iter, converged, message):
         return OptimizeResult(
@@ -388,7 +380,8 @@ def dogleg(
     class Model:
         """What one linearisation gives, reused by every trial of the iteration."""
 
-        def __init__(self, Hc, gc):
+        def __init__(self, mc):
+            Hc, gc = mc.H, mc.g
             self.H, self.g = Hc, gc
             diag = diagonal(Hc)
             if damping == "identity":
@@ -405,7 +398,7 @@ def dogleg(
             self.gn = self.gn_pred = self.gns = None
             self.mu_used = math.inf
             while mu_state[0] < MAX_MU:
-                d = solve(Hc, gc, mu_state[0] * ridge_unit)
+                d = solve(mc, mu_state[0] * ridge_unit)
                 if all_finite(d) and torch.dot(gc, d).item() < 0:
                     self.gn, self.mu_used = d, mu_state[0]
                     self.gns = d * self.scale
@@ -435,19 +428,19 @@ def dogleg(
                 ss = _traditional_step(self.gs, self.gns, self.alpha, radius)
             return ss / self.scale, ss.norm().item()
 
-    f, aux, g, H = eval_sys(x)
+    f, aux, mc = eval_sys(x)
     if not torch.isfinite(f):
         return result(0, False, "objective is not finite at x0")
-    if g.numel() == 0:
+    if mc.g.numel() == 0:
         return result(0, True, "no free parameters")
-    gc, Hc = host(g), host(H)
+    gc, Hc = mc.g, mc.H
     radius = min(initial_radius, max_radius)
     new_model, rejections = True, 0
     model: Model | None = None
     gn_unmoved: bool | None = None
     # Whether the first trial from a linearisation evaluates the full system: a bet that it is accepted.
     full_first = first_trial != "value"
-    aux_new, g_new, H_new = aux, g, H
+    aux_new, mc_new = aux, mc
     for it in range(max_iter):
         f_val, f_start = f.item(), f
         if new_model:
@@ -458,7 +451,7 @@ def dogleg(
                 return result(it, True, "gradient is zero")
             if gradient_small(gtol, g_max):
                 return result(it, True, "gradient below gtol")
-            model, gn_unmoved, new_model = Model(Hc, gc), None, False
+            model, gn_unmoved, new_model = Model(mc), None, False
         assert model is not None
         s, step_norm = model.step(radius)
         pred = predicted_decrease(Hc, gc, s)
@@ -467,7 +460,7 @@ def dogleg(
         if not moved:  # nothing to evaluate: a step that does not change x is never accepted
             f_new, have_sys = f, False
         elif rejections == 0 and full_first:
-            f_new, aux_new, g_new, H_new = eval_sys(x_new)
+            f_new, aux_new, mc_new = eval_sys(x_new)
             have_sys = True
         else:
             f_new, have_sys = eval_value(x_new), False
@@ -483,7 +476,7 @@ def dogleg(
             full_first = accept  # bet on the full system after a first trial that was accepted, else value-only
         if accept:
             if not have_sys:
-                f_new, aux_new, g_new, H_new = eval_sys(x_new)
+                f_new, aux_new, mc_new = eval_sys(x_new)
             if rho < 0.25:
                 radius *= 0.5
             elif rho > 0.75:
@@ -498,7 +491,8 @@ def dogleg(
             )
             ftol_hit = function_change_small(ftol, f_val, fn)
             x, f, aux = x_new, f_new, aux_new
-            gc, Hc = host(g_new), host(H_new)
+            mc = mc_new
+            gc, Hc = mc.g, mc.H
             new_model, rejections = True, 0
             stop = notify(it, f_start, True)
             if converged:

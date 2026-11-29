@@ -35,7 +35,7 @@ def t(*values):
 
 def optimality(fun, x, lb, ub):
     """SciPy's optimality for ``trf``: the max-norm of the scaled gradient ``v * g``."""
-    _, g, _ = piazzi.least_squares_system(fun)(x)
+    g = piazzi.residual_model(fun)(x).g
     v, _ = _cl_scaling(x, g, torch.as_tensor(lb, dtype=F64).expand_as(x), torch.as_tensor(ub, dtype=F64).expand_as(x))
     return (v * g).abs().max().item()
 
@@ -158,7 +158,7 @@ def test_gh_18793_and_19351():
     answer = 1e-12
     res = run(lambda x: (x - answer) ** 2, t(1.1e-12), (0.0, INF), gtol=1e-15)
     assert res.converged and res.message == "gradient below gtol"
-    _, g, _ = piazzi.least_squares_system(lambda x: (x - answer) ** 2)(res.x)
+    g = piazzi.residual_model(lambda x: (x - answer) ** 2)(res.x).g
     v, _ = _cl_scaling(res.x, g, t(0.0), t(INF))
     assert (v * g).abs().max() < 1e-15
 
@@ -247,11 +247,11 @@ def test_tolerances(name):
 
 
 def sparse_system(fun):
-    dense = piazzi.least_squares_system(fun)
+    dense = piazzi.residual_model(fun)
 
     def system(x):
-        loss, g, H = dense(x)
-        return loss, g, H.to_sparse_coo()
+        m = dense(x)
+        return m.loss, m.g, m.H.to_sparse_coo()
 
     return system
 
@@ -332,7 +332,7 @@ def test_a_singular_h_in_the_subspace_solver_does_not_crash():
 def test_other_linear_solver_errors_are_not_swallowed():
     """Only a singular solve is retried: any other RuntimeError from a custom linear_solver propagates."""
 
-    def failing(H, g, damping):
+    def failing(model, damping):
         raise RuntimeError("CUDA out of memory")
 
     with pytest.raises(RuntimeError, match="out of memory"):

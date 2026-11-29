@@ -167,7 +167,7 @@ def test_tolerances_on_a_manifold(solver):
 
     res = piazzi.least_squares(fun, T0, gtol=1e-1, step_tol=1e-12, **run_kwargs)
     assert res.converged and res.message == "gradient below gtol" and res.n_iter < full.n_iter
-    _, g, _ = piazzi.least_squares_system(fun, manifold=manifold)(res.x)
+    g = piazzi.residual_model(fun, manifold=manifold)(res.x).g
     assert g.shape == (6,) and g.abs().max() <= 1e-1
 
     res = piazzi.least_squares(fun, T0, xtol=1e-3, step_tol=1e-12, **run_kwargs)

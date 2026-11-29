@@ -9,9 +9,10 @@ from ._dogleg import dogleg
 from ._finite_difference import finite_difference
 from ._gauss_newton import gauss_newton, levenberg_marquardt
 from ._lbfgs import bfgs, lbfgs
-from ._least_squares import least_squares, least_squares_system
-from ._linear_solvers import LinearSolver, cg_solver, dense_solver
-from ._losses import LOSSES, robust_cost
+from ._least_squares import least_squares, least_squares_system, residual_model
+from ._linear_solvers import LinearSolver, cg_solver, dense_solver, lsmr_solver, qr_solver
+from ._local_quadratic_model import LocalQuadraticModel
+from ._losses import LOSSES, robust_cost, robust_weights
 from ._manifolds import SE3, SO3, Euclidean, Manifold, Product, Subset, se3_exp, se3_log, so3_exp, so3_hat, so3_log
 from ._minimize import MINIMIZE_METHODS, minimize
 from ._progress import print_progress
@@ -36,6 +37,7 @@ __all__ = [
     "Euclidean",
     "IterationInfo",
     "LinearSolver",
+    "LocalQuadraticModel",
     "Manifold",
     "OptimizeResult",
     "Product",
@@ -51,9 +53,13 @@ __all__ = [
     "least_squares",
     "least_squares_system",
     "levenberg_marquardt",
+    "lsmr_solver",
     "minimize",
     "print_progress",
+    "qr_solver",
+    "residual_model",
     "robust_cost",
+    "robust_weights",
     "se3_exp",
     "se3_log",
     "so3_exp",

@@ -1,0 +1,104 @@
+"""A linear solver that fails never crashes a solver and never gets a non-finite point accepted.
+
+The built-in solvers regularise their step with the damping, so a failed solve is rare, but a custom ``linear_solver``
+(or LSMR or CG stopped early) can return a non-finite, huge or null step. Every solver must reject such a step and
+carry on from the point it has, as it does for a step that raises the loss.
+"""
+
+import importlib.util
+
+import pytest
+import torch
+
+import piazzi
+
+F64 = torch.float64
+METHODS = ["lm", "gn", "dogleg", "trf"]
+NEEDS_LSMR = pytest.mark.skipif(
+    importlib.util.find_spec("torchsparsegradutils") is None, reason='lsmr_solver needs the "sparse" extra'
+)
+
+
+def exp_problem():
+    t = torch.linspace(0, 4, 30, dtype=F64)
+    y = 2.5 * torch.exp(-1.3 * t) + 0.01 * torch.sin(7 * t)
+    return (lambda th: th[0] * torch.exp(-th[1] * t) - y), torch.tensor([1.0, 0.5], dtype=F64)
+
+
+def failing(kind):
+    """The dense solver, except that it fails the way ``kind`` says."""
+    calls = [0]
+
+    def solver(model, damping):
+        calls[0] += 1
+        d = piazzi.dense_solver(model, damping)
+        if kind == "nan" or (kind == "first_nan" and calls[0] == 1) or (kind == "every_other_nan" and calls[0] % 2):
+            return torch.full_like(d, float("nan"))
+        if kind == "inf":
+            return torch.full_like(d, float("inf"))
+        if kind == "huge":
+            return d * 1e300
+        if kind == "zero":
+            return torch.zeros_like(d)
+        return d
+
+    return solver
+
+
+def run(method, solver, **kwargs):
+    fun, x0 = exp_problem()
+    options = {"tr_solver": "subspace"} if method == "trf" else {}
+    res = piazzi.least_squares(fun, x0, method=method, linear_solver=solver, max_iter=60, **options, **kwargs)
+    f0 = 0.5 * (fun(x0) ** 2).sum()
+    return res, f0
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("kind", ["nan", "inf", "huge", "zero", "first_nan", "every_other_nan"])
+def test_a_failing_linear_solver_leaves_a_finite_point_that_is_no_worse(method, kind):
+    res, f0 = run(method, failing(kind))
+    assert torch.isfinite(res.x).all() and torch.isfinite(res.fun)
+    # Monotone: whatever the solver returned, no step went uphill (f0 is summed differently from the cost, so the
+    # comparison has the rounding of that).
+    assert res.fun <= f0 * (1 + 1e-12)
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("kind", ["first_nan", "every_other_nan"])
+def test_an_intermittent_failure_does_not_stop_the_run_from_converging(method, kind):
+    good, _ = run(method, None)
+    res, _ = run(method, failing(kind))
+    assert res.converged, res.message
+    torch.testing.assert_close(res.x, good.x, rtol=1e-6, atol=1e-8)
+
+
+@pytest.mark.parametrize("kind", ["nan", "inf"])
+def test_levenberg_marquardt_gives_up_on_a_solver_that_always_fails(kind):
+    res, f0 = run("lm", failing(kind))
+    assert not res.converged and res.message == "too many rejected steps in a row"
+    torch.testing.assert_close(res.fun, f0, rtol=1e-12, atol=0)  # it never left the start
+
+
+def rank_deficient_problem():
+    t = torch.linspace(0, 4, 30, dtype=F64)
+    y = 2.5 * torch.exp(-1.3 * t)
+
+    def fun(th):  # th[2] is not used (a zero column) and th[3] duplicates th[0]
+        return (th[0] + th[3]) * torch.exp(-th[1] * t) - y
+
+    return fun, torch.tensor([1.0, 0.5, 3.0, 0.5], dtype=F64)
+
+
+@pytest.mark.parametrize("method", ["lm", "gn"])
+@pytest.mark.parametrize("linear_solver", ["dense", "qr", pytest.param("lsmr", marks=NEEDS_LSMR)])
+def test_a_rank_deficient_jacobian_is_handled_by_the_damping(method, linear_solver):
+    fun, x0 = rank_deficient_problem()
+    res = piazzi.least_squares(fun, x0, method=method, linear_solver=linear_solver, max_iter=100)
+    assert torch.isfinite(res.x).all() and res.converged, res.message
+    assert res.fun < 1e-12
+
+
+def test_a_rank_deficient_jacobian_with_the_dogleg():
+    fun, x0 = rank_deficient_problem()
+    res = piazzi.least_squares(fun, x0, method="dogleg", max_iter=100)
+    assert torch.isfinite(res.x).all() and res.converged and res.fun < 1e-12

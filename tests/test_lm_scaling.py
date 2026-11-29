@@ -124,9 +124,9 @@ def test_lm_marquardt_scales_by_the_largest_curvature_seen():
     """The damping handed to a custom linear solver does not shrink with the curvature of a coordinate."""
     seen = []
 
-    def solver(H, g, damping):
-        seen.append((H.diagonal().clone(), damping.clone()))
-        return torch.linalg.solve(H + torch.diag(damping), -g)
+    def solver(model, damping):
+        seen.append((model.H.diagonal().clone(), damping.clone()))
+        return torch.linalg.solve(model.H + torch.diag(damping), -model.g)
 
     def residual(x):
         # The curvature of the second coordinate collapses as it grows: exp(-x[1]) saturates.
@@ -156,9 +156,9 @@ def test_lm_judges_the_distance_to_the_minimiser_with_the_current_curvature():
     """
     calls = []
 
-    def solver(H, g, damping):
-        calls.append((H.diagonal().clone(), damping.clone()))
-        return torch.linalg.solve(H + torch.diag(damping), -g)
+    def solver(model, damping):
+        calls.append((model.H.diagonal().clone(), damping.clone()))
+        return torch.linalg.solve(model.H + torch.diag(damping), -model.g)
 
     def residual(x):
         return torch.stack([x[0] - 1.0, 1000.0 * torch.exp(-x[1]) - 1.0])

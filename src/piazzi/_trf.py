@@ -26,7 +26,6 @@ from ._common import (
     OptimizeResult,
     check_tolerances,
     check_x0,
-    detach_tree,
     function_change_small,
     gradient_small,
     relative_step_small,
@@ -34,8 +33,10 @@ from ._common import (
     unmoved,
 )
 from ._dogleg import _Subspace
-from ._linear_solvers import LinearSolver, cg_solver, dense_solver, diagonal, is_sparse, matvec
+from ._linear_solvers import LinearSolver, resolve_linear_solver
+from ._local_quadratic_model import LocalQuadraticModel, system_loss
 from ._progress import with_progress
+from ._sparse import all_finite, diagonal, is_sparse, matvec
 
 __all__ = ["trf"]
 
@@ -210,7 +211,7 @@ def trf(
     damping: str = "identity",
     solve_dtype: torch.dtype = torch.float64,
     solve_device: str | torch.device = "cpu",
-    linear_solver: LinearSolver | None = None,
+    linear_solver: LinearSolver | str | None = None,
     callback: Callback | None = None,
     verbose: bool | int = False,
 ) -> OptimizeResult:
@@ -263,8 +264,9 @@ def trf(
     stops the run at once.
 
     Args:
-        system (Callable): ``system(x) -> (loss, g, H)``, or ``(loss, g, H, aux)`` with ``has_aux=True``,
-            as for :func:`piazzi.gauss_newton`.
+        system (Callable): ``system(x) -> model``, a :class:`piazzi.LocalQuadraticModel`, or the tuple
+            ``(loss, g, H)`` (``(loss, g, H, aux)`` with ``has_aux=True``), as for :func:`piazzi.gauss_newton`.
+            A Jacobian model is turned into its normal equations at once, since this method works on ``H``.
         x0 (Tensor): starting point, of any shape. With ``bounds`` it must lie within them; entries on a
             bound are moved to the interior.
 
@@ -301,7 +303,7 @@ def trf(
             the role of ``x_scale="jac"`` in :func:`scipy.optimize.least_squares`. Default: ``"identity"``
         solve_dtype (torch.dtype, optional): dtype of the linear algebra. Default: ``torch.float64``
         solve_device (str or torch.device, optional): device of the linear algebra. Default: ``"cpu"``
-        linear_solver (LinearSolver, optional): ``solver(H, g, damping) -> d``, for ``tr_solver="subspace"``
+        linear_solver (LinearSolver or str, optional): ``solver(model, damping) -> d``, for ``tr_solver="subspace"``
             (see :func:`piazzi.gauss_newton`). Default: ``None``
         callback (Callable, optional): called with an :class:`piazzi.IterationInfo` after every iteration,
             accepted or not; returning ``True`` stops the run. Default: ``None``
@@ -320,7 +322,7 @@ def trf(
 
         >>> t = torch.linspace(0, 1, 20, dtype=torch.float64)
         >>> y = 2 * torch.exp(-3 * t)
-        >>> system = piazzi.least_squares_system(lambda p: p[0] * torch.exp(-p[1] * t) - y)
+        >>> system = piazzi.residual_model(lambda p: p[0] * torch.exp(-p[1] * t) - y)
         >>> res = piazzi.trf(system, torch.tensor([1.0, 1.0], dtype=torch.float64), bounds=(0.0, 2.5))
         >>> [round(v, 3) for v in res.x.tolist()]
         [1.845, 2.5]
@@ -335,6 +337,7 @@ def trf(
         raise ValueError("initial_radius must be positive")
     check_tolerances(ftol, gtol, xtol)
     callback = with_progress(callback, verbose)
+    linear_solver = resolve_linear_solver(linear_solver)
     x, shape = check_x0(x0)
     if bounds is None:
         lb = torch.full_like(x, -math.inf)
@@ -361,24 +364,22 @@ def trf(
     def eval_sys(xv):
         with torch.no_grad():
             out = system(xv.reshape(shape))
-        if has_aux:
-            loss, g, H, aux = out
-        else:
-            (loss, g, H), aux = out, None
         counts["sys"] += 1
-        return loss.detach(), detach_tree(aux), g.detach().reshape(-1).clone(), H.detach().clone()
+        # _from_system_output copies: a system may write into the same output buffers at every call, and
+        # the solver keeps g and H of the current point while it evaluates trial points.
+        m = LocalQuadraticModel._from_system_output(out, has_aux)
+        m = m._as_normal()  # H is formed in the objective's dtype, as the system used to; J is let go
+        # On the solve device, in the solve dtype, at once: the copy on the objective's side is not kept
+        # (when nothing needs casting, ``to`` shares the tensors, so there is a single copy of H).
+        return m.loss, m.aux, m._to(solve_device, solve_dtype)
 
     def eval_value(xv):
         with torch.no_grad():
-            loss = value_fun(xv.reshape(shape)) if value_fun is not None else system(xv.reshape(shape))[0]
+            loss = value_fun(xv.reshape(shape)) if value_fun is not None else system_loss(system(xv.reshape(shape)))
         if isinstance(loss, tuple):
             loss = loss[0]
         counts["f"] += 1
         return loss.detach()
-
-    def all_finite(t):
-        values = t if not is_sparse(t) else (t.coalesce().values() if t.layout == torch.sparse_coo else t.values())
-        return bool(torch.isfinite(values).all())
 
     def host(t):
         return transfer(t, solve_device, solve_dtype)
@@ -389,18 +390,8 @@ def trf(
     def below_noise(pred, f_new, f_val):
         return pred <= noise(f_val) and math.isfinite(f_new) and f_new <= f_val + noise(f_val)
 
-    solvers = {}
-
-    def solve(Hc, gc, ridge):
-        if linear_solver is not None:
-            solver = linear_solver
-        else:
-            key = is_sparse(Hc)
-            if key not in solvers:
-                solvers[key] = cg_solver() if key else dense_solver
-            solver = solvers[key]
-        with torch.no_grad():
-            return solver(Hc, gc, ridge)
+    def solve(mc, ridge):
+        return mc._solve(ridge, linear_solver)
 
     def result(n_iter, converged, message):
         return OptimizeResult(
@@ -426,7 +417,8 @@ def trf(
     class Model:
         """One linearisation in the scaled ("hat") variables, shared by every trial from it."""
 
-        def __init__(self, Hc, gc, x_h, radius):
+        def __init__(self, mc, x_h, radius):
+            Hc, gc = mc.H, mc.g
             n = gc.numel()
             self.H, self.g = Hc, gc
             v, dv = _cl_scaling(x_h, gc, lb_h, ub_h)
@@ -463,7 +455,7 @@ def trf(
                 # not a descent direction: retry with a ridge that grows from 1e-10 of the curvature.
                 for extra in (0.0, *(unit * 10.0**k for k in range(-10, 1, 2))):
                     try:
-                        gn = solve(Hc, gc, (self.diag_h + reg + extra) / self.d**2)
+                        gn = solve(mc, (self.diag_h + reg + extra) / self.d**2)
                     except LINALG_ERROR:
                         continue
                     if all_finite(gn) and torch.dot(gc, gn).item() < 0:
@@ -557,13 +549,13 @@ def trf(
                 return r, r_h, -r_value
             return ag, ag_h, -ag_value
 
-    f, aux, g, H = eval_sys(x)
+    f, aux, mc = eval_sys(x)
     if not torch.isfinite(f):
         return result(0, False, "objective is not finite at x0")
-    if g.numel() == 0:
+    if mc.g.numel() == 0:
         return result(0, True, "no free parameters")
-    gc, Hc = host(g), host(H)
-    if tr_solver == "exact" and is_sparse(H):  # the layout is only known once the system has been evaluated
+    gc, Hc = mc.g, mc.H
+    if tr_solver == "exact" and mc._is_sparse:  # the layout is only known once the system has been evaluated
         raise ValueError("tr_solver='exact' needs a dense H; use tr_solver='subspace' for a sparse one")
     radius = initial_radius if initial_radius is not None else _default_radius(host(x), gc, Hc, lb_h, ub_h, damping)
     radius0 = radius
@@ -571,13 +563,13 @@ def trf(
     model: Model | None = None
     gn_unmoved: bool | None = None
     full_first = first_trial != "value"
-    aux_new, g_new, H_new = aux, g, H
+    aux_new, mc_new = aux, mc
     for it in range(max_iter):
         f_val, f_start = f.item(), f
         if new_model:
             if not (all_finite(gc) and all_finite(Hc)):
                 return result(it, False, "gradient or curvature is not finite")
-            model, gn_unmoved, new_model = Model(Hc, gc, host(x), radius), None, False
+            model, gn_unmoved, new_model = Model(mc, host(x), radius), None, False
             if model.g_norm == 0:
                 return result(it, True, "gradient is zero")
             if gradient_small(gtol, model.g_norm):
@@ -593,7 +585,7 @@ def trf(
         if not moved:
             f_new, have_sys = f, False
         elif rejections == 0 and full_first:
-            f_new, aux_new, g_new, H_new = eval_sys(x_new)
+            f_new, aux_new, mc_new = eval_sys(x_new)
             have_sys = True
         else:
             f_new, have_sys = eval_value(x_new), False
@@ -620,7 +612,7 @@ def trf(
             model.alpha *= radius_before / radius  # SciPy keeps the multiplier in step with the radius
         if accept:
             if not have_sys:
-                f_new, aux_new, g_new, H_new = eval_sys(x_new)
+                f_new, aux_new, mc_new = eval_sys(x_new)
             d_gn = model.distance
             converged = d_gn is not None and (
                 d_gn.abs().max().item() < step_tol
@@ -628,7 +620,8 @@ def trf(
             )
             ftol_hit = function_change_small(ftol, f_val, fn)
             x, f, aux = x_new, f_new, aux_new
-            gc, Hc = host(g_new), host(H_new)
+            mc = mc_new
+            gc, Hc = mc.g, mc.H
             new_model, rejections = True, 0
             stop = notify(it, f_start, True)
             if converged:

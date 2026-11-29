@@ -103,7 +103,7 @@ X0 = torch.tensor([1.0, 1.0], dtype=D)
 
 
 def system(p):
-    return piazzi.least_squares_system(residuals)(p)
+    return piazzi.residual_model(residuals)(p)
 
 
 def scipy_wrappers():

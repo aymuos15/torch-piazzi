@@ -13,7 +13,6 @@ from ._common import (
     OptimizeResult,
     check_tolerances,
     check_x0,
-    detach_tree,
     function_change_small,
     gradient_small,
     relative_step_small,
@@ -21,7 +20,8 @@ from ._common import (
     transfer,
     unmoved,
 )
-from ._linear_solvers import LinearSolver, cg_solver, dense_solver, diagonal, is_sparse, matvec
+from ._linear_solvers import LinearSolver, resolve_linear_solver
+from ._local_quadratic_model import LocalQuadraticModel, system_loss
 from ._manifolds import Manifold
 from ._progress import with_progress
 
@@ -50,7 +50,7 @@ def gauss_newton(
     damping: str = "identity",
     solve_dtype: torch.dtype = torch.float64,
     solve_device: str | torch.device = "cpu",
-    linear_solver: LinearSolver | None = None,
+    linear_solver: LinearSolver | str | None = None,
     callback: Callback | None = None,
     verbose: bool | int = False,
 ) -> OptimizeResult:
@@ -104,11 +104,15 @@ def gauss_newton(
     diagonal and matrix-vector products.
 
     Args:
-        system (Callable): ``system(x) -> (loss, g, H)``, or ``(loss, g, H, aux)`` with
-            ``has_aux=True``. ``loss`` is a scalar tensor, ``g`` its gradient of shape
-            ``(n,)`` and ``H`` a positive semi-definite curvature model of shape ``(n, n)``,
-            dense or sparse. ``x`` has the shape of ``x0``. Called without gradient
-            tracking. :func:`piazzi.least_squares_system` builds one from residuals.
+        system (Callable): ``system(x) -> model``, a :class:`piazzi.LocalQuadraticModel`, or the
+            tuple ``(loss, g, H)`` (``(loss, g, H, aux)`` with ``has_aux=True``). ``loss`` is a
+            scalar tensor, ``g`` its gradient of shape ``(n,)`` and ``H`` a positive semi-definite
+            curvature model of shape ``(n, n)``, dense or sparse. A model made with
+            :meth:`~piazzi.LocalQuadraticModel.from_jacobian` gives the (weighted) residuals and the
+            Jacobian instead, which ``linear_solver="qr"`` and ``"lsmr"`` need; a model is kept as it
+            is (so a system that creates new tensors at every call saves a copy of ``H``), a tuple is
+            copied. ``x`` has the shape of ``x0``. Called without gradient tracking.
+            :func:`piazzi.residual_model` builds one from residuals.
         x0 (Tensor): starting point, of any shape. ``n`` is its number of elements, or the
             tangent size of ``manifold``.
 
@@ -120,7 +124,7 @@ def gauss_newton(
             ``info.aux``. Default: ``False``
         manifold (Manifold, optional): keeps ``x`` on a manifold such as
             :class:`piazzi.SE3`. ``g`` and ``H`` are then in tangent coordinates at ``x``
-            (:func:`piazzi.least_squares_system` builds them that way when given the same
+            (:func:`piazzi.residual_model` builds them that way when given the same
             manifold), each step is applied as ``x <- manifold.plus(x, step)``, and
             ``max_step`` and ``step_tol`` apply to the tangent step. Default: ``None``
         value_fun (Callable, optional): a cheaper ``value_fun(x) -> loss`` (or
@@ -174,11 +178,15 @@ def gauss_newton(
             Default: ``torch.float64``
         solve_device (str or torch.device, optional): device of the linear solve.
             Default: ``"cpu"``
-        linear_solver (LinearSolver, optional): ``solver(H, g, damping) -> d`` solving
-            ``(H + diag(damping)) d = -g`` (see :data:`piazzi.LinearSolver`).
-            Default: ``None``, which uses :func:`piazzi.dense_solver` for a dense ``H`` and
-            :func:`piazzi.cg_solver` (Jacobi-preconditioned conjugate gradients, which
-            needs ``torchsparsegradutils``) for a sparse one.
+        linear_solver (LinearSolver or str, optional): ``solver(model, damping) -> d`` solving
+            ``(H + diag(damping)) d = -g`` (see :data:`piazzi.LinearSolver`), or one of the names
+            ``"dense"``, ``"cg"`` and ``"qr"`` for :func:`piazzi.dense_solver`, :func:`piazzi.cg_solver`
+            and :func:`piazzi.qr_solver`. ``"qr"`` works on the Jacobian instead of the normal equations
+            (no ``J^T J``, so a better conditioned solve), and needs a ``system`` that gives it:
+            :func:`piazzi.residual_model` does, a ``(loss, g, H)`` tuple does not and raises a
+            :class:`ValueError`. Default: ``None``, which uses :func:`piazzi.dense_solver` for a dense ``H``
+            and :func:`piazzi.cg_solver` (Jacobi-preconditioned conjugate gradients, which needs
+            ``torchsparsegradutils``) for a sparse one.
         callback (Callable, optional): called with an :class:`piazzi.IterationInfo` after
             every iteration, accepted or not; returning ``True`` stops the run.
             Default: ``None``
@@ -200,7 +208,7 @@ def gauss_newton(
 
     See Also:
         - :func:`piazzi.least_squares`: the high-level interface, which builds ``system`` from
-          residuals with :func:`piazzi.least_squares_system` and passes its other keyword arguments
+          residuals with :func:`piazzi.residual_model` and passes its other keyword arguments
           here.
         - :func:`piazzi.dogleg`: a trust-region method on the same systems.
 
@@ -208,7 +216,7 @@ def gauss_newton(
 
         >>> t = torch.linspace(0, 1, 20, dtype=torch.float64)
         >>> y = 2 * torch.exp(-3 * t)
-        >>> system = piazzi.least_squares_system(lambda p: p[0] * torch.exp(-p[1] * t) - y)
+        >>> system = piazzi.residual_model(lambda p: p[0] * torch.exp(-p[1] * t) - y)
         >>> res = piazzi.gauss_newton(system, torch.tensor([1.0, 1.0], dtype=torch.float64))
         >>> res.x
         tensor([2.0000, 3.0000], dtype=torch.float64)
@@ -219,32 +227,33 @@ def gauss_newton(
         raise ValueError(f"damping must be 'identity' or 'marquardt', got {damping!r}")
     check_tolerances(ftol, gtol, xtol)
     callback = with_progress(callback, verbose)
+    linear_solver = resolve_linear_solver(linear_solver)
+    # Only a solver that works on J (QR) needs the Jacobian of a least-squares system; for the others, H is
+    # formed at once and J is let go, so that a large Jacobian does not outlive the assembly of H.
+    needs_jacobian = "J" in getattr(linear_solver, "requires", ())
     x, shape = check_x0(x0)
     counts = {"sys": 0, "f": 0}
 
     def eval_sys(xv):
         with torch.no_grad():
             out = system(xv.reshape(shape))
-        if has_aux:
-            loss, g, H, aux = out
-        else:
-            (loss, g, H), aux = out, None
         counts["sys"] += 1
-        # Copies: a system may write into the same output buffers at every call, and the solver
-        # keeps g and H of the current point while it evaluates trial points.
-        return loss.detach(), detach_tree(aux), g.detach().reshape(-1).clone(), H.detach().clone()
+        # _from_system_output copies: a system may write into the same output buffers at every call, and
+        # the solver keeps g and H of the current point while it evaluates trial points.
+        m = LocalQuadraticModel._from_system_output(out, has_aux)
+        if not needs_jacobian:
+            m = m._as_normal()  # formed in the objective's dtype, as the system used to
+        # On the solve device, in the solve dtype, at once: the copy on the objective's side is not kept
+        # (when nothing needs casting, ``to`` shares the tensors, so there is a single copy of H).
+        return m.loss, m.aux, m._to(solve_device, solve_dtype)
 
     def eval_value(xv):
         with torch.no_grad():
-            loss = value_fun(xv.reshape(shape)) if value_fun is not None else system(xv.reshape(shape))[0]
+            loss = value_fun(xv.reshape(shape)) if value_fun is not None else system_loss(system(xv.reshape(shape)))
         if isinstance(loss, tuple):  # a value_fun that also returns aux
             loss = loss[0]
         counts["f"] += 1
         return loss.detach()
-
-    def all_finite(t):
-        values = t if not is_sparse(t) else (t.coalesce().values() if t.layout == torch.sparse_coo else t.values())
-        return bool(torch.isfinite(values).all())
 
     def host(t):
         return transfer(t, solve_device, solve_dtype)
@@ -278,12 +287,10 @@ def gauss_newton(
         # of a minimiser (accepting it made the run repeat the same search until max_iter).
         return math.isfinite(fn) and (fn <= f_val + c1 * t * gtd or at_noise_floor(fn, f_val, d.abs().max().item()))
 
-    solvers = {}
-
     curvature_seen: list[torch.Tensor | None] = [None]  # largest diag(H) seen so far (marquardt)
 
-    def damping_vector(Hc, lam, current=False):
-        diag = diagonal(Hc)
+    def damping_vector(mc, lam, current=False):
+        diag = mc.diag()
         if damping == "identity":
             return torch.full_like(diag, lam)
         if method == "lm" and not current:
@@ -297,9 +304,9 @@ def gauss_newton(
             curvature_seen[0] = diag
         return lam * diag.clamp(min=1e-12 * diag.max().item())
 
-    def predicted_decrease(Hc, gc, d):
+    def predicted_decrease(mc, d):
         """Decrease of the loss that the quadratic model predicts for the step ``d``."""
-        return -(torch.dot(gc, d) + 0.5 * torch.dot(d, matvec(Hc, d))).item()
+        return -(torch.dot(mc.g, d) + 0.5 * torch.dot(d, mc.matvec(d))).item()
 
     # The Gauss-Newton step estimates the distance to the minimiser only when its ridge is light:
     # the distance checks use their own (at most the default) ridge, and the Gauss-Newton
@@ -311,28 +318,18 @@ def gauss_newton(
         """``d`` if it is a descent direction, else None: no estimate of the distance."""
         return d if torch.dot(gc, d).item() < 0 else None
 
-    def gauss_newton_step(Hc, gc):
+    def gauss_newton_step(mc):
         """The lightly ridged Gauss-Newton step, or None if it is not a descent direction."""
-        return descent_or_none(
-            gc,
-            solve(Hc, gc, check_ridge * (diagonal(Hc).mean().item() if damping == "identity" else 1.0), current=True),
-        )
+        ridge = check_ridge * (mc.diag().mean().item() if damping == "identity" else 1.0)
+        return descent_or_none(mc.g, solve(mc, ridge, current=True))
 
-    def gauss_newton_unmoved(Hc, gc, x):
+    def gauss_newton_unmoved(mc, x):
         """Whether the Gauss-Newton step from ``x`` leaves it unmoved."""
-        d = gauss_newton_step(Hc, gc)
+        d = gauss_newton_step(mc)
         return d is not None and unmoved(manifold, x, retract(manifold, x, transfer(d, x.device, x.dtype)))
 
-    def solve(Hc, gc, lam, current=False):
-        if linear_solver is not None:
-            solver = linear_solver
-        else:
-            key = is_sparse(Hc)
-            if key not in solvers:
-                solvers[key] = cg_solver() if key else dense_solver
-            solver = solvers[key]
-        with torch.no_grad():  # the step is never differentiated; keep custom solvers from recording a graph
-            d = solver(Hc, gc, damping_vector(Hc, lam, current))
+    def solve(mc, lam, current=False):
+        d = mc._solve(damping_vector(mc, lam, current), linear_solver)
         return d * min(1.0, max_step / max(d.abs().max().item(), 1e-12))
 
     def result(n_iter, converged, message):
@@ -353,21 +350,21 @@ def gauss_newton(
         info = IterationInfo(it, x.reshape(shape), f, f_start, aux, accepted, n_fun=counts["f"], n_system=counts["sys"])
         return bool(callback(info))
 
-    f, aux, g, H = eval_sys(x)
+    f, aux, mc = eval_sys(x)
     if not torch.isfinite(f):
         return result(0, False, "objective is not finite at x0")
-    if g.numel() == 0:  # a manifold with no degrees of freedom (e.g. Subset with every entry fixed)
+    if mc.g.numel() == 0:  # a manifold with no degrees of freedom (e.g. Subset with every entry fixed)
         return result(0, True, "no free parameters")
-    gc, Hc = host(g), host(H)
-    lam = tau * (diagonal(Hc).max().item() if damping == "identity" else 1.0)
+    gc = mc.g
+    lam = tau * (mc.diag().max().item() if damping == "identity" else 1.0)
     nu, rejections, have_sys = 2.0, 0, True
     # Levenberg-Marquardt state carried across rejected trials. It is set whenever rejections == 0,
     # which holds at the first iteration and after every accepted step, before it is read.
     pred_first, first_unmoved, gn_checked, gn_pred = math.inf, False, None, None
-    aux_new, g_new, H_new = aux, g, H
+    aux_new, mc_new = aux, mc
     for it in range(max_iter):
         f_val, f_start = f.item(), f
-        if not (all_finite(gc) and all_finite(Hc)):
+        if not mc._is_finite():
             return result(it, False, "gradient or curvature is not finite")
         g_max = gc.abs().max().item()
         if g_max == 0:  # stationary, and H may be singular (e.g. J = 0)
@@ -375,7 +372,7 @@ def gauss_newton(
         if gradient_small(gtol, g_max):
             return result(it, True, "gradient below gtol")
         if method == "gn":
-            d = solve(Hc, gc, gn_ridge * (diagonal(Hc).mean().item() if damping == "identity" else 1.0))
+            d = solve(mc, gn_ridge * (mc.diag().mean().item() if damping == "identity" else 1.0))
             gtd = torch.dot(gc, d).item()
             newton = gtd < 0
             if not newton:  # an indefinite H or an inexact custom solver: fall back to steepest descent
@@ -390,7 +387,7 @@ def gauss_newton(
                 if distance:
                     return result(it + 1, True, "step below the resolution of x")
                 return result(it + 1, False, "line search failed")
-            f_new, aux_new, g_new, H_new = eval_sys(x_new)
+            f_new, aux_new, mc_new = eval_sys(x_new)
             full_unmoved = distance and math.isfinite(f_new.item()) and unmoved(manifold, x, x_new)
             n_bt = 0
 
@@ -399,7 +396,7 @@ def gauss_newton(
                 x_new = retract(manifold, x, t * dx)
                 if torch.equal(x_new, x):  # backtracked to a step that does not change x: failure
                     break
-                f_new, g_new = eval_value(x_new), None
+                f_new, mc_new = eval_value(x_new), None
                 n_bt += 1
             if torch.equal(x_new, x) or not armijo_ok(f_new.item(), f_val, t, gtd, d):
                 notify(it, f_start, False)
@@ -408,18 +405,19 @@ def gauss_newton(
                 if below_noise(-gtd, f_new.item(), f_val):
                     return result(it + 1, True, "predicted decrease below rounding noise")
                 return result(it + 1, False, "line search failed")
-            if g_new is None:
-                f_new, aux_new, g_new, H_new = eval_sys(x_new)
+            if mc_new is None:
+                f_new, aux_new, mc_new = eval_sys(x_new)
             # The full step, not the backtracked t * d: backtracking shortens the step without the
             # minimiser being any closer, so only the full step estimates the distance to it. A
             # large gn_ridge damps the step itself: then the lightly ridged one is judged instead.
             step_vec = d
             if short(d, x) and newton and not gn_step_is_distance:
-                step_vec = gauss_newton_step(Hc, gc)
+                step_vec = gauss_newton_step(mc)
             small_step = step_vec is not None and short(step_vec, x)
             ftol_hit = function_change_small(ftol, f_val, f_new.item())
             x, f, aux = x_new, f_new, aux_new
-            gc, Hc = host(g_new), host(H_new)
+            mc = mc_new
+            gc = mc.g
             stop = notify(it, f_start, True)
             if small_step:
                 return result(it + 1, True, "step below step_tol")
@@ -429,11 +427,11 @@ def gauss_newton(
                 return result(it + 1, False, "stopped by callback")
             continue
         # Levenberg-Marquardt.
-        d = solve(Hc, gc, lam)
+        d = solve(mc, lam)
         # With light damping (at most 1e-3 of the curvature on every coordinate), the damped step
         # is already the Gauss-Newton step to within 0.1 %: no separate Gauss-Newton solve needed.
-        lightly_damped = bool((damping_vector(Hc, lam) <= 1e-3 * diagonal(Hc).abs()).all())
-        pred = predicted_decrease(Hc, gc, d)
+        lightly_damped = bool((damping_vector(mc, lam) <= 1e-3 * mc.diag().abs()).all())
+        pred = predicted_decrease(mc, d)
         if rejections == 0:
             # The prediction of the first trial from this point: rejections raise lam and shrink
             # later predictions, which must not pass for convergence far from a minimiser.
@@ -449,7 +447,7 @@ def gauss_newton(
         if not moved:
             f_new, have_sys = f, False
         elif rejections == 0:  # after an accepted step the trial is usually accepted too
-            f_new, aux_new, g_new, H_new = eval_sys(x_new)
+            f_new, aux_new, mc_new = eval_sys(x_new)
             have_sys = True
         else:
             f_new, have_sys = eval_value(x_new), False
@@ -462,7 +460,7 @@ def gauss_newton(
         accept = rho > 0 or (pred <= 0 and fn <= f_val) or at_noise_floor(fn, f_val, d.abs().max().item())
         if moved and math.isfinite(fn) and accept:
             if not have_sys:
-                f_new, aux_new, g_new, H_new = eval_sys(x_new)
+                f_new, aux_new, mc_new = eval_sys(x_new)
             lam *= max(1.0 / 3.0, 1.0 - (2.0 * rho - 1.0) ** 3)
             nu, rejections = 2.0, 0
             converged = False
@@ -471,11 +469,12 @@ def gauss_newton(
                 # Gauss-Newton step from the same point (one extra solve, no evaluation, unless
                 # the damping is light) is what estimates the distance to the minimiser. Without
                 # a Gauss-Newton descent step there is no such estimate, and no convergence.
-                d_gn = descent_or_none(gc, d) if lightly_damped else gauss_newton_step(Hc, gc)
+                d_gn = descent_or_none(gc, d) if lightly_damped else gauss_newton_step(mc)
                 converged = d_gn is not None and short(d_gn, x)
             ftol_hit = function_change_small(ftol, f_val, fn)
             x, f, aux = x_new, f_new, aux_new
-            gc, Hc = host(g_new), host(H_new)
+            mc = mc_new
+            gc = mc.g
             stop = notify(it, f_start, True)
             if converged:
                 return result(it + 1, True, "step below step_tol")
@@ -490,15 +489,15 @@ def gauss_newton(
             stop = notify(it, f_start, False)
             if first_unmoved and math.isfinite(fn):
                 if gn_checked is None:
-                    gn_checked = gauss_newton_unmoved(Hc, gc, x)
+                    gn_checked = gauss_newton_unmoved(mc, x)
                 if gn_checked:
                     return result(it + 1, True, "step below the resolution of x")
             if below_noise(pred_first, fn, f_val):
                 # The damped first trial's prediction may be small only because lam is large:
                 # the undamped Gauss-Newton step's prediction must be below the noise too.
                 if gn_pred is None:  # without a Gauss-Newton descent step, no evidence (inf)
-                    d_gn = gauss_newton_step(Hc, gc)
-                    gn_pred = math.inf if d_gn is None else predicted_decrease(Hc, gc, d_gn)
+                    d_gn = gauss_newton_step(mc)
+                    gn_pred = math.inf if d_gn is None else predicted_decrease(mc, d_gn)
                 if below_noise(gn_pred, fn, f_val):
                     return result(it + 1, True, "predicted decrease below rounding noise")
             if rejections >= max_rejections:
