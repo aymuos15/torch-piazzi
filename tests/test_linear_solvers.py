@@ -202,7 +202,8 @@ def test_all_finite_looks_at_the_stored_values_of_an_uncoalesced_coo():
         assert not H.is_coalesced()  # and nothing was sorted or copied to find out
 
 
-@CSR_BETA
-def test_diagonal_rejects_other_sparse_layouts():
-    with pytest.raises(ValueError, match="COO, CSR or CSC"):
-        diagonal(spd(4).to_sparse_bsr((2, 2)))
+@pytest.mark.parametrize("layout", ["bsr", "bsc"])
+def test_diagonal_falls_back_to_the_conversion_for_block_layouts(layout):
+    H = spd(8)
+    Hs = H.to_sparse_bsr((2, 2)) if layout == "bsr" else H.to_sparse_bsc((2, 2))
+    torch.testing.assert_close(diagonal(Hs), H.diagonal())

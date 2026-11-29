@@ -16,7 +16,8 @@ def diagonal(H: torch.Tensor) -> torch.Tensor:
 
     The entries are read as stored: a COO tensor is not coalesced (a sort and a copy) and a compressed one is
     not converted to COO, only its compressed indices (the rows of CSR, the columns of CSC) are expanded.
-    ``index_add_`` sums the duplicates of an uncoalesced COO tensor, as ``H @ v`` does.
+    Any other layout is converted to COO first. ``index_add_`` sums the duplicates of an uncoalesced COO
+    tensor, as ``H @ v`` does.
     """
     if not is_sparse(H):
         return H.diagonal()
@@ -31,8 +32,8 @@ def diagonal(H: torch.Tensor) -> torch.Tensor:
         values = H.values()
         expanded = torch.repeat_interleave(torch.arange(H.shape[0], device=H.device), ptr[1:] - ptr[:-1])
         rows, cols = (expanded, stored) if H.layout == torch.sparse_csr else (stored, expanded)
-    else:
-        raise ValueError(f"unsupported sparse layout {H.layout}: use COO, CSR or CSC")
+    else:  # an exotic layout (block formats, say): the generic conversion to COO
+        return diagonal(H.to_sparse_coo())
     on_diag = rows == cols
     out = torch.zeros(H.shape[0], dtype=H.dtype, device=H.device)
     return out.index_add_(0, rows[on_diag], values[on_diag])
