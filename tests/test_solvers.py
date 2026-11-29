@@ -74,7 +74,8 @@ def test_gauss_newton_linear_one_step():
 def test_least_squares_system_matches_autograd(exp_data):
     t, y = exp_data
     theta = torch.tensor([1.7, 0.9], dtype=torch.float64)
-    loss, g, H = piazzi.least_squares_system(lambda th: exp_residuals(th, t, y))(theta)
+    m = piazzi.least_squares_system(lambda th: exp_residuals(th, t, y))(theta)
+    loss, g, H = m.loss, m.g, m.H
     th = theta.clone().requires_grad_(True)
     ref = 0.5 * (exp_residuals(th, t, y) ** 2).sum()
     (g_ref,) = torch.autograd.grad(ref, th)
@@ -183,10 +184,10 @@ def test_gauss_newton_copes_with_a_system_that_reuses_its_buffers(method, exp_da
     g_buf, H_buf = torch.empty(2, dtype=torch.float64), torch.empty(2, 2, dtype=torch.float64)
 
     def buffered(th):
-        loss, g, H = fresh(th)
-        g_buf.copy_(g)
-        H_buf.copy_(H)
-        return loss, g_buf, H_buf
+        m = fresh(th)
+        g_buf.copy_(m.g)
+        H_buf.copy_(m.H)
+        return m.loss, g_buf, H_buf
 
     x0 = torch.tensor([50.0, 10.0], dtype=torch.float64)
     a = piazzi.gauss_newton(fresh, x0, method=method, max_step=10.0, step_tol=1e-10)

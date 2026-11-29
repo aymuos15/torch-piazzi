@@ -26,7 +26,7 @@ from ._common import (
     transfer,
     unmoved,
 )
-from ._linear_solvers import LinearSolver
+from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel, system_loss
 from ._manifolds import Manifold
 from ._progress import with_progress
@@ -165,7 +165,7 @@ def dogleg(
     damping: str = "identity",
     solve_dtype: torch.dtype = torch.float64,
     solve_device: str | torch.device = "cpu",
-    linear_solver: LinearSolver | None = None,
+    linear_solver: LinearSolver | str | None = None,
     callback: Callback | None = None,
     verbose: bool | int = False,
 ) -> OptimizeResult:
@@ -279,7 +279,7 @@ def dogleg(
             Default: ``torch.float64``
         solve_device (str or torch.device, optional): device of the linear solve.
             Default: ``"cpu"``
-        linear_solver (LinearSolver, optional): ``solver(model, damping) -> d``, as for
+        linear_solver (LinearSolver or str, optional): ``solver(model, damping) -> d``, as for
             :func:`piazzi.gauss_newton`. The Gauss-Newton step should be accurate, so use an
             exact solver (the default for a dense ``H``) or a tight ``tol`` for
             :func:`piazzi.cg_solver`. Default: ``None``
@@ -316,6 +316,7 @@ def dogleg(
         raise ValueError("initial_radius and max_radius must be positive")
     check_tolerances(ftol, gtol, xtol)
     callback = with_progress(callback, verbose)
+    linear_solver = resolve_linear_solver(linear_solver)
     x, shape = check_x0(x0)
     counts = {"sys": 0, "f": 0}
 
@@ -326,6 +327,7 @@ def dogleg(
         # _from_system_output copies: a system may write into the same output buffers at every call, and
         # the solver keeps g and H of the current point while it evaluates trial points.
         m = LocalQuadraticModel._from_system_output(out, has_aux)
+        m = m._as_normal()  # H is formed in the objective's dtype, as the system used to; J is let go
         # On the solve device, in the solve dtype, at once: the copy on the objective's side is not kept
         # (when nothing needs casting, ``to`` shares the tensors, so there is a single copy of H).
         return m.loss, m.aux, m._to(solve_device, solve_dtype)

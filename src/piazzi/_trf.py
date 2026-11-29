@@ -33,7 +33,7 @@ from ._common import (
     unmoved,
 )
 from ._dogleg import _Subspace
-from ._linear_solvers import LinearSolver
+from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel, system_loss
 from ._progress import with_progress
 from ._sparse import all_finite, diagonal, is_sparse, matvec
@@ -211,7 +211,7 @@ def trf(
     damping: str = "identity",
     solve_dtype: torch.dtype = torch.float64,
     solve_device: str | torch.device = "cpu",
-    linear_solver: LinearSolver | None = None,
+    linear_solver: LinearSolver | str | None = None,
     callback: Callback | None = None,
     verbose: bool | int = False,
 ) -> OptimizeResult:
@@ -302,7 +302,7 @@ def trf(
             the role of ``x_scale="jac"`` in :func:`scipy.optimize.least_squares`. Default: ``"identity"``
         solve_dtype (torch.dtype, optional): dtype of the linear algebra. Default: ``torch.float64``
         solve_device (str or torch.device, optional): device of the linear algebra. Default: ``"cpu"``
-        linear_solver (LinearSolver, optional): ``solver(model, damping) -> d``, for ``tr_solver="subspace"``
+        linear_solver (LinearSolver or str, optional): ``solver(model, damping) -> d``, for ``tr_solver="subspace"``
             (see :func:`piazzi.gauss_newton`). Default: ``None``
         callback (Callable, optional): called with an :class:`piazzi.IterationInfo` after every iteration,
             accepted or not; returning ``True`` stops the run. Default: ``None``
@@ -336,6 +336,7 @@ def trf(
         raise ValueError("initial_radius must be positive")
     check_tolerances(ftol, gtol, xtol)
     callback = with_progress(callback, verbose)
+    linear_solver = resolve_linear_solver(linear_solver)
     x, shape = check_x0(x0)
     if bounds is None:
         lb = torch.full_like(x, -math.inf)
@@ -366,6 +367,7 @@ def trf(
         # _from_system_output copies: a system may write into the same output buffers at every call, and
         # the solver keeps g and H of the current point while it evaluates trial points.
         m = LocalQuadraticModel._from_system_output(out, has_aux)
+        m = m._as_normal()  # H is formed in the objective's dtype, as the system used to; J is let go
         # On the solve device, in the solve dtype, at once: the copy on the objective's side is not kept
         # (when nothing needs casting, ``to`` shares the tensors, so there is a single copy of H).
         return m.loss, m.aux, m._to(solve_device, solve_dtype)

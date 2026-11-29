@@ -144,6 +144,17 @@ def test_least_squares(device, dtype, placement, method, damping):
 
 @device_dtype
 @placement
+@pytest.mark.parametrize("method", ["lm", "gn"])
+def test_least_squares_with_qr(device, dtype, placement, method):
+    """The Jacobian is moved to the solve device and dtype (a float64 QR on the CPU for an MPS objective)."""
+    fun, x0 = exp_problem(device, dtype)
+    res = piazzi.least_squares(fun, x0, method=method, linear_solver="qr", **solve_options(placement, device, dtype))
+    assert res.converged, res.message
+    assert_result(res, device, dtype, EXP_SOLUTION)
+
+
+@device_dtype
+@placement
 @pytest.mark.parametrize("loss", ["huber", "soft_l1", "cauchy", "arctan"])
 def test_robust_least_squares(device, dtype, placement, loss):
     """Every 10th point is off by 1; each device must find the minimiser the CPU finds in float64.
@@ -180,8 +191,8 @@ def test_sparse_normal_equations(device, dtype, placement, layout, solver):
     dense_system = piazzi.least_squares_system(fun)
 
     def sparse_system(x):
-        loss, g, H = dense_system(x)
-        return loss, g, H.to_sparse_coo() if layout == "coo" else H.to_sparse_csr()
+        m = dense_system(x)
+        return m.loss, m.g, m.H.to_sparse_coo() if layout == "coo" else m.H.to_sparse_csr()
 
     linear_solver = piazzi.dense_solver if solver == "dense" else None
     options = solve_options(placement, device, dtype)

@@ -28,25 +28,72 @@ class LocalQuadraticModel:
     tensors at every call, as the sparse ``H`` of a bundle adjustment does, and the solver saves a
     whole copy of ``H``; the tensors must then not be modified afterwards.
 
+    A least-squares problem can instead give the Jacobian, with :meth:`from_jacobian`: the model then
+    holds the (weighted) residuals ``r`` of shape ``(m,)`` and ``J`` of shape ``(m, n)``, so that
+    ``g = J^T r`` and ``H = J^T J``, and ``H`` is only formed if something asks for it. That is what a
+    linear solver that works on ``J`` (:func:`piazzi.qr_solver`) needs, which avoids squaring the
+    condition number.
+
     The model only holds data: damping, line searches and trust regions belong to the solver. It
-    offers what a solver needs from the curvature without caring whether ``H`` is dense or sparse:
-    :meth:`diag` and :meth:`matvec`; the solvers also use private helpers that move the model to the solve
-    device and dtype, check it for non-finite values and solve the damped system.
+    offers what a solver needs from the curvature without caring how it is stored: :meth:`diag` and
+    :meth:`matvec`; the solvers also use private helpers that move the model to the solve device and
+    dtype, check it for non-finite values and solve the damped system.
 
     Attributes:
         loss (Tensor): the loss at the point (a scalar tensor).
         g (Tensor): the gradient, of shape ``(n,)``.
-        H (Tensor): the curvature model, of shape ``(n, n)``, dense or sparse (COO or CSR).
+        H (Tensor): the curvature model, of shape ``(n, n)``, dense or sparse (COO, CSR or CSC). For a
+            model made by :meth:`from_jacobian`, ``J^T J``, formed the first time it is read.
+        J (Tensor): the Jacobian, of shape ``(m, n)``, or ``None`` for a model that has only ``H``.
+        r (Tensor): the residuals, of shape ``(m,)``, or ``None`` for a model that has only ``H``.
         aux (Any): the auxiliary output at the point (any tree of tensors), or ``None``.
 
     See Also:
         - :func:`piazzi.gauss_newton`: the solver that uses it, which documents ``system``.
     """
 
-    __slots__ = ("H", "aux", "g", "loss")
+    __slots__ = ("J", "_H", "_cache", "aux", "g", "loss", "r")
 
-    def __init__(self, loss: torch.Tensor, g: torch.Tensor, H: torch.Tensor, aux: Any = None):
-        self.loss, self.g, self.H, self.aux = loss, g, H, aux
+    def __init__(self, loss: torch.Tensor, g: torch.Tensor, H: torch.Tensor | None, aux: Any = None):
+        self.loss, self.g, self._H, self.aux = loss, g, H, aux
+        self.J: torch.Tensor | None = None
+        self.r: torch.Tensor | None = None
+        self._cache: dict[str, Any] = {}  # what a linear solver keeps from one solve of this model to the next
+
+    @property
+    def H(self) -> torch.Tensor:
+        if self._H is None:
+            assert self.J is not None  # a model without H has a Jacobian
+            self._H = self.J.T @ self.J
+        return self._H
+
+    @classmethod
+    def from_jacobian(
+        cls, loss: torch.Tensor, r: torch.Tensor, J: torch.Tensor, aux: Any = None
+    ) -> LocalQuadraticModel:
+        """Make the model of a least-squares problem from its residuals and Jacobian.
+
+        ``g = J^T r`` is computed here; ``H = J^T J`` is only formed if a solver reads it. Nothing is
+        copied: the model keeps ``r`` and ``J`` (see the class docstring on ownership). For a robust loss
+        pass the weighted pair, ``sqrt(w) * J`` and the residuals that go with it, so that ``g = J^T r``
+        and ``H = J^T J`` are the gradient and curvature model that you want.
+
+        Args:
+            loss (Tensor): the loss, a scalar tensor.
+            r (Tensor): the residuals, of shape ``(m,)`` (or any shape with ``m`` entries).
+            J (Tensor): the Jacobian of the residuals, of shape ``(m, n)``. It must be dense.
+            aux (Any, optional): an auxiliary output (any tree of tensors). Default: ``None``
+
+        Returns:
+            LocalQuadraticModel: the model, with capabilities ``"J"`` and ``"H"``.
+        """
+        if is_sparse(J):
+            raise ValueError("from_jacobian needs a dense J; pass the normal equations of a sparse J to from_normal")
+        r = r.detach().reshape(-1)
+        J = J.detach()
+        model = cls(loss.detach(), J.T @ r, None, detach_tree(aux))
+        model.J, model.r = J, r
+        return model
 
     @classmethod
     def from_normal(cls, loss: torch.Tensor, g: torch.Tensor, H: torch.Tensor, aux: Any = None) -> LocalQuadraticModel:
@@ -75,7 +122,11 @@ class LocalQuadraticModel:
         """
         if isinstance(out, LocalQuadraticModel):
             aux = detach_tree(out.aux) if has_aux else None
-            return cls(out.loss.detach(), out.g.detach().reshape(-1), out.H.detach(), aux)
+            # H is not read here: a Jacobian model only forms it if a solver asks for it.
+            model = cls(out.loss.detach(), out.g.detach().reshape(-1), None if out._H is None else out._H.detach(), aux)
+            if out.J is not None and out.r is not None:
+                model.J, model.r = out.J.detach(), out.r.detach()
+            return model
         if has_aux:
             loss, g, H, aux = out
         else:
@@ -88,31 +139,59 @@ class LocalQuadraticModel:
         Casts on the side that supports the wider dtype, so that nothing is ever created in float64
         on a device without it (MPS). Returns a model sharing the tensors that need no change.
         """
-        return LocalQuadraticModel(
-            self.loss, transfer(self.g, device, dtype), transfer(self.H, device, dtype), self.aux
+        model = LocalQuadraticModel(
+            self.loss,
+            transfer(self.g, device, dtype),
+            None if self._H is None else transfer(self._H, device, dtype),
+            self.aux,
         )
+        if self.J is not None and self.r is not None:
+            model.J, model.r = transfer(self.J, device, dtype), transfer(self.r, device, dtype)
+        return model
+
+    def _as_normal(self) -> LocalQuadraticModel:
+        """The same model with only ``g`` and ``H``: ``H`` is formed, ``J`` and ``r`` are let go.
+
+        For a solver that only needs the normal equations, so that a large Jacobian does not outlive
+        the assembly of ``H``.
+        """
+        return self if self.J is None else LocalQuadraticModel(self.loss, self.g, self.H, self.aux)
 
     def _is_finite(self) -> bool:
-        """Whether every entry of ``g`` and ``H`` is finite (for a sparse ``H``, every stored value)."""
-        return all_finite(self.g) and all_finite(self.H)
+        """Whether every entry of ``g`` and of ``H`` is finite, or of ``J`` if ``H`` has not been formed."""
+        curvature = self._H if self._H is not None else self.J
+        assert curvature is not None
+        return all_finite(self.g) and all_finite(curvature)
 
     def diag(self) -> torch.Tensor:
-        """The diagonal of ``H``, of shape ``(n,)``."""
-        return diagonal(self.H)
+        """The diagonal of ``H``, of shape ``(n,)``.
+
+        For a Jacobian model whose ``H`` is not formed, it is the squared column norms of ``J``.
+        """
+        if self._H is None:
+            assert self.J is not None
+            return (self.J * self.J).sum(dim=0)
+        return diagonal(self._H)
 
     def matvec(self, v: torch.Tensor) -> torch.Tensor:
-        """``H @ v`` for a vector ``v`` of shape ``(n,)``."""
-        return matvec(self.H, v)
+        """``H @ v`` for a vector ``v`` of shape ``(n,)``.
+
+        For a Jacobian model whose ``H`` is not formed, it is ``J^T (J v)``.
+        """
+        if self._H is None:
+            assert self.J is not None
+            return self.J.T @ (self.J @ v)
+        return matvec(self._H, v)
 
     @property
     def _is_sparse(self) -> bool:
         """Whether ``H`` has a sparse layout."""
-        return is_sparse(self.H)
+        return self._H is not None and is_sparse(self._H)
 
     @property
     def capabilities(self) -> frozenset[str]:
-        """The set of what this model gives a linear solver. It holds ``"H"``, the curvature matrix, dense or sparse."""
-        return frozenset({"H"})
+        """What this model gives a linear solver, as a set, always ``"H"`` and also ``"J"`` for a Jacobian model."""
+        return frozenset({"H"}) if self.J is None else frozenset({"H", "J"})
 
     def _solve(self, damping: torch.Tensor, linear_solver: LinearSolver | None = None) -> torch.Tensor:
         """The step ``d`` that solves ``(H + diag(damping)) d = -g``.

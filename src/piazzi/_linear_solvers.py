@@ -22,7 +22,7 @@ from ._sparse import diagonal, is_sparse, matvec
 if TYPE_CHECKING:
     from ._local_quadratic_model import LocalQuadraticModel
 
-__all__ = ["LinearSolver", "cg_solver", "dense_solver"]
+__all__ = ["LinearSolver", "cg_solver", "dense_solver", "qr_solver"]
 
 #: Signature of a linear solver for :func:`piazzi.gauss_newton`: ``solver(model, damping) -> d``
 #: solves ``(H + diag(damping)) d = -g`` for the :class:`~piazzi.LocalQuadraticModel` ``model``
@@ -47,6 +47,51 @@ def dense_solver(model: LocalQuadraticModel, damping: torch.Tensor) -> torch.Ten
     """
     H = model.H.to_dense() if is_sparse(model.H) else model.H
     return torch.linalg.solve(H + torch.diag(damping), -model.g)
+
+
+def qr_solver() -> LinearSolver:
+    """Make a solver that works on the Jacobian by QR, without forming ``J^T J``.
+
+    Forming the normal equations squares the condition number of the problem; solving the damped
+    least-squares problem ``min ||J d + r||^2 + sum(damping * d^2)`` by QR does not, as in MINPACK's
+    ``lmder`` (``method="lm"`` of :func:`scipy.optimize.least_squares`). It needs a model that has the
+    Jacobian, made by :meth:`piazzi.LocalQuadraticModel.from_jacobian` (what :func:`piazzi.least_squares`
+    gives); a model with only ``H`` makes the solve raise a :class:`ValueError`.
+
+    The QR factorisation of ``J`` is done once per model, as the triangular factor ``R`` of ``[J, -r]``
+    (a temporary copy of ``J`` with the extra column is factorised, and ``Q`` is never stored), and kept with the
+    model. Each damping value then
+    costs the QR of the small ``(k + n, n)`` matrix ``[R; diag(sqrt(damping))]``, with ``k = min(m, n)``, so a
+    rejected trial that raises the damping needs no new pass over ``J``.
+
+    Returns:
+        LinearSolver: ``solver(model, damping) -> d``, for the ``linear_solver`` argument of
+        :func:`piazzi.gauss_newton`, also selected by ``linear_solver="qr"``.
+    """
+    return _QRSolver()
+
+
+class _QRSolver:
+    """The solver of :func:`qr_solver`: a callable that says in ``requires`` what it needs from the model."""
+
+    requires = frozenset({"J"})
+
+    def __call__(self, model: LocalQuadraticModel, damping: torch.Tensor) -> torch.Tensor:
+        J, r = model.J, model.r
+        assert J is not None and r is not None  # the model has the "J" capability: `requires` says so
+        factor = model._cache.get("qr")
+        if factor is None:
+            m, n = J.shape
+            k = min(m, n)
+            # The triangular factor of [J, -r]: R in the first n columns, c = Q^T (-r) in the last one.
+            R_aug = torch.linalg.qr(torch.cat([J, -r[:, None]], dim=1), mode="r").R
+            factor = model._cache["qr"] = (R_aug[:k, :n], R_aug[:k, n])
+        R, c = factor
+        n = R.shape[1]
+        A = torch.cat([R, torch.diag(damping.sqrt())])
+        b = torch.cat([c, c.new_zeros(n)])
+        Q, R2 = torch.linalg.qr(A)
+        return torch.linalg.solve_triangular(R2, (Q.T @ b)[:, None], upper=True)[:, 0]
 
 
 def cg_solver(
@@ -135,3 +180,13 @@ def cg_solver(
                 return d if torch.isfinite(d).all() else -g
 
     return solve
+
+
+def resolve_linear_solver(linear_solver: LinearSolver | str | None) -> LinearSolver | None:
+    """A solver given by name (``"dense"``, ``"cg"``, ``"qr"``) as a callable; a callable or ``None`` as it is."""
+    if linear_solver is None or callable(linear_solver):
+        return linear_solver
+    named = {"dense": lambda: dense_solver, "cg": cg_solver, "qr": qr_solver}
+    if linear_solver not in named:
+        raise ValueError(f"linear_solver must be a callable, None or one of {sorted(named)}, got {linear_solver!r}")
+    return named[linear_solver]()

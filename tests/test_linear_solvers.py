@@ -105,8 +105,8 @@ def test_gauss_newton_with_sparse_hessian(method, damping, layout):
     dense_system = piazzi.least_squares_system(fun)
 
     def sparse_system(x):
-        loss, g, H = dense_system(x)
-        return loss, g, H.to_sparse_coo() if layout == "coo" else H.to_sparse_csr()
+        m = dense_system(x)
+        return m.loss, m.g, m.H.to_sparse_coo() if layout == "coo" else m.H.to_sparse_csr()
 
     kwargs = {"method": method, "damping": damping, "step_tol": 1e-10}
     a = piazzi.gauss_newton(dense_system, x0, **kwargs)

@@ -281,7 +281,8 @@ def test_so3_rotation_fit():
 
 def test_least_squares_system_tangent_shapes(registration):
     residuals, *_ = registration
-    _, g, H = piazzi.least_squares_system(residuals, manifold=piazzi.SE3())(random_pose(4))
+    m = piazzi.least_squares_system(residuals, manifold=piazzi.SE3())(random_pose(4))
+    g, H = m.g, m.H
     assert g.shape == (6,) and H.shape == (6, 6)
     assert torch.linalg.matrix_rank(H).item() == 6
 
@@ -340,7 +341,8 @@ def test_least_squares_with_no_free_parameters(method, damping):
     res = piazzi.least_squares(lambda x: x - 0.5, x0, manifold=FIXED, method=method, damping=damping)
     assert res.converged and res.message == "no free parameters"
     torch.testing.assert_close(res.x, x0)
-    loss, g, H = piazzi.least_squares_system(lambda x: x - 0.5, manifold=FIXED)(x0)
+    m = piazzi.least_squares_system(lambda x: x - 0.5, manifold=FIXED)(x0)
+    loss, g, H = m.loss, m.g, m.H
     assert g.shape == (0,) and H.shape == (0, 0) and loss.item() == pytest.approx(0.5 * (0.25 + 2.25 + 6.25))
 
 

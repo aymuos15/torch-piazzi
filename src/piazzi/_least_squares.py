@@ -11,6 +11,7 @@ import torch.utils._pytree as pytree
 from ._common import OptimizeResult, quiet_jvp_warnings
 from ._dogleg import dogleg
 from ._gauss_newton import gauss_newton
+from ._local_quadratic_model import LocalQuadraticModel
 from ._losses import Loss, check_loss, rho_and_derivatives, robust_cost
 from ._manifolds import Manifold, XScale, scaled_manifold
 from ._trf import trf
@@ -41,14 +42,17 @@ def least_squares_system(
     curvature: str = "irls",
     manifold: Manifold | None = None,
 ) -> Callable:
-    """Build normal equations from residuals, for :func:`piazzi.gauss_newton`.
+    """Build a system from residuals, for :func:`piazzi.gauss_newton`.
 
-    The returned ``system(x)`` gives ``(loss, g, H)`` for the cost
+    The returned ``system(x)`` gives a :class:`piazzi.LocalQuadraticModel` of the cost
     ``F = 0.5 * sum(C^2 * rho(z))`` with ``z = (r / C)^2`` and ``C = f_scale``, as in
-    :func:`scipy.optimize.least_squares`. With the default ``loss="linear"`` this is
-    ``F = 0.5 * ||r||^2``, ``g = J^T r`` and ``H = J^T J``. For a robust loss the gradient is
-    ``g = J^T (rho'(z) * r)`` and ``H = J^T diag(w) J``, with weights ``w`` set by
-    ``curvature``. The Jacobian ``J`` of shape ``(m, n)`` comes from forward-mode autodiff
+    :func:`scipy.optimize.least_squares`, made by :meth:`~piazzi.LocalQuadraticModel.from_jacobian`. With
+    the default ``loss="linear"`` this is ``F = 0.5 * ||r||^2``, ``g = J^T r`` and ``H = J^T J``. For a
+    robust loss the gradient is ``g = J^T (rho'(z) * r)`` and ``H = J^T diag(w) J``, with weights ``w`` set
+    by ``curvature``; the model holds the weighted pair ``sqrt(w) * J`` and the residuals that go with it
+    (Ceres Solver's corrector), so that ``g`` and ``H`` are those and a solver that works on the Jacobian,
+    such as :func:`piazzi.qr_solver`, solves the same problem. ``H`` is only formed if a solver reads
+    it. The Jacobian ``J`` of shape ``(m, n)`` comes from forward-mode autodiff
     (:func:`torch.func.jacfwd`), which is cheap when there are few parameters. For large or
     structured problems, write ``system`` by hand and reduce ``J^T J`` without
     materialising ``J``.
@@ -87,8 +91,9 @@ def least_squares_system(
             Default: ``None``
 
     Returns:
-        Callable: ``system(x) -> (loss, g, H)``, or ``(loss, g, H, aux)`` with ``has_aux``,
-        with ``g`` of shape ``(n,)`` and ``H`` of shape ``(n, n)``.
+        Callable: ``system(x) -> model``, a :class:`piazzi.LocalQuadraticModel` with ``g`` of shape ``(n,)``,
+        ``H`` of shape ``(n, n)``, the Jacobian ``J`` and the residuals ``r``, and, with ``has_aux``, the
+        auxiliary output as ``model.aux``.
 
     See Also:
         - :func:`piazzi.least_squares`: the high-level interface, which builds and solves this system
@@ -138,11 +143,14 @@ def least_squares_system(
             rho, d1, d2 = rho_and_derivatives(z, loss)
             loss_val = 0.5 * f_scale**2 * rho.sum()
             w = d1 if curvature == "irls" else (d1 + 2 * d2 * z).clamp(min=torch.finfo(r.dtype).eps)
-            g, H = J.T @ (d1 * r), J.T @ (w[:, None] * J)
+            # The weighted pair: J_w^T J_w = J^T diag(w) J and J_w^T r_w = J^T (rho' * r). With the irls weights
+            # (w = rho') r_w = sqrt(w) * r; otherwise w is at least eps, so the division is safe.
+            sqrt_w = w.sqrt()
+            J = sqrt_w[:, None] * J
+            r = sqrt_w * r if curvature == "irls" else d1 * r / sqrt_w
         else:
             loss_val = 0.5 * torch.dot(r, r)
-            g, H = J.T @ r, J.T @ J
-        return (loss_val, g, H, aux) if has_aux else (loss_val, g, H)
+        return LocalQuadraticModel.from_jacobian(loss_val, r, J, aux)
 
     return system
 
