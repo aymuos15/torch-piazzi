@@ -33,8 +33,8 @@ from ._common import (
     unmoved,
 )
 from ._dogleg import _Subspace
-from ._linear_solvers import LinearSolver, default_solver, diagonal, is_sparse, matvec
-from ._local_quadratic_model import LocalQuadraticModel, all_finite, system_loss
+from ._linear_solvers import LinearSolver, default_solver
+from ._local_quadratic_model import LocalQuadraticModel, all_finite, diagonal, is_sparse, matvec, system_loss
 from ._progress import with_progress
 
 __all__ = ["trf"]

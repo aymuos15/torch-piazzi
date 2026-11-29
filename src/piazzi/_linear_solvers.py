@@ -11,12 +11,11 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Callable
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 import torch
 
-if TYPE_CHECKING:
-    from ._local_quadratic_model import LocalQuadraticModel
+from ._local_quadratic_model import LocalQuadraticModel, diagonal, is_sparse, matvec
 
 __all__ = ["LinearSolver", "cg_solver", "dense_solver"]
 
@@ -24,27 +23,7 @@ __all__ = ["LinearSolver", "cg_solver", "dense_solver"]
 #: solves ``(H + diag(damping)) d = -g`` for the :class:`~piazzi.LocalQuadraticModel` ``model``
 #: (``model.H`` of shape ``(n, n)``, dense or sparse COO or CSR, and ``model.g`` of shape
 #: ``(n,)``), with ``damping`` and ``d`` of shape ``(n,)``.
-LinearSolver = Callable[["LocalQuadraticModel", torch.Tensor], torch.Tensor]
-
-
-def is_sparse(H: torch.Tensor) -> bool:
-    return H.layout != torch.strided
-
-
-def diagonal(H: torch.Tensor) -> torch.Tensor:
-    """Diagonal of a dense or sparse (COO/CSR) square matrix."""
-    if not is_sparse(H):
-        return H.diagonal()
-    coo = (H if H.layout == torch.sparse_coo else H.to_sparse_coo()).coalesce()
-    rows, cols = coo.indices()
-    on_diag = rows == cols
-    out = torch.zeros(H.shape[0], dtype=H.dtype, device=H.device)
-    return out.index_add_(0, rows[on_diag], coo.values()[on_diag])
-
-
-def matvec(H: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    """``H @ v`` for a dense or sparse ``H`` and a vector ``v``."""
-    return (H @ v[:, None])[:, 0] if is_sparse(H) else H @ v
+LinearSolver = Callable[[LocalQuadraticModel, torch.Tensor], torch.Tensor]
 
 
 def default_solver(model: LocalQuadraticModel) -> LinearSolver:

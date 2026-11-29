@@ -5,7 +5,7 @@ import pytest
 import torch
 
 import piazzi
-from piazzi._linear_solvers import diagonal, matvec
+from piazzi._local_quadratic_model import diagonal, matvec
 
 D = torch.float64
 

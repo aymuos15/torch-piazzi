@@ -7,7 +7,6 @@ from typing import Any
 import torch
 
 from ._common import detach_tree, transfer
-from ._linear_solvers import diagonal, is_sparse, matvec
 
 __all__ = ["LocalQuadraticModel"]
 
@@ -109,3 +108,23 @@ def all_finite(t: torch.Tensor) -> bool:
 def system_loss(out: Any) -> torch.Tensor:
     """The loss of what a ``system`` returned (a model, or a tuple whose first element is the loss)."""
     return out.loss if isinstance(out, LocalQuadraticModel) else out[0]
+
+
+def is_sparse(H: torch.Tensor) -> bool:
+    return H.layout != torch.strided
+
+
+def diagonal(H: torch.Tensor) -> torch.Tensor:
+    """Diagonal of a dense or sparse (COO/CSR) square matrix."""
+    if not is_sparse(H):
+        return H.diagonal()
+    coo = (H if H.layout == torch.sparse_coo else H.to_sparse_coo()).coalesce()
+    rows, cols = coo.indices()
+    on_diag = rows == cols
+    out = torch.zeros(H.shape[0], dtype=H.dtype, device=H.device)
+    return out.index_add_(0, rows[on_diag], coo.values()[on_diag])
+
+
+def matvec(H: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """``H @ v`` for a dense or sparse ``H`` and a vector ``v``."""
+    return (H @ v[:, None])[:, 0] if is_sparse(H) else H @ v

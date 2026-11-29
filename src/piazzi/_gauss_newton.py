@@ -20,8 +20,8 @@ from ._common import (
     transfer,
     unmoved,
 )
-from ._linear_solvers import LinearSolver, default_solver, diagonal, matvec
-from ._local_quadratic_model import LocalQuadraticModel, all_finite, system_loss
+from ._linear_solvers import LinearSolver, default_solver
+from ._local_quadratic_model import LocalQuadraticModel, all_finite, diagonal, matvec, system_loss
 from ._manifolds import Manifold
 from ._progress import with_progress
 
