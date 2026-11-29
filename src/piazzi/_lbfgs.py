@@ -167,9 +167,9 @@ def lbfgs(
             the coordinates it works in, so variables of very different sizes or units (a translation in mm and a
             rotation in radians) are best given a scale, the size of a unit change of each. A float, or a tensor
             with one entry per variable (per tangent coordinate with a ``manifold``, for example 6 for
-            :class:`piazzi.SE3`), positive and finite. The result, the callbacks and ``fun`` see ``x`` itself.
-            Equivalent to wrapping the manifold in :class:`piazzi.Scaled`. Does not combine with ``bounds``.
-            Default: ``None``
+            :class:`piazzi.SE3`; for a :class:`piazzi.Product`, one entry per tangent coordinate of all the
+            blocks, in order), positive and finite. The result, the callbacks and ``fun`` see ``x`` itself. Does
+            not combine with ``bounds``. Default: ``None``
         bounds (tuple or Tensor, optional): the box ``lb <= x <= ub`` to minimise in, with L-BFGS-B (see above):
             a ``(lb, ub)`` pair, each a float or a tensor of the shape of ``x0`` (``-inf`` / ``inf`` for
             none), an ``(n, 2)`` tensor of ``(min, max)`` rows, or an object with ``lb`` and ``ub``

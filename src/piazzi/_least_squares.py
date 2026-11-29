@@ -196,10 +196,10 @@ def least_squares(
             of Levenberg-Marquardt and the trust region of the dog-leg (``damping="identity"``), ``max_step``, and
             the step of :func:`piazzi.finite_difference` (give it the same ``x_scale``). A float, or a tensor with one
             entry per variable (per tangent coordinate with a ``manifold``, for example 6 for
-            :class:`piazzi.SE3`: three translations and
-            three rotations in radians), positive and finite. ``fun`` and the result see ``x`` itself. Equivalent
-            to wrapping the manifold in :class:`piazzi.Scaled`; not supported by ``method="trf"``, which scales its
-            variables by itself (see ``damping``). Default: ``None``
+            :class:`piazzi.SE3`: three translations and three rotations in radians; for a :class:`piazzi.Product`,
+            one entry per tangent coordinate of all the blocks, in order), positive and finite. ``fun`` and the
+            result see ``x`` itself. Not supported by ``method="trf"``, which scales its variables by itself (see
+            ``damping``). Default: ``None``
         bounds (tuple, optional): ``(lb, ub)``, each a float or a tensor of the shape of ``x0``
             (``-inf`` / ``inf`` for none), for ``method="trf"``; see :func:`piazzi.trf`. Other methods
             raise a :class:`ValueError`. Default: ``None``

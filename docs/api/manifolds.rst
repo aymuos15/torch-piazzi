@@ -15,7 +15,6 @@ Manifolds
 .. autoclass:: SO3
 .. autoclass:: SE3
 .. autoclass:: Product
-.. autoclass:: Scaled
 
 Lie-group maps
 --------------

@@ -82,7 +82,6 @@ The built-in losses by name are in :data:`LOSSES`.
    SO3
    SE3
    Product
-   Scaled
    so3_exp
    so3_log
    so3_hat
