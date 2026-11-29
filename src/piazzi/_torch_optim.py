@@ -39,6 +39,14 @@ def torch_optimizer(
     non-monotone optimisers (Adam, SGD, Rprop, ...) need not be the last iterate; ``IterationInfo``
     reports the current iterate, and its ``best_fun`` the value of that best point so far. Points with
     a non-finite value are never returned.
+
+    A non-finite value or gradient is an uphill step for the optimiser: the closure reports a large finite
+    value and a zero gradient, so that the line search of ``torch.optim.LBFGS`` shrinks the step (torch's own
+    line search raises an ``IndexError`` on NaN, and loses its step on ``inf``). If the run ends on such a
+    point, or an optimiser without a line search steps onto one, it stops with ``"non-finite value"`` at the
+    best point; if the line search gives up without moving, with ``"line search failed: non-finite value"``.
+    An exception raised by the optimiser itself ends the run with ``converged=False`` and a message, also at
+    the best point; an exception raised by ``fun`` propagates.
     """
     x, shape = check_x0(x0)
     lbfgs = issubclass(optimizer, torch.optim.LBFGS)
@@ -51,22 +59,35 @@ def torch_optimizer(
     param = x.reshape(shape).clone().requires_grad_(True)
     opt = optimizer([param], **optimizer_options)
     cache: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, object]] = []
-    counts = {"fg": 0}
+    counts = {"fg": 0, "bad": 0}  # evaluations, and those with a non-finite value or gradient
     best: list[tuple[torch.Tensor, torch.Tensor, object]] = []  # [(x, value, aux)] of the best finite point
+    user_errors: list[Exception] = []  # exceptions raised by fun, which must reach the caller
 
     def evaluate():
         """``(x, value, gradient, aux)`` at the current point, from the cache if possible."""
         xv = param.detach()
+        if not bool(torch.isfinite(xv).all()):
+            # The optimiser computed a non-finite step (torch's line searches do, from an infinite value):
+            # fun is not called there, and nothing is counted.
+            return (xv.clone(), torch.full((), math.nan, dtype=xv.dtype, device=xv.device), torch.zeros_like(xv), None)
         for entry in cache:
             if torch.equal(entry[0], xv):
                 return entry
         # fun gets a copy: the optimiser updates param in place, which would change any aux
         # (or anything else fun keeps) that is a view of x.
         xg = xv.clone().requires_grad_(True)
-        with torch.enable_grad():
-            loss, aux = split_aux(fun(xg), has_aux)
-            (grad,) = torch.autograd.grad(loss, xg)
-        entry = (xv.clone(), loss.detach(), grad.detach(), detach_tree(aux))
+        try:
+            with torch.enable_grad():
+                loss, aux = split_aux(fun(xg), has_aux)
+                (grad,) = torch.autograd.grad(loss, xg)
+        except Exception as e:
+            user_errors.append(e)  # raised by the user's function: never swallowed, see below
+            raise
+        loss, grad = loss.detach(), grad.detach()
+        if math.isfinite(loss.item()) and not bool(torch.isfinite(grad).all()):
+            loss = torch.full_like(loss, math.inf)  # a point whose gradient is unusable counts as non-finite
+        counts["bad"] += not math.isfinite(loss.item())
+        entry = (xv.clone(), loss, grad, detach_tree(aux))
         cache.append(entry)
         counts["fg"] += 1
         # The best point evaluated, ties going to the later one; costs no evaluation.
@@ -76,6 +97,13 @@ def torch_optimizer(
 
     def closure():
         _, loss, grad, _ = evaluate()
+        if not math.isfinite(loss.item()):
+            # A non-finite value (or gradient) is an uphill step to the optimiser. Returned as it is, NaN
+            # compares false everywhere and leaves torch's strong Wolfe bracket empty, which raises an
+            # IndexError (torch/optim/lbfgs.py, _strong_wolfe), and +inf makes its cubic interpolation return
+            # a NaN step. A large finite value above the current one, with a zero gradient, makes it shrink.
+            param.grad = torch.zeros_like(param)
+            return f + 10 * (f.abs() + 1)
         param.grad = grad.clone()  # the optimiser may modify it in place
         return loss
 
@@ -119,9 +147,17 @@ def torch_optimizer(
                 return result(it, False, "max_eval reached")
             # LBFGS counts the (memoised) evaluation at the start of the step against max_eval.
             group["max_eval"] = eval_budget - counts["fg"] + 1
-        x_old, f_old, aux_old = param.detach().clone(), f, aux
-        # torch's stubs type the closure as returning a float; optimisers accept a tensor loss.
-        opt.step(cast(Any, closure))
+        x_old, f_old, aux_old, bad_before = param.detach().clone(), f, aux, counts["bad"]
+        try:
+            # torch's stubs type the closure as returning a float; optimisers accept a tensor loss.
+            opt.step(cast(Any, closure))
+        except Exception as e:
+            if any(e is u for u in user_errors):
+                raise  # the user's function failed: that is theirs to see, not a result
+            # The optimiser itself failed (an upstream bug): end the run with the best point, not an exception.
+            with torch.no_grad():
+                param.copy_(x_old)
+            return result(it, False, f"optimiser raised {type(e).__name__}: {e}")
         f, g, aux = current()
         if not math.isfinite(f.item()):
             with torch.no_grad():
@@ -138,6 +174,10 @@ def torch_optimizer(
             it, param.detach().clone(), f, f_old, aux, True, n_fun_grad=counts["fg"], best_fun=best[0][1].clone()
         )
         stop = callback is not None and bool(callback(info))
+        if lbfgs and counts["bad"] > bad_before and step == 0.0:
+            # The line search met a non-finite point and gave up without moving: not a minimiser. (Left
+            # alone it would pass the zero-step test below as "step below tolerance_change".)
+            return result(it + 1, False, "line search failed: non-finite value")
         if lbfgs:
             # Upstream's tests; a zero step means the directional derivative was above
             # -tolerance_change, and LBFGS stopped without moving.

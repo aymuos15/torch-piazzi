@@ -260,3 +260,100 @@ def test_converged_is_not_reported_away_from_the_tested_point():
     assert far.x.item() == 0.0 and not far.converged and "not the best point evaluated" in far.message
     near = run([[1.0], [1.0004], [1.0007]])  # the best point is within step_tol of the last iterate
     assert near.x.item() == 1.0 and near.converged and near.message == "step below step_tol"
+
+
+def undefined_far_away(kind):
+    """``(x - 0.1)^2`` with a non-finite value, ``inf`` value or NaN gradient where ``x < -0.5`` (#62)."""
+
+    def fun(x):
+        v = ((x - 0.1) ** 2).sum()
+        bad = x.min() < -0.5
+        if kind == "nan":
+            return torch.where(bad, torch.full_like(v, math.nan), v)
+        if kind == "inf":
+            return torch.where(bad, torch.full_like(v, math.inf), v)
+        if bad:  # finite value, NaN gradient: sqrt has an infinite slope at 0, times the zero slope of x * 0
+            return v + torch.sqrt((x * 0).sum())
+        return v
+
+    return fun
+
+
+@pytest.mark.parametrize("kind", ["nan", "inf", "nan_gradient"])
+@pytest.mark.parametrize("lr", [10.0, 3.0, 1.0])
+def test_lbfgs_strong_wolfe_survives_a_non_finite_trial_point(kind, lr):
+    """torch's strong Wolfe search raises an IndexError on NaN; piazzi ends the run cleanly (#62)."""
+    fun, x0 = undefined_far_away(kind), torch.tensor([1.0], dtype=F64)
+    res = piazzi.minimize(fun, x0, torch.optim.LBFGS, options={"line_search_fn": "strong_wolfe", "lr": lr})
+    assert torch.isfinite(res.x).all() and torch.isfinite(res.fun)
+    assert res.fun <= fun(x0)
+    if res.converged:
+        assert res.x.item() == pytest.approx(0.1, abs=1e-4), res.message
+    else:
+        assert res.message
+    assert res.n_fun_grad <= 100
+
+
+def test_lbfgs_strong_wolfe_recovers_from_an_undefined_first_trial():
+    res = piazzi.minimize(
+        undefined_far_away("nan"),
+        torch.tensor([1.0], dtype=F64),
+        torch.optim.LBFGS,
+        options={"line_search_fn": "strong_wolfe", "lr": 10.0},
+    )
+    assert res.converged and res.x.item() == pytest.approx(0.1, abs=1e-6)
+
+
+def test_lbfgs_strong_wolfe_failed_search_is_not_convergence():
+    # Undefined everywhere but at x0: the search gives up without moving. The zero step must not be reported
+    # as "step below tolerance_change".
+    def fun(x):
+        v = ((x - 0.1) ** 2).sum()
+        return v if x.item() == 1.0 else v * math.nan
+
+    res = piazzi.minimize(
+        fun, torch.tensor([1.0], dtype=F64), torch.optim.LBFGS, options={"line_search_fn": "strong_wolfe"}
+    )
+    assert not res.converged and res.message == "line search failed: non-finite value"
+    assert res.x.item() == 1.0
+
+
+@pytest.mark.parametrize("kind", ["nan", "inf", "nan_gradient"])
+def test_first_order_optimisers_step_onto_a_non_finite_point(kind):
+    res = piazzi.minimize(
+        undefined_far_away(kind), torch.tensor([1.0], dtype=F64), torch.optim.SGD, options={"lr": 5.0}
+    )
+    assert not res.converged and res.message == "non-finite value"
+    assert torch.isfinite(res.x).all() and res.x.item() == 1.0
+
+
+class Failing(torch.optim.Optimizer):
+    """Takes one real step, then raises, like an optimiser with a bug of its own."""
+
+    def __init__(self, params):
+        super().__init__(params, {})
+        self.n = 0
+
+    def step(self, closure=None):
+        closure()
+        self.n += 1
+        if self.n == 2:
+            raise RuntimeError("boom")
+        with torch.no_grad():
+            self.param_groups[0]["params"][0].mul_(0.5)
+
+
+def test_an_exception_from_the_optimiser_ends_the_run_at_the_best_point():
+    res = piazzi.minimize(lambda x: (x**2).sum(), torch.tensor([4.0], dtype=F64), Failing)
+    assert not res.converged and res.message == "optimiser raised RuntimeError: boom"
+    assert res.x.item() == 2.0 and res.fun.item() == 4.0  # the best point evaluated, after one halving
+
+
+def test_an_exception_from_fun_propagates():
+    def fun(x):
+        if x.item() < 3.0:
+            raise ValueError("bad point")
+        return (x**2).sum()
+
+    with pytest.raises(ValueError, match="bad point"):
+        piazzi.minimize(fun, torch.tensor([4.0], dtype=F64), Failing)
