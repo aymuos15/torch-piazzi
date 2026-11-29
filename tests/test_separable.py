@@ -220,7 +220,9 @@ def test_correlation_cost_matches_weighted_pearson(weights, absolute, sign):
 def test_correlation_is_invariant_to_gain_and_offset():
     f = bump(torch.tensor([0.3, 1.2], dtype=F64))
     g = bump(torch.tensor([-0.2, 0.9], dtype=F64))
-    torch.testing.assert_close(piazzi.correlation_residual(3 * f - 2, g), piazzi.correlation_residual(f, g))
+    torch.testing.assert_close(
+        piazzi.correlation_residual(3 * f - 2, g, absolute=False), piazzi.correlation_residual(f, g, absolute=False)
+    )
     torch.testing.assert_close(
         piazzi.correlation_residual(-3 * f - 2, g, absolute=True), piazzi.correlation_residual(f, g, absolute=True)
     )
@@ -290,8 +292,8 @@ def test_correlation_absolute_aligns_inverted_contrast():
     assert res.converged, res.message
     torch.testing.assert_close(res.x, torch.tensor([0.4, 1.0], dtype=F64), atol=1e-6, rtol=1e-6)
     assert res.fun.item() < 1e-10  # rho = -1
-    # Without absolute=True, the solver maximises rho, and moves the bump away from the dip.
-    plain = piazzi.least_squares(lambda p: piazzi.correlation_residual(bump(p), fixed), p0)
+    # With absolute=False, the solver maximises rho, and moves the bump away from the dip.
+    plain = piazzi.least_squares(lambda p: piazzi.correlation_residual(bump(p), fixed, absolute=False), p0)
     assert abs(plain.x[0].item() - 0.4) > 1.0
 
 
@@ -316,6 +318,12 @@ def test_correlation_gauge_parameter_is_a_null_direction():
     res = piazzi.least_squares(fun, p)
     assert res.converged, res.message
     torch.testing.assert_close(res.x[:2], torch.tensor([0.4, 0.8], dtype=F64), atol=1e-6, rtol=1e-6)
+
+
+def test_correlation_default_maximises_absolute_rho():
+    f = bump(torch.tensor([0.3, 1.2], dtype=F64))
+    g = -bump(torch.tensor([-0.2, 0.9], dtype=F64))
+    torch.testing.assert_close(piazzi.correlation_residual(f, g), piazzi.correlation_residual(f, g, absolute=True))
 
 
 def test_correlation_rejects_mismatched_shapes():

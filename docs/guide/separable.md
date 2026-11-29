@@ -31,8 +31,8 @@ When the linear parameters are a gain and an offset, $g \approx a f + b$, the fi
 
 | Mode | Residual | Cost $\tfrac12 \lVert r \rVert^2$ | Maximises |
 |---|---|---|---|
-| `absolute=False` (default) | $u - v$ | $1 - \rho$ | $\rho$ |
-| `absolute=True` | $v - \rho\, u$ | $\tfrac12 (1 - \rho^2)$ | $\lvert\rho\rvert$ |
+| `absolute=True` (default) | $v - \rho\, u$ | $\tfrac12 (1 - \rho^2)$ | $\lvert\rho\rvert$ |
+| `absolute=False` | $u - v$ | $1 - \rho$ | $\rho$ |
 
 Here $u$ and $v$ are `f` and `g`, centred and normalised with the weights. With `g` fixed, `absolute=True` is VarPro with the basis $[f,\ 1]$ divided by a constant, so it takes the same steps. `absolute=False` keeps the sign of the correlation, which matters when a negatively correlated alignment is wrong rather than inverted. Its cost is a poorer Gauss-Newton model far from the solution, and in the notebook it took up to twice as many iterations from far-off starts. Recover the gain and offset afterwards with one call of {func}`piazzi.varpro_residual` at the solution.
 
@@ -42,4 +42,4 @@ A parameter of $\theta$ that only rescales or mixes the columns of $\Phi$, or th
 
 ## Example
 
-The {doc}`variable projection notebook <../examples/variable_projection>` fits a sum of two exponentials from 120 starts (VarPro converges from 106, the joint fit from 73, in about half the iterations), compares the full and Kaufman Jacobians, and aligns two signals with an unknown gain and offset, including an inverted contrast.
+The {doc}`variable projection notebook <../examples/variable_projection>` fits a sum of two exponentials from 120 starts: with Levenberg-Marquardt, VarPro converges from 106 and the joint fit from 73, in about half the iterations, and the elimination helps L-BFGS on the scalar cost ({func}`piazzi.minimize`) as much (119 starts against 79), at about twice the evaluations of Levenberg-Marquardt. It also compares the full and Kaufman Jacobians, and aligns two signals with an unknown gain and offset, including an inverted contrast, comparing these residuals with L-BFGS on the correlation coefficient itself.

@@ -127,7 +127,7 @@ def correlation_residual(
     g: torch.Tensor,
     *,
     weights: torch.Tensor | None = None,
-    absolute: bool = False,
+    absolute: bool = True,
 ) -> torch.Tensor:
     """Residuals whose squared norm decreases with the Pearson correlation ``rho`` of ``f`` and ``g``.
 
@@ -136,11 +136,10 @@ def correlation_residual(
     from ``g``, so that ``rho = u^T v`` is the weighted correlation coefficient. Minimising
     ``0.5 * ||r||^2`` with :func:`piazzi.least_squares` maximises:
 
-    - ``rho``, with the default ``absolute=False``: ``r = u - v``, whose cost is
-      ``0.5 * ||r||^2 = 1 - rho``.
-    - ``|rho|``, with ``absolute=True``, for signals whose contrast may be inverted:
-      ``r = v - rho u``, the part of ``v`` orthogonal to ``u``, whose cost is
-      ``0.5 * ||r||^2 = 0.5 * (1 - rho^2)``. It is smooth everywhere, including at ``rho = 0``.
+    - ``|rho|``, with the default ``absolute=True``: ``r = v - rho u``, the part of ``v``
+      orthogonal to ``u``, whose cost is ``0.5 * ||r||^2 = 0.5 * (1 - rho^2)``. It is smooth
+      everywhere, including at ``rho = 0``, and aligns signals whose contrast is inverted.
+    - ``rho``, with ``absolute=False``: ``r = u - v``, whose cost is ``0.5 * ||r||^2 = 1 - rho``.
 
     The cost does not change when ``f`` or ``g`` is replaced by ``a f + b`` with ``a > 0`` (any
     ``a != 0`` with ``absolute=True``). This fits ``g ≈ a f + b`` with an unknown gain and
@@ -160,8 +159,8 @@ def correlation_residual(
     ``||W^(1/2) (g - mean(g))||``, so the two take the same steps. Far from a minimiser,
     Gauss-Newton models the cost ``1 - rho`` of ``absolute=False`` less well than
     ``0.5 * (1 - rho^2)``, and can take more iterations. Use ``absolute=False`` when the sign of
-    the correlation matters (a negatively correlated alignment is wrong, not inverted), and
-    ``absolute=True`` otherwise.
+    the correlation matters (a negatively correlated alignment is wrong, not inverted), and the
+    default otherwise.
 
     Parameters of ``theta`` that only rescale or offset ``f`` or ``g`` leave ``r`` unchanged:
     they are null directions of the Jacobian and should not be in ``theta``.
@@ -175,8 +174,8 @@ def correlation_residual(
         weights (Tensor, optional): non-negative weights, of shape ``(..., N)`` or
             broadcastable to it, as in :func:`piazzi.varpro_residual`; a mask may depend on
             ``theta``. ``None`` weighs every entry by 1. Default: ``None``
-        absolute (bool, optional): maximise ``|rho|`` instead of ``rho``, for signals whose
-            contrast may be inverted. Default: ``False``
+        absolute (bool, optional): maximise ``|rho|`` (``True``) or ``rho`` (``False``).
+            Default: ``True``
 
     Returns:
         Tensor: the residuals ``r`` of shape ``(..., N)``.
@@ -190,7 +189,7 @@ def correlation_residual(
         >>> t = torch.linspace(-3, 3, 200, dtype=torch.float64)
         >>> fixed = 5.0 - 2.0 * torch.exp(-((t - 0.4) ** 2))  # an inverted, offset bump
         >>> def residuals(p):  # p = (shift, width), gain and offset unknown
-        ...     return piazzi.correlation_residual(torch.exp(-(((t - p[0]) / p[1]) ** 2)), fixed, absolute=True)
+        ...     return piazzi.correlation_residual(torch.exp(-(((t - p[0]) / p[1]) ** 2)), fixed)
         >>> res = piazzi.least_squares(residuals, torch.tensor([0.0, 1.5], dtype=torch.float64))
         >>> print(res.x.round(decimals=4))
         tensor([0.4000, 1.0000], dtype=torch.float64)
