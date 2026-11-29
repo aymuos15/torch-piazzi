@@ -98,10 +98,31 @@ def test_bfgs_on_a_manifold_with_x_scale():
     assert torch.allclose(res.x, target, atol=1e-4)
 
 
-def test_bfgs_restarts_from_steepest_descent_after_a_failed_line_search_and_reports_counts():
+def test_bfgs_reports_counts():
     res = piazzi.bfgs(rosenbrock, torch.tensor([-1.2, 1.0], dtype=torch.float64), max_iter=500)
     assert res.n_fun_grad > 0 and res.n_fun >= 0
     assert res.n_system == 0
+
+
+@pytest.mark.parametrize("line_search", LINE_SEARCHES)
+def test_a_failed_line_search_discards_the_matrix_and_the_run_recovers(line_search, monkeypatch):
+    cleared = []
+    original = DenseMemory.clear
+    monkeypatch.setattr(DenseMemory, "clear", lambda self: (cleared.append(self.H is not None), original(self)))
+    evaluations = []
+
+    def fun(x):
+        evaluations.append(1)
+        # Every trial of one line search (up to max_backtracks + 1 = 11) is not finite, a few iterations in.
+        return rosenbrock(x) * float("inf") if 6 <= len(evaluations) <= 20 else rosenbrock(x)
+
+    seen = []
+    res = piazzi.bfgs(
+        fun, torch.tensor([-1.2, 1.0], dtype=torch.float64), line_search=line_search, max_iter=300, callback=seen.append
+    )
+    assert any(not info.accepted for info in seen)
+    assert True in cleared  # the matrix existed when the search failed, and was discarded
+    assert res.converged and torch.allclose(res.x, torch.ones(2, dtype=torch.float64), atol=1e-4)
 
 
 def test_a_non_finite_start_stops_at_once():
@@ -132,3 +153,9 @@ def test_minimize_runs_bfgs_with_x_scale_and_rejects_bounds():
 def test_lbfgs_rejects_a_history_size_below_one(history_size):
     with pytest.raises(ValueError, match="history_size"):
         piazzi.lbfgs(rosenbrock, torch.zeros(2), history_size=history_size)
+
+
+@pytest.mark.parametrize("bounds", [None, (-2.0, 2.0)])
+def test_lbfgs_rejects_history_size_none_instead_of_running_bfgs(bounds):
+    with pytest.raises(TypeError, match=r"piazzi\.bfgs"):
+        piazzi.lbfgs(rosenbrock, torch.zeros(2), history_size=None, bounds=bounds)

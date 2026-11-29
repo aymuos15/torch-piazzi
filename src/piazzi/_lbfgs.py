@@ -656,6 +656,8 @@ def lbfgs(
         >>> res_hz.x, res_hz.converged
         (tensor([1.0000, 1.0000], dtype=torch.float64), True)
     """
+    if isinstance(history_size, bool) or not isinstance(history_size, int):
+        raise TypeError(f"history_size must be an int (use piazzi.bfgs for the full matrix), got {history_size!r}")
     return quasi_newton(
         fun,
         x0,
@@ -712,9 +714,10 @@ def bfgs(
     optimiser is cheap in comparison. It is :func:`piazzi.lbfgs` with the limited memory replaced by the full
     inverse Hessian: an ``(n, n)`` matrix, started as ``(s^T y / y^T y) I`` from the first curvature pair and
     updated by every later pair (Nocedal and Wright, 2nd ed., eq. 6.17 and 6.20), which costs ``O(n^2)``
-    memory and time per iteration. It uses everything the history of a run says about the curvature, so it
-    often needs a few percent to a few tens of percent fewer iterations and gradient evaluations than L-BFGS
-    when ``n`` is small and the run is long enough to fill the memory of L-BFGS. For more than a few hundred
+    memory (``4 n^2`` bytes in float32, ``8 n^2`` in float64) and time per iteration. It uses everything the
+    history of a run says about the curvature, which can save iterations and gradient evaluations over L-BFGS
+    when ``n`` is small and the run is longer than L-BFGS's memory (about 6 % fewer weighted evaluations in the
+    6-variable X-ray registration example, where a run takes about 25 iterations). For more than a few hundred
     variables, use :func:`piazzi.lbfgs`.
 
     The line searches (``"armijo"``, ``"strong_wolfe"`` and ``"hager_zhang"``), the evaluation counts, the
