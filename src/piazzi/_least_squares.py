@@ -12,11 +12,12 @@ from ._common import OptimizeResult, quiet_jvp_warnings
 from ._dogleg import dogleg
 from ._gauss_newton import gauss_newton
 from ._local_quadratic_model import LocalQuadraticModel
-from ._losses import Loss, check_loss, rho_and_derivatives, robust_cost
-from ._manifolds import Manifold, XScale, scaled_manifold
+from ._losses import Loss, check_loss, robust_cost, robust_weights
+from ._manifolds import Manifold, Scaled, XScale, scaled_manifold
+from ._sparse import scale_rows
 from ._trf import trf
 
-__all__ = ["least_squares", "least_squares_system"]
+__all__ = ["least_squares", "least_squares_system", "residual_model"]
 
 
 def _residuals(out, has_aux: bool) -> torch.Tensor:
@@ -33,7 +34,7 @@ def _residuals(out, has_aux: bool) -> torch.Tensor:
     return out
 
 
-def least_squares_system(
+def residual_model(
     residual_fun: Callable,
     has_aux: bool = False,
     *,
@@ -41,6 +42,7 @@ def least_squares_system(
     f_scale: float = 1.0,
     curvature: str = "irls",
     manifold: Manifold | None = None,
+    jac: Callable | None = None,
 ) -> Callable:
     """Build a system from residuals, for :func:`piazzi.gauss_newton`.
 
@@ -51,11 +53,11 @@ def least_squares_system(
     robust loss the gradient is ``g = J^T (rho'(z) * r)`` and ``H = J^T diag(w) J``, with weights ``w`` set
     by ``curvature``; the model holds the weighted pair ``sqrt(w) * J`` and the residuals that go with it
     (Ceres Solver's corrector), so that ``g`` and ``H`` are those and a solver that works on the Jacobian,
-    such as :func:`piazzi.qr_solver`, solves the same problem. ``H`` is only formed if a solver reads
-    it. The Jacobian ``J`` of shape ``(m, n)`` comes from forward-mode autodiff
-    (:func:`torch.func.jacfwd`), which is cheap when there are few parameters. For large or
-    structured problems, write ``system`` by hand and reduce ``J^T J`` without
-    materialising ``J``.
+    such as :func:`piazzi.qr_solver`, solves the same problem (:func:`piazzi.robust_weights` computes the weighted
+    pair). ``H`` is only formed if a solver reads it. The Jacobian ``J`` of shape ``(m, n)`` comes from
+    forward-mode autodiff (:func:`torch.func.jacfwd`), which is cheap when there are few parameters, or from
+    ``jac``. For large or structured problems, write ``system`` by hand and reduce ``J^T J`` without
+    materialising ``J``, and solve it with :func:`piazzi.least_squares_system`.
 
     Args:
         residual_fun (Callable): ``residual_fun(x) -> r``, or ``(r, aux)`` with
@@ -89,6 +91,10 @@ def least_squares_system(
             and ``H`` are in tangent coordinates (for example 6 columns for
             :class:`piazzi.SE3`). Pass the same manifold to :func:`piazzi.gauss_newton`.
             Default: ``None``
+        jac (Callable, optional): ``jac(x) -> J``, the Jacobian of the residuals at ``x``, as a tensor of shape
+            ``(m, n)`` (dense, or sparse COO, CSR or CSC) with ``n`` the size of ``x`` or, with a ``manifold``,
+            its tangent space, in place of autodiff. ``residual_fun`` is still called for the residuals (and the
+            auxiliary output), so ``jac`` does not have to repeat that work. Default: ``None``, autodiff
 
     Returns:
         Callable: ``system(x) -> model``, a :class:`piazzi.LocalQuadraticModel` with ``g`` of shape ``(n,)``,
@@ -98,6 +104,8 @@ def least_squares_system(
     See Also:
         - :func:`piazzi.least_squares`: the high-level interface, which builds and solves this system
           for you.
+        - :func:`piazzi.least_squares_system`: solves a system, from this builder or written by hand, with any method.
+        - :func:`piazzi.robust_weights`: the weighting of a robust loss, for a system written by hand.
     """
     check_loss(loss, f_scale)
     if curvature not in ("irls", "scipy"):
@@ -105,6 +113,8 @@ def least_squares_system(
     robust = loss != "linear"
 
     def system(x):
+        if jac is not None:
+            return _model_from_jac(x)
         shape = x.shape
         # jacfwd passes only tensors through has_aux, so aux is split into its tensor leaves
         # (returned through jacfwd) and the rest (kept here), and put back together below.
@@ -138,21 +148,138 @@ def least_squares_system(
                     plus = manifold.plus
                     J, extra = torch.func.jacfwd(lambda d: flat(plus(x, d)), has_aux=True)(delta)
         r, aux = extra[0], (rebuild(extra[1]) if has_aux else None)
+        return weighted_model(r, J, aux)
+
+    def weighted_model(r, J, aux):
         if robust:
-            z = (r / f_scale) ** 2
-            rho, d1, d2 = rho_and_derivatives(z, loss)
-            loss_val = 0.5 * f_scale**2 * rho.sum()
-            w = d1 if curvature == "irls" else (d1 + 2 * d2 * z).clamp(min=torch.finfo(r.dtype).eps)
-            # The weighted pair: J_w^T J_w = J^T diag(w) J and J_w^T r_w = J^T (rho' * r). With the irls weights
-            # (w = rho') r_w = sqrt(w) * r; otherwise w is at least eps, so the division is safe.
-            sqrt_w = w.sqrt()
-            J = sqrt_w[:, None] * J
-            r = sqrt_w * r if curvature == "irls" else d1 * r / sqrt_w
+            loss_val, r, scale = robust_weights(r, loss, f_scale, curvature)
+            J = scale_rows(J, scale)
         else:
             loss_val = 0.5 * torch.dot(r, r)
         return LocalQuadraticModel.from_jacobian(loss_val, r, J, aux)
 
+    def _model_from_jac(x):
+        assert jac is not None
+        out = residual_fun(x)
+        r = _residuals(out, has_aux).reshape(-1)
+        J = jac(x)
+        n = x.numel() if manifold is None else manifold.tangent_size(x)
+        if tuple(J.shape) != (r.numel(), n):
+            raise ValueError(
+                f"jac must return a Jacobian of shape {(r.numel(), n)} (residuals by "
+                f"{'variables' if manifold is None else 'tangent coordinates'}), got {tuple(J.shape)}"
+            )
+        return weighted_model(r, J, out[1] if has_aux else None)
+
     return system
+
+
+def _scale_system(system: Callable, manifold: Scaled, has_aux: bool) -> Callable:
+    """``system`` in the variables of a ``Scaled`` manifold, ``x = scale * y``: ``g`` and ``J`` times ``scale``."""
+
+    def scaled(x):
+        model = LocalQuadraticModel._from_system_output(system(x), has_aux, copy=False)
+        return model._scaled(manifold._scale_for(x, model.g))
+
+    return scaled
+
+
+def _dispatch(
+    system: Callable, x0: torch.Tensor, *, method: str, has_aux: bool, manifold: Manifold | None, bounds, **kwargs
+) -> OptimizeResult:
+    """Run the solver that ``method`` names, for :func:`least_squares` and :func:`least_squares_system`."""
+    if method == "trf":
+        if manifold is not None:
+            raise ValueError("method='trf' does not support a manifold")
+        return trf(system, x0, bounds=bounds, has_aux=has_aux, **kwargs)
+    if bounds is not None:
+        raise ValueError(f"bounds need method='trf', got method={method!r}")
+    if method == "dogleg":
+        return dogleg(system, x0, has_aux=has_aux, manifold=manifold, **kwargs)
+    return gauss_newton(system, x0, method=method, has_aux=has_aux, manifold=manifold, **kwargs)
+
+
+def least_squares_system(
+    system: Callable,
+    x0: torch.Tensor,
+    *,
+    method: str = "lm",
+    has_aux: bool = False,
+    manifold: Manifold | None = None,
+    x_scale: XScale | None = None,
+    bounds: tuple | None = None,
+    value_fun: Callable | None = None,
+    **kwargs,
+) -> OptimizeResult:
+    """Minimise an objective given as a pre-assembled system, with the method of your choice.
+
+    This is :func:`piazzi.least_squares` for a ``system`` that you assemble yourself, for example a fused kernel that
+    computes ``J^T r`` and ``J^T J`` for a registration problem without ever materialising the Jacobian. The method
+    is a name, so comparing Gauss-Newton, Levenberg-Marquardt, dog-leg and Trust Region Reflective on it is a
+    one-word change.
+    The loss is the system's business (:func:`piazzi.robust_weights` applies a robust loss to residuals), so there are
+    no ``loss``, ``f_scale`` or ``curvature`` arguments; :func:`piazzi.residual_model` builds a system from residuals.
+
+    Args:
+        system (Callable): ``system(x) -> model``, a :class:`piazzi.LocalQuadraticModel`, or the tuple
+            ``(loss, g, H)`` (``(loss, g, H, aux)`` with ``has_aux=True``), as for :func:`piazzi.gauss_newton`.
+            ``x`` has the shape of ``x0`` (or is a point on ``manifold``), and ``g`` and ``H`` (or the Jacobian) are
+            in the tangent coordinates of ``manifold``.
+        x0 (Tensor): starting point, of any shape, or a point on ``manifold``.
+
+    Keyword Args:
+        method (str, optional): ``"lm"`` (Levenberg-Marquardt), ``"gn"`` (Gauss-Newton), ``"dogleg"``
+            (:func:`piazzi.dogleg`) or ``"trf"`` (:func:`piazzi.trf`, the only method that accepts ``bounds``).
+            Default: ``"lm"``
+        has_aux (bool, optional): whether ``system`` also gives an auxiliary output, returned detached in
+            ``result.aux`` and ``info.aux``. Default: ``False``
+        manifold (Manifold, optional): keeps ``x`` on a manifold (see :class:`piazzi.Manifold`); not supported by
+            ``method="trf"``. Default: ``None``
+        x_scale (float or Tensor, optional): the characteristic size of each variable, as in
+            :func:`piazzi.least_squares`. ``system`` stays in the variables ``x``: ``g``, ``H`` and ``J`` are
+            rescaled for the solver, which makes new tensors (another copy of ``J`` or ``H``). Not supported by
+            ``method="trf"``. Default: ``None``
+        bounds (tuple, optional): ``(lb, ub)`` for ``method="trf"``, see :func:`piazzi.trf`. Default: ``None``
+        value_fun (Callable, optional): ``value_fun(x) -> loss``, the loss alone, which the solvers use for the
+            trial points that they only need to compare (a rejected trial of Levenberg-Marquardt, a line-search
+            step). Without it every such trial calls the whole ``system`` (and is still counted in ``n_fun``, not
+            ``n_system``). Default: ``None``
+        **kwargs: other keyword arguments of the method's solver: :func:`piazzi.gauss_newton`,
+            :func:`piazzi.dogleg` or :func:`piazzi.trf`, as for :func:`piazzi.least_squares`.
+
+    Returns:
+        OptimizeResult: as for :func:`piazzi.gauss_newton`.
+
+    See Also:
+        - :func:`piazzi.least_squares`: the same for residuals, with a robust loss.
+        - :func:`piazzi.residual_model`: builds a ``system`` from residuals.
+        - :func:`piazzi.gauss_newton`, :func:`piazzi.dogleg` and :func:`piazzi.trf`: the solvers it runs, which
+          document the other keyword arguments.
+        - :class:`piazzi.LocalQuadraticModel`: what a ``system`` returns.
+
+    Example::
+
+        >>> A = torch.tensor([[1.0, 0.0], [1.0, 1.0], [1.0, 2.0]])
+        >>> b = torch.tensor([1.0, 2.0, 2.5])
+        >>> def system(x):
+        ...     r = A @ x - b
+        ...     return 0.5 * r @ r, A.T @ r, A.T @ A  # a fused kernel would not form A
+        >>> for method in ["lm", "gn", "dogleg"]:
+        ...     res = piazzi.least_squares_system(system, torch.zeros(2), method=method)
+        ...     print(method, torch.allclose(res.x, torch.tensor([1.0833, 0.75]), atol=1e-3))
+        lm True
+        gn True
+        dogleg True
+    """
+    if x_scale is not None and method == "trf":
+        raise ValueError("x_scale is not supported by method='trf'; it scales its variables itself (see damping)")
+    scaled = scaled_manifold(manifold, x_scale)
+    if x_scale is not None:
+        assert isinstance(scaled, Scaled)  # scaled_manifold gives a Scaled manifold when there is an x_scale
+        system = _scale_system(system, scaled, has_aux)
+    if value_fun is not None:
+        kwargs["value_fun"] = value_fun
+    return _dispatch(system, x0, method=method, has_aux=has_aux, manifold=scaled, bounds=bounds, **kwargs)
 
 
 def least_squares(
@@ -167,13 +294,14 @@ def least_squares(
     manifold: Manifold | None = None,
     x_scale: XScale | None = None,
     bounds: tuple | None = None,
+    jac: Callable | None = None,
     **kwargs,
 ) -> OptimizeResult:
     """Minimise a sum of squared residuals, like :func:`scipy.optimize.least_squares`.
 
     Minimises ``0.5 * sum(f_scale^2 * rho((r / f_scale)^2))`` with ``r = fun(x)``. This
-    builds the normal equations with :func:`piazzi.least_squares_system` and solves them
-    with :func:`piazzi.gauss_newton`, using the residuals alone, without the Jacobian, for
+    builds a system with :func:`piazzi.residual_model` and solves it, as
+    :func:`piazzi.least_squares_system` does, using the residuals alone, without the Jacobian, for
     value-only evaluations. With a ``manifold`` such as :class:`piazzi.SE3`, ``x0`` is a
     point on it (a ``(4, 4)`` pose) and every iterate stays on it.
 
@@ -184,7 +312,7 @@ def least_squares(
 
     Keyword Args:
         loss (str or Callable, optional): a name from :data:`piazzi.LOSSES` or a callable
-            ``rho(z)``, as in :func:`piazzi.least_squares_system`. Default: ``"linear"``
+            ``rho(z)``, as in :func:`piazzi.residual_model`. Default: ``"linear"``
         f_scale (float, optional): soft margin between inlier and outlier residuals, in the
             units of ``r``. Default: ``1.0``
         method (str, optional): ``"lm"`` (Levenberg-Marquardt), ``"gn"`` (Gauss-Newton),
@@ -195,7 +323,7 @@ def least_squares(
             of tensors), returned detached in ``result.aux`` and ``info.aux``.
             Default: ``False``
         curvature (str, optional): ``"irls"`` or ``"scipy"``, as in
-            :func:`piazzi.least_squares_system`. Default: ``"irls"``
+            :func:`piazzi.residual_model`. Default: ``"irls"``
         manifold (Manifold, optional): keeps ``x`` on a manifold (see
             :class:`piazzi.Manifold`); not supported by ``method="trf"``. Default: ``None``
         x_scale (float or Tensor, optional): the characteristic size of each variable, as in
@@ -212,6 +340,9 @@ def least_squares(
         bounds (tuple, optional): ``(lb, ub)``, each a float or a tensor of the shape of ``x0``
             (``-inf`` / ``inf`` for none), for ``method="trf"``; see :func:`piazzi.trf`. Other methods
             raise a :class:`ValueError`. Default: ``None``
+        jac (Callable, optional): ``jac(x) -> J``, the Jacobian of ``fun`` at ``x`` of shape ``(m, n)``, in place of
+            autodiff, as in :func:`scipy.optimize.least_squares` (with a ``manifold``, in tangent coordinates, see
+            :func:`piazzi.residual_model`). ``fun`` is still called for the residuals. Default: ``None``
         **kwargs: other keyword arguments of the method's solver: :func:`piazzi.gauss_newton`,
             :func:`piazzi.dogleg` (``method="dogleg"``) or :func:`piazzi.trf` (``method="trf"``).
             ``max_iter``, ``step_tol``, ``ftol``, ``gtol``, ``xtol``, ``damping``, ``linear_solver``,
@@ -233,7 +364,8 @@ def least_squares(
           documents the other keyword arguments.
         - :func:`piazzi.dogleg`: the method that ``method="dogleg"`` runs.
         - :func:`piazzi.trf`: the method that ``method="trf"`` runs, with bounds.
-        - :func:`piazzi.least_squares_system`: the normal equations this builds from ``fun``.
+        - :func:`piazzi.residual_model`: the system this builds from ``fun``.
+        - :func:`piazzi.least_squares_system`: the same for a system that you assemble yourself.
         - :func:`piazzi.scipy.least_squares`: the same problem with SciPy's solvers.
 
     Example::
@@ -249,19 +381,19 @@ def least_squares(
     """
     if x_scale is not None and method == "trf":
         raise ValueError("x_scale is not supported by method='trf'; it scales its variables itself (see damping)")
-    manifold = scaled_manifold(manifold, x_scale)
-    system = least_squares_system(fun, has_aux, loss=loss, f_scale=f_scale, curvature=curvature, manifold=manifold)
+    scaled = scaled_manifold(manifold, x_scale)
+    if jac is None:  # autodiff through the scaled manifold gives the Jacobian in the scaled variables directly
+        system = residual_model(fun, has_aux, loss=loss, f_scale=f_scale, curvature=curvature, manifold=scaled)
+    else:
+        system = residual_model(
+            fun, has_aux, loss=loss, f_scale=f_scale, curvature=curvature, manifold=manifold, jac=jac
+        )
+        if x_scale is not None:
+            assert isinstance(scaled, Scaled)
+            system = _scale_system(system, scaled, has_aux)
 
     def value_fun(x):
         return robust_cost(_residuals(fun(x), has_aux).reshape(-1), loss, f_scale)
 
     kwargs.setdefault("value_fun", value_fun)
-    if method == "trf":
-        if manifold is not None:
-            raise ValueError("method='trf' does not support a manifold")
-        return trf(system, x0, bounds=bounds, has_aux=has_aux, **kwargs)
-    if bounds is not None:
-        raise ValueError(f"bounds need method='trf', got method={method!r}")
-    if method == "dogleg":
-        return dogleg(system, x0, has_aux=has_aux, manifold=manifold, **kwargs)
-    return gauss_newton(system, x0, method=method, has_aux=has_aux, manifold=manifold, **kwargs)
+    return _dispatch(system, x0, method=method, has_aux=has_aux, manifold=scaled, bounds=bounds, **kwargs)

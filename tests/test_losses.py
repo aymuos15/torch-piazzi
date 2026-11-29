@@ -34,7 +34,7 @@ def loss_id(loss):
 
 def trivial_system(x, **kwargs):
     x = torch.tensor([x], dtype=torch.float64)
-    m = piazzi.least_squares_system(fun_trivial, **kwargs)(x)
+    m = piazzi.residual_model(fun_trivial, **kwargs)(x)
     return m.loss, m.g, m.H
 
 
@@ -138,7 +138,7 @@ def gradient_norm(p, x, loss, f_scale):
 def test_system_matches_robust_cost_autograd(loss, f_scale):
     p = ExponentialFittingProblem(1, 0.1, 1.0, n_outliers=3, seed=1)
     x = torch.tensor([0.7, -0.4], dtype=torch.float64)
-    m = piazzi.least_squares_system(p.fun, loss=loss, f_scale=f_scale)(x)
+    m = piazzi.residual_model(p.fun, loss=loss, f_scale=f_scale)(x)
     F, g, H = m.loss, m.g, m.H
     xg = x.clone().requires_grad_(True)
     F_ref = piazzi.robust_cost(p.fun(xg), loss, f_scale)
@@ -157,7 +157,7 @@ def test_irls_weights_are_default(loss):
     zg = (r / 0.5) ** 2
     zg.requires_grad_(True)
     (w,) = torch.autograd.grad(rho(zg).sum(), zg)
-    H = piazzi.least_squares_system(p.fun, loss=loss, f_scale=0.5)(x).H
+    H = piazzi.residual_model(p.fun, loss=loss, f_scale=0.5)(x).H
     assert torch.allclose(H, J.T @ (w[:, None] * J))
 
 
@@ -172,7 +172,7 @@ def test_scipy_curvature_gn_converges():
 
 def test_bad_curvature():
     with pytest.raises(ValueError, match="curvature"):
-        piazzi.least_squares_system(fun_trivial, loss="huber", curvature="exact")
+        piazzi.residual_model(fun_trivial, loss="huber", curvature="exact")
 
 
 @pytest.mark.parametrize("loss", list(piazzi.LOSSES), ids=loss_id)

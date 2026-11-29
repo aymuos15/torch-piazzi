@@ -4,9 +4,11 @@ Robust losses
 .. currentmodule:: piazzi
 
 The ``loss`` and ``f_scale`` arguments of :func:`least_squares` and
-:func:`least_squares_system`, and the same cost as a differentiable function.
+:func:`residual_model`, the same cost as a differentiable function, and the weighting that applies
+a loss to residuals for a system that you assemble yourself.
 
 .. autofunction:: robust_cost
+.. autofunction:: robust_weights
 
 .. py:data:: LOSSES
    :type: dict[str, Callable]

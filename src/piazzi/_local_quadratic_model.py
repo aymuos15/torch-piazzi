@@ -9,7 +9,7 @@ import torch
 
 from ._common import detach_tree, transfer
 from ._linear_solvers import LinearSolver, cg_solver, dense_solver
-from ._sparse import all_finite, column_sq_norms, diagonal, is_sparse, matvec
+from ._sparse import all_finite, column_sq_norms, diagonal, is_sparse, matvec, scale_columns, scale_rows
 
 __all__ = ["LocalQuadraticModel"]
 
@@ -121,11 +121,12 @@ class LocalQuadraticModel:
         return cls(loss.detach(), g.detach().reshape(-1).clone(), H.detach().clone(), detach_tree(aux))
 
     @classmethod
-    def _from_system_output(cls, out: Any, has_aux: bool) -> LocalQuadraticModel:
+    def _from_system_output(cls, out: Any, has_aux: bool, copy: bool = True) -> LocalQuadraticModel:
         """Convert what a ``system`` returned: a model, which is kept as it is, or a tuple, which is copied.
 
         A returned model owns its tensors (see the class docstring): only detached views are taken, no
-        copy. The tuple ``(loss, g, H[, aux])`` goes through :meth:`from_normal`, which copies.
+        copy. The tuple ``(loss, g, H[, aux])`` goes through :meth:`from_normal`, which copies, unless ``copy`` is
+        false (for a caller that makes new tensors from it at once).
         """
         if isinstance(out, LocalQuadraticModel):
             aux = detach_tree(out.aux) if has_aux else None
@@ -138,6 +139,8 @@ class LocalQuadraticModel:
             loss, g, H, aux = out
         else:
             (loss, g, H), aux = out, None
+        if not copy:
+            return cls(loss.detach(), g.detach().reshape(-1), H.detach(), detach_tree(aux))
         return cls.from_normal(loss, g, H, aux)
 
     def _to(self, device: str | torch.device, dtype: torch.dtype) -> LocalQuadraticModel:
@@ -155,6 +158,19 @@ class LocalQuadraticModel:
         if self.J is not None and self.r is not None:
             model.J, model.r = transfer(self.J, device, dtype), transfer(self.r, device, dtype)
         return model
+
+    def _scaled(self, scale: torch.Tensor) -> LocalQuadraticModel:
+        """The model in the variables ``y`` with ``x = scale * y``: ``g`` and the columns of ``J`` times ``scale``.
+
+        ``H`` becomes ``diag(scale) H diag(scale)``. ``scale`` is a scalar or a vector with one entry per
+        variable. New tensors are made, nothing is modified.
+        """
+        g = self.g * scale
+        if self.J is not None and self.r is not None:
+            model = LocalQuadraticModel(self.loss, g, None, self.aux)
+            model.J, model.r = scale_columns(self.J, scale), self.r
+            return model
+        return LocalQuadraticModel(self.loss, g, scale_columns(scale_rows(self.H, scale), scale), self.aux)
 
     def _as_normal(self) -> LocalQuadraticModel:
         """The same model with only ``g`` and ``H``: ``H`` is formed, ``J`` and ``r`` are let go.

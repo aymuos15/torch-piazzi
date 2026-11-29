@@ -321,7 +321,7 @@ def trf(
 
         >>> t = torch.linspace(0, 1, 20, dtype=torch.float64)
         >>> y = 2 * torch.exp(-3 * t)
-        >>> system = piazzi.least_squares_system(lambda p: p[0] * torch.exp(-p[1] * t) - y)
+        >>> system = piazzi.residual_model(lambda p: p[0] * torch.exp(-p[1] * t) - y)
         >>> res = piazzi.trf(system, torch.tensor([1.0, 1.0], dtype=torch.float64), bounds=(0.0, 2.5))
         >>> [round(v, 3) for v in res.x.tolist()]
         [1.845, 2.5]

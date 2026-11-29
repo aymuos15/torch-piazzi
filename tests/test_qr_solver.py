@@ -178,7 +178,7 @@ def test_qr_on_a_tuple_system_raises_before_any_step():
 @pytest.mark.parametrize("solver", [piazzi.dogleg, piazzi.trf])
 def test_dogleg_and_trf_say_that_they_cannot_use_qr(solver):
     fun, x0 = exp_problem()
-    system = piazzi.least_squares_system(fun)
+    system = piazzi.residual_model(fun)
     with pytest.raises(ValueError, match=r"needs.*J"):
         solver(system, x0, linear_solver="qr", **({"tr_solver": "subspace"} if solver is piazzi.trf else {}))
 

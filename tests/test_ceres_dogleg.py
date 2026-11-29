@@ -93,7 +93,7 @@ def valley():
 def one_step(fixture, dogleg_type, radius):
     """The step from the origin that Ceres's ``ComputeStep`` returns, taken through ``piazzi.dogleg``."""
     J, r0 = fixture
-    system = piazzi.least_squares_system(lambda x: J @ x + r0)
+    system = piazzi.residual_model(lambda x: J @ x + r0)
     res = piazzi.dogleg(
         system,
         torch.zeros(6, dtype=D),

@@ -111,7 +111,7 @@ def test_never_steps_uphill_with_an_indefinite_curvature():
 
 
 def test_zero_gradient_and_non_finite_start():
-    system = piazzi.least_squares_system(lambda x: x * 0.0 + 1.0)
+    system = piazzi.residual_model(lambda x: x * 0.0 + 1.0)
     res = piazzi.dogleg(system, torch.zeros(2, dtype=F64))
     assert res.converged and res.message == "gradient is zero"
     res = piazzi.least_squares(lambda x: x * math.nan, torch.ones(2, dtype=F64), method="dogleg")
@@ -136,7 +136,7 @@ def test_objective_scale_does_not_matter():
 
 
 def test_bad_arguments():
-    system = piazzi.least_squares_system(lambda x: x)
+    system = piazzi.residual_model(lambda x: x)
     x0 = torch.ones(1, dtype=F64)
     with pytest.raises(ValueError, match="dogleg_type"):
         piazzi.dogleg(system, x0, dogleg_type="exact")

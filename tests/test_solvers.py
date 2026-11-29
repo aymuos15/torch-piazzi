@@ -55,7 +55,7 @@ def test_lbfgs_callback_stop():
 @pytest.mark.parametrize("method", ["gn", "lm"])
 def test_gauss_newton_exponential_fit(method, exp_data):
     t, y = exp_data
-    system = piazzi.least_squares_system(lambda th: exp_residuals(th, t, y))
+    system = piazzi.residual_model(lambda th: exp_residuals(th, t, y))
     res = piazzi.gauss_newton(system, torch.tensor([1.0, 0.5], dtype=torch.float64), method=method, step_tol=1e-10)
     assert torch.allclose(res.x, torch.tensor([2.5, 1.3], dtype=torch.float64), atol=1e-6)
     assert res.converged, res.message
@@ -64,17 +64,17 @@ def test_gauss_newton_exponential_fit(method, exp_data):
 def test_gauss_newton_linear_one_step():
     A = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 7.0]], dtype=torch.float64)
     b = torch.tensor([1.0, 0.0, 2.0], dtype=torch.float64)
-    system = piazzi.least_squares_system(lambda x: A @ x - b)
+    system = piazzi.residual_model(lambda x: A @ x - b)
     res = piazzi.gauss_newton(system, torch.zeros(2, dtype=torch.float64), method="gn", max_step=100.0, gn_ridge=0.0)
     expected = torch.linalg.lstsq(A, b).solution
     assert torch.allclose(res.x, expected, atol=1e-10)
     assert res.n_iter <= 2
 
 
-def test_least_squares_system_matches_autograd(exp_data):
+def test_residual_model_matches_autograd(exp_data):
     t, y = exp_data
     theta = torch.tensor([1.7, 0.9], dtype=torch.float64)
-    m = piazzi.least_squares_system(lambda th: exp_residuals(th, t, y))(theta)
+    m = piazzi.residual_model(lambda th: exp_residuals(th, t, y))(theta)
     loss, g, H = m.loss, m.g, m.H
     th = theta.clone().requires_grad_(True)
     ref = 0.5 * (exp_residuals(th, t, y) ** 2).sum()
@@ -92,7 +92,7 @@ def test_lm_float32_objective_value_fun(exp_data):
         calls["value"] += 1
         return 0.5 * (exp_residuals(th, t, y) ** 2).sum()
 
-    system = piazzi.least_squares_system(lambda th: exp_residuals(th, t, y))
+    system = piazzi.residual_model(lambda th: exp_residuals(th, t, y))
     res = piazzi.levenberg_marquardt(system, torch.tensor([1.0, 0.5]), value_fun=value_fun)
     assert res.x.dtype == torch.float32
     assert torch.allclose(res.x, torch.tensor([2.5, 1.3]), atol=1e-3)
@@ -170,7 +170,7 @@ def test_value_fun_may_return_aux(solver, exp_data):
     if solver == "lbfgs":
         res = piazzi.lbfgs(fun_aux, x0, has_aux=True, value_fun=fun_aux, lr=50.0, max_step=100.0, max_iter=500)
     else:
-        system = piazzi.least_squares_system(lambda th: (exp_residuals(th, t, y), {"r0": th[0]}), has_aux=True)
+        system = piazzi.residual_model(lambda th: (exp_residuals(th, t, y), {"r0": th[0]}), has_aux=True)
         x0 = torch.tensor([50.0, 10.0], dtype=torch.float64)  # far away: the line search backtracks
         res = piazzi.gauss_newton(system, x0, has_aux=True, method="gn", value_fun=fun_aux, max_step=10.0)
     assert res.n_fun > 0, "the line search never used value_fun"
@@ -180,7 +180,7 @@ def test_value_fun_may_return_aux(solver, exp_data):
 @pytest.mark.parametrize("method", ["gn", "lm"])
 def test_gauss_newton_copes_with_a_system_that_reuses_its_buffers(method, exp_data):
     t, y = exp_data
-    fresh = piazzi.least_squares_system(lambda th: exp_residuals(th, t, y))
+    fresh = piazzi.residual_model(lambda th: exp_residuals(th, t, y))
     g_buf, H_buf = torch.empty(2, dtype=torch.float64), torch.empty(2, 2, dtype=torch.float64)
 
     def buffered(th):

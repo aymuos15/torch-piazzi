@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-__all__ = ["all_finite", "column_sq_norms", "diagonal", "entries", "is_sparse", "matvec"]
+__all__ = ["all_finite", "column_sq_norms", "diagonal", "entries", "is_sparse", "matvec", "scale_columns", "scale_rows"]
 
 
 def is_sparse(H: torch.Tensor) -> bool:
@@ -68,3 +68,21 @@ def all_finite(t: torch.Tensor) -> bool:
     # The stored values, as they are: a COO tensor is not coalesced (a sort and a copy) to look at them.
     values = t._values() if t.layout == torch.sparse_coo else t.values()
     return bool(torch.isfinite(values).all())
+
+
+def scale_columns(A: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """``A @ diag(scale)`` for a dense or sparse matrix, ``scale`` a scalar or a vector with one entry per column.
+
+    PyTorch multiplies a COO tensor by a broadcast dense one but not a CSR or CSC tensor, which are converted to COO
+    first.
+    """
+    if is_sparse(A) and A.layout != torch.sparse_coo:
+        A = A.to_sparse_coo()
+    return A * scale
+
+
+def scale_rows(A: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """``diag(scale) @ A`` for a dense or sparse matrix, ``scale`` a scalar or a vector with one entry per row."""
+    if is_sparse(A) and A.layout != torch.sparse_coo:
+        A = A.to_sparse_coo()
+    return A * (scale[:, None] if scale.ndim else scale)

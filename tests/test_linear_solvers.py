@@ -102,7 +102,7 @@ def test_cg_solver_rejects_bad_preconditioner():
 @pytest.mark.parametrize("layout", ["coo", "csr"])
 def test_gauss_newton_with_sparse_hessian(method, damping, layout):
     fun, x0 = exp_problem()
-    dense_system = piazzi.least_squares_system(fun)
+    dense_system = piazzi.residual_model(fun)
 
     def sparse_system(x):
         m = dense_system(x)

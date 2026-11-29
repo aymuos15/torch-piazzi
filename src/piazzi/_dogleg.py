@@ -301,7 +301,7 @@ def dogleg(
 
         >>> t = torch.linspace(0, 1, 20, dtype=torch.float64)
         >>> y = 2 * torch.exp(-3 * t)
-        >>> system = piazzi.least_squares_system(lambda p: p[0] * torch.exp(-p[1] * t) - y)
+        >>> system = piazzi.residual_model(lambda p: p[0] * torch.exp(-p[1] * t) - y)
         >>> res = piazzi.dogleg(system, torch.tensor([1.0, 1.0], dtype=torch.float64))
         >>> res.x
         tensor([2.0000, 3.0000], dtype=torch.float64)

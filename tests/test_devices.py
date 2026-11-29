@@ -188,7 +188,7 @@ def test_sparse_normal_equations(device, dtype, placement, layout, solver):
         pytest.skip("PyTorch cannot build CSR tensors on MPS")
     pytest.importorskip("torchsparsegradutils")
     fun, x0 = exp_problem(device, dtype)
-    dense_system = piazzi.least_squares_system(fun)
+    dense_system = piazzi.residual_model(fun)
 
     def sparse_system(x):
         m = dense_system(x)

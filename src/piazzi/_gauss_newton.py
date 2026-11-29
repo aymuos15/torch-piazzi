@@ -108,7 +108,7 @@ def gauss_newton(
             ``has_aux=True``. ``loss`` is a scalar tensor, ``g`` its gradient of shape
             ``(n,)`` and ``H`` a positive semi-definite curvature model of shape ``(n, n)``,
             dense or sparse. ``x`` has the shape of ``x0``. Called without gradient
-            tracking. :func:`piazzi.least_squares_system` builds one from residuals.
+            tracking. :func:`piazzi.residual_model` builds one from residuals.
         x0 (Tensor): starting point, of any shape. ``n`` is its number of elements, or the
             tangent size of ``manifold``.
 
@@ -120,7 +120,7 @@ def gauss_newton(
             ``info.aux``. Default: ``False``
         manifold (Manifold, optional): keeps ``x`` on a manifold such as
             :class:`piazzi.SE3`. ``g`` and ``H`` are then in tangent coordinates at ``x``
-            (:func:`piazzi.least_squares_system` builds them that way when given the same
+            (:func:`piazzi.residual_model` builds them that way when given the same
             manifold), each step is applied as ``x <- manifold.plus(x, step)``, and
             ``max_step`` and ``step_tol`` apply to the tangent step. Default: ``None``
         value_fun (Callable, optional): a cheaper ``value_fun(x) -> loss`` (or
@@ -179,7 +179,7 @@ def gauss_newton(
             ``"dense"``, ``"cg"`` and ``"qr"`` for :func:`piazzi.dense_solver`, :func:`piazzi.cg_solver`
             and :func:`piazzi.qr_solver`. ``"qr"`` works on the Jacobian instead of the normal equations
             (no ``J^T J``, so a better conditioned solve), and needs a ``system`` that gives it:
-            :func:`piazzi.least_squares_system` does, a ``(loss, g, H)`` tuple does not and raises a
+            :func:`piazzi.residual_model` does, a ``(loss, g, H)`` tuple does not and raises a
             :class:`ValueError`. Default: ``None``, which uses :func:`piazzi.dense_solver` for a dense ``H``
             and :func:`piazzi.cg_solver` (Jacobi-preconditioned conjugate gradients, which needs
             ``torchsparsegradutils``) for a sparse one.
@@ -204,7 +204,7 @@ def gauss_newton(
 
     See Also:
         - :func:`piazzi.least_squares`: the high-level interface, which builds ``system`` from
-          residuals with :func:`piazzi.least_squares_system` and passes its other keyword arguments
+          residuals with :func:`piazzi.residual_model` and passes its other keyword arguments
           here.
         - :func:`piazzi.dogleg`: a trust-region method on the same systems.
 
@@ -212,7 +212,7 @@ def gauss_newton(
 
         >>> t = torch.linspace(0, 1, 20, dtype=torch.float64)
         >>> y = 2 * torch.exp(-3 * t)
-        >>> system = piazzi.least_squares_system(lambda p: p[0] * torch.exp(-p[1] * t) - y)
+        >>> system = piazzi.residual_model(lambda p: p[0] * torch.exp(-p[1] * t) - y)
         >>> res = piazzi.gauss_newton(system, torch.tensor([1.0, 1.0], dtype=torch.float64))
         >>> res.x
         tensor([2.0000, 3.0000], dtype=torch.float64)
