@@ -2,10 +2,11 @@
 
 Usage: uv run python scripts/nist_baseline.py
 
-Runs every piazzi solver of notebooks/nist_strd.ipynb on the 27 NIST problems from both starts (a few
-minutes, and the NIST data is downloaded into notebooks/nist/ if it is not there), writes the baseline, and
-prints what changed compared with the previous one. Review the changes before committing: an
-improvement is fine, a run that is no longer solved is a regression to explain in the commit message.
+Runs every piazzi solver of notebooks/nist_strd.ipynb on the 27 NIST problems from both starts (about a
+minute, and the NIST data is downloaded into notebooks/nist/ if it is not there), writes the baseline, and
+prints what changed compared with the previous one. Review the changes before committing: a run that is
+no longer solved (BROKEN) is a regression to explain in the commit message, and a confirmed improvement
+(FIXED, more digits, fewer evaluations) is to be recorded by committing the new baseline (see AGENTS.md).
 """
 
 from __future__ import annotations

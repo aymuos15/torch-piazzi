@@ -79,7 +79,8 @@ class Benchmark:
         """Solve ``problem`` from start ``start`` (0 or 1) with ``solver``: the notebook's ``solve``."""
         result = self.namespace["solve"](self.namespace["PROBLEMS"][problem], start, solver)
         evals = result["n_system"] + result["n_fun"] + result["n_fun_grad"]
-        return {"lre": round(result["lre"], 1), "converged": bool(result["converged"]), "evals": evals}
+        # Rounded down, so that a run just below the threshold (4.96 digits) is unsolved here, as in the notebook.
+        return {"lre": math.floor(result["lre"] * 10) / 10, "converged": bool(result["converged"]), "evals": evals}
 
 
 def key(solver: str, problem: str, start: int) -> str:
