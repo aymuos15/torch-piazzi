@@ -8,6 +8,9 @@ dist/
 .ipynb_checkpoints/
 .DS_Store
 src/piazzi/_version.py
+# Old download locations of the NIST and BAL notebooks (now data/downloads/); remove once clones have moved on
+notebooks/*.bz2
+notebooks/nist/
 # Copied from notebooks/ by docs/conf.py at build time
 docs/examples/*.ipynb
 docs/_build/
