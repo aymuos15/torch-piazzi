@@ -53,7 +53,7 @@ On the Rosenbrock function from `(-1.2, 1)`, strong Wolfe needs fewer iterations
 
 ## Damping and step limits
 
-`damping="marquardt"` scales the Levenberg-Marquardt damping (and the Gauss-Newton ridge) by `diag(H)`, and the dog-leg trust region by `sqrt(diag(H))`, as Ceres does. Use it when parameters have very different units; it plays the role of SciPy's `x_scale="jac"`.
+`damping="marquardt"` scales the Levenberg-Marquardt damping by the largest `diag(H)` seen so far during the run, as MINPACK does (`trf` scales its variables the same way), the Gauss-Newton ridge by the current `diag(H)`, and the dog-leg trust region by the current `sqrt(diag(H))`, as Ceres does. Use it when parameters have very different units; it plays the role of SciPy's `x_scale="jac"`.
 
 Steps of Gauss-Newton and Levenberg-Marquardt are capped so that no coordinate moves more than `max_step` (default 1); the dog-leg trust region plays that role for `method="dogleg"`. Set it for the units of your problem: a large translation in millimetres needs a larger cap.
 

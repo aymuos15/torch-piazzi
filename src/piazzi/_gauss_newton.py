@@ -46,7 +46,7 @@ def gauss_newton(
     max_backtracks: int = 10,
     gn_ridge: float = 1e-6,
     tau: float = 1e-3,
-    max_rejections: int = 6,
+    max_rejections: int = 20,
     damping: str = "identity",
     solve_dtype: torch.dtype = torch.float64,
     solve_device: str | torch.device = "cpu",
@@ -72,7 +72,9 @@ def gauss_newton(
       custom ``linear_solver`` returns an uphill step, the iteration falls back to
       steepest descent.
 
-    ``D`` is the identity, or ``diag(H)`` with ``damping="marquardt"``.
+    ``D`` is the identity, or with ``damping="marquardt"`` ``diag(H)``: for ``method="lm"`` the largest
+    seen so far during the run, as in MINPACK's ``lmder`` (``x_scale="jac"`` in SciPy), and for
+    ``method="gn"`` the current one.
 
     Three optional tolerances (all off by default) add stopping rules, each with its own ``message``
     and ``converged=True``: ``gtol`` on the gradient (``gradient below gtol``), ``ftol`` on the change
@@ -154,12 +156,12 @@ def gauss_newton(
         tau (float, optional): initial Levenberg-Marquardt damping, relative to
             ``max(diag H)`` (or to ``D`` with ``damping="marquardt"``). Default: ``1e-3``
         max_rejections (int, optional): stop after this many rejected Levenberg-Marquardt
-            steps in a row. Default: ``6``
+            steps in a row. Default: ``20``
         damping (str, optional): ``"identity"`` (``D = I``) or ``"marquardt"``
-            (``D = diag(H)``, floored at ``1e-12 * max(diag H)``, as in Ceres Solver). The
-            Marquardt damping scales with each parameter's curvature, which helps when
-            parameters have very different units; it plays the role of
-            ``x_scale="jac"`` in :func:`scipy.optimize.least_squares`.
+            (``D = diag(H)``, floored at ``1e-12 * max(diag H)``; for ``method="lm"`` the largest
+            one seen so far during the run, as in MINPACK). The Marquardt damping scales with each
+            parameter's curvature, which helps when parameters have very different units; it
+            plays the role of ``x_scale="jac"`` in :func:`scipy.optimize.least_squares`.
             Default: ``"identity"``
         solve_dtype (torch.dtype, optional): dtype of the linear solve.
             Default: ``torch.float64``
@@ -264,10 +266,19 @@ def gauss_newton(
 
     solvers = {}
 
+    curvature_seen: list[torch.Tensor | None] = [None]  # largest diag(H) seen so far (marquardt)
+
     def damping_vector(Hc, lam):
         diag = diagonal(Hc)
         if damping == "identity":
             return torch.full_like(diag, lam)
+        if method == "lm":
+            # MINPACK's scaling: the largest curvature seen so far, so that a coordinate whose curvature
+            # collapses (an exponential saturating, say) is not damped less and less. The ridge of
+            # Gauss-Newton keeps the current curvature: the line search has no damping to adapt.
+            seen = curvature_seen[0]
+            diag = diag if seen is None or seen.shape != diag.shape else torch.maximum(seen, diag)
+            curvature_seen[0] = diag
         return lam * diag.clamp(min=1e-12 * diag.max().item())
 
     def predicted_decrease(Hc, gc, d):
