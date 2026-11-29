@@ -12,7 +12,7 @@ from ._common import OptimizeResult, quiet_jvp_warnings
 from ._dogleg import dogleg
 from ._gauss_newton import gauss_newton
 from ._losses import Loss, check_loss, rho_and_derivatives, robust_cost
-from ._manifolds import Manifold, scaled_manifold
+from ._manifolds import Manifold, XScale, scaled_manifold
 from ._trf import trf
 
 __all__ = ["least_squares", "least_squares_system"]
@@ -157,7 +157,7 @@ def least_squares(
     has_aux: bool = False,
     curvature: str = "irls",
     manifold: Manifold | None = None,
-    x_scale: Any = None,
+    x_scale: XScale | None = None,
     bounds: tuple | None = None,
     **kwargs,
 ) -> OptimizeResult:
@@ -198,8 +198,9 @@ def least_squares(
             entry per variable (per tangent coordinate with a ``manifold``, for example 6 for
             :class:`piazzi.SE3`: three translations and three rotations in radians; for a :class:`piazzi.Product`,
             one entry per tangent coordinate of all the blocks, in order), positive and finite. ``fun`` and the
-            result see ``x`` itself. Not supported by ``method="trf"``, which scales its variables by itself (see
-            ``damping``). Default: ``None``
+            result see ``x`` itself, but the stopping tests on the gradient and the step (``gtol``, ``step_tol``) and
+            ``max_step`` are measured in the scaled coordinates. Not supported by ``method="trf"``, which scales its
+            variables by itself (see ``damping``). Default: ``None``
         bounds (tuple, optional): ``(lb, ub)``, each a float or a tensor of the shape of ``x0``
             (``-inf`` / ``inf`` for none), for ``method="trf"``; see :func:`piazzi.trf`. Other methods
             raise a :class:`ValueError`. Default: ``None``

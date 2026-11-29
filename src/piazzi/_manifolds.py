@@ -615,7 +615,11 @@ class Product(Manifold):
         return torch.cat([m.entry_scale(b).reshape(-1) for m, b in blocks]).reshape(x.shape)
 
 
-def scaled_manifold(manifold: Manifold | None, x_scale) -> Manifold | None:
+XScale = float | torch.Tensor | Sequence[float]
+"""The type of ``x_scale``: a float, or one entry per variable (per tangent coordinate with a manifold)."""
+
+
+def scaled_manifold(manifold: Manifold | None, x_scale: XScale | None) -> Manifold | None:
     """The manifold for ``x_scale=``: ``manifold`` (or plain vectors) with scaled tangent coordinates."""
     return manifold if x_scale is None else Scaled(Euclidean() if manifold is None else manifold, x_scale)
 
@@ -630,6 +634,8 @@ class Scaled(Manifold):
     The solvers work in the tangent coordinates ``y``, and several of their ingredients depend on how those are scaled:
     the identity Hessian that L-BFGS starts from, the identity damping of Levenberg-Marquardt, ``max_step`` and
     ``step_tol``, and the step of :func:`piazzi.finite_difference`. The solution does not change, only the path to it.
+    The stopping tolerances that look at the gradient or the step of the tangent coordinates (``gtol``, ``step_tol``)
+    are measured in the scaled coordinates too.
 
     Args:
         manifold (Manifold): the manifold to rescale. Its ``ambient_shape`` is kept.
@@ -638,8 +644,16 @@ class Scaled(Manifold):
             cast to the dtype and device of the tangent vector when used.
     """
 
-    def __init__(self, manifold: Manifold, scale):
-        scale = torch.as_tensor(scale)
+    def __init__(self, manifold: Manifold, scale: XScale):
+        if isinstance(scale, str):
+            raise ValueError(
+                f"x_scale must be a number or an array of numbers, got {scale!r}; "
+                "for SciPy's x_scale='jac', use damping='marquardt'"
+            )
+        if isinstance(scale, torch.Tensor):
+            scale = scale.detach().clone()  # the solver keeps it for the whole run: no aliasing of the caller's tensor
+        else:
+            scale = torch.as_tensor(scale, dtype=torch.float64)  # not float32: 0.1 or 1e50 must survive in float64
         if not scale.is_floating_point():
             scale = scale.to(torch.get_default_dtype())
         if scale.ndim > 1:

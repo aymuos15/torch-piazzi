@@ -7,6 +7,6 @@ Notebooks and scripts that need a dataset download it into `data/downloads/` the
 
 | Dataset | Used by | Source | Size |
 |---|---|---|---|
-| `deepfluoro/subject01/volume.nii.gz`: the CT of subject 1 of the DeepFluoro dataset | `notebooks/xray_registration.ipynb` | [`eigenvivek/xvr-data`](https://huggingface.co/datasets/eigenvivek/xvr-data) on Hugging Face, as used by the [`nanodrr`](https://github.com/eigenvivek/nanodrr) tutorials; the dataset is described by Grupp et al., *Automatic annotation of hip anatomy in fluoroscopy for robust and efficient 2D/3D registration* (2020); the terms of use are those of the dataset page | 94 MB |
+| `deepfluoro/subject01/volume.nii.gz`: the CT of subject 1 of the DeepFluoro dataset | `notebooks/xray_registration.ipynb` | [`eigenvivek/xvr-data`](https://huggingface.co/datasets/eigenvivek/xvr-data) on Hugging Face, as used by the [`nanodrr`](https://github.com/eigenvivek/nanodrr) tutorials; the DeepFluoro dataset is by Grupp et al., *Automatic annotation of hip anatomy in fluoroscopy for robust and efficient 2D/3D registration*, International Journal of Computer Assisted Radiology and Surgery 15, 759-769 (2020), and the dataset card asks users to cite it and respect its licence (CC BY-NC 4.0 for DeepFluoro; non-commercial use) | 94 MB |
 
 The notebooks `bundle_adjustment.ipynb` and `nist_strd.ipynb` still cache their downloads next to the notebook (`notebooks/*.bz2`, `notebooks/nist/`, also ignored by git).

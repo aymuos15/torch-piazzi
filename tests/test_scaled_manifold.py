@@ -236,3 +236,35 @@ def test_x_scale_of_a_product_has_one_entry_per_tangent_coordinate_of_all_the_bl
     assert torch.allclose(pose, T_true, atol=1e-5) and torch.allclose(factor, torch.tensor([1.2], dtype=D))
     with pytest.raises(ValueError, match="6 entries"):
         piazzi.least_squares(fun, x0, method=method, manifold=M, x_scale=SCALE6.to(D))
+
+
+def test_the_scale_is_copied_not_aliased():
+    sc = torch.tensor([1.0, 1.0], dtype=D)
+    M = Scaled(piazzi.Euclidean(), sc)
+    sc[0] = 100.0  # a later change of the caller's tensor must not change the scaling
+    assert torch.equal(M.plus(torch.zeros(2, dtype=D), torch.ones(2, dtype=D)), torch.ones(2, dtype=D))
+
+
+def test_python_number_scales_keep_float64_precision():
+    M = Scaled(piazzi.Euclidean(), 0.1)
+    assert M.plus(torch.zeros(1, dtype=D), torch.ones(1, dtype=D)).item() == 0.1  # not 0.10000000149 (float32)
+    assert Scaled(piazzi.Euclidean(), 1e50).plus(torch.zeros(1, dtype=D), torch.ones(1, dtype=D)).item() == 1e50
+    assert (
+        Scaled(piazzi.Euclidean(), [1e-50, 2]).plus(torch.zeros(2, dtype=D), torch.ones(2, dtype=D))[0].item() == 1e-50
+    )
+
+
+def test_a_string_scale_points_to_marquardt_damping():
+    with pytest.raises(ValueError, match="damping='marquardt'"):
+        piazzi.least_squares(lambda x: x, torch.ones(2), x_scale="jac")
+
+
+def test_gtol_is_measured_in_the_scaled_coordinates():
+    """The gradient with respect to y = x / x_scale is x_scale times that with respect to x."""
+    x0 = torch.tensor([1e-3, 1e-3], dtype=D)
+
+    def fun(x):
+        return 0.5 * (x**2).sum()
+
+    assert piazzi.minimize(fun, x0, "lbfgs", options={"gtol": 1e-2}).n_iter == 0  # |g| = 1e-3 < gtol
+    assert piazzi.minimize(fun, x0, "lbfgs", x_scale=100.0, options={"gtol": 1e-2}).n_iter >= 1  # |g_y| = 0.1

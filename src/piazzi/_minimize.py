@@ -10,7 +10,7 @@ import torch
 
 from ._common import Callback, OptimizeResult
 from ._lbfgs import lbfgs
-from ._manifolds import Manifold
+from ._manifolds import Manifold, XScale
 from ._progress import with_progress
 from ._torch_optim import torch_optimizer
 
@@ -38,7 +38,7 @@ def minimize(
     *,
     has_aux: bool = False,
     manifold: Manifold | None = None,
-    x_scale: Any = None,
+    x_scale: XScale | None = None,
     bounds: Any = None,
     callback: Callback | None = None,
     verbose: bool | int = False,

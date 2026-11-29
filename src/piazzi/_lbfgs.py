@@ -26,7 +26,7 @@ from ._common import (
 )
 from ._lbfgsb import bounded_direction, parse_bounds, projected_gradient_norm
 from ._line_search import armijo_search, hager_zhang_search, wolfe_search
-from ._manifolds import Manifold, scaled_manifold
+from ._manifolds import Manifold, XScale, scaled_manifold
 from ._progress import with_progress
 
 __all__ = ["lbfgs"]
@@ -55,7 +55,7 @@ def lbfgs(
     *,
     has_aux: bool = False,
     manifold: Manifold | None = None,
-    x_scale: Any = None,
+    x_scale: XScale | None = None,
     bounds: Any = None,
     value_fun: Callable | None = None,
     max_iter: int = 100,
@@ -168,8 +168,10 @@ def lbfgs(
             rotation in radians) are best given a scale, the size of a unit change of each. A float, or a tensor
             with one entry per variable (per tangent coordinate with a ``manifold``, for example 6 for
             :class:`piazzi.SE3`; for a :class:`piazzi.Product`, one entry per tangent coordinate of all the
-            blocks, in order), positive and finite. The result, the callbacks and ``fun`` see ``x`` itself. Does
-            not combine with ``bounds``. Default: ``None``
+            blocks, in order), positive and finite. The result, the callbacks and ``fun`` see ``x`` itself, but
+            ``gtol`` (and ``step_tol`` and ``max_step``) are measured in the scaled coordinates ``y``: the gradient
+            with respect to ``y`` is ``x_scale`` times that with respect to ``x``. Does not combine with
+            ``bounds``. Default: ``None``
         bounds (tuple or Tensor, optional): the box ``lb <= x <= ub`` to minimise in, with L-BFGS-B (see above):
             a ``(lb, ub)`` pair, each a float or a tensor of the shape of ``x0`` (``-inf`` / ``inf`` for
             none), an ``(n, 2)`` tensor of ``(min, max)`` rows, or an object with ``lb`` and ``ub``

@@ -7,7 +7,7 @@ from collections.abc import Callable
 import torch
 
 from ._common import quiet_jvp_warnings, transfer
-from ._manifolds import Manifold, scaled_manifold
+from ._manifolds import Manifold, XScale, scaled_manifold
 
 __all__ = ["finite_difference"]
 
@@ -152,7 +152,9 @@ def _pinv(ctx):
 class FiniteDifference:
     """The callable returned by :func:`finite_difference`; ``n_evals`` counts calls of the wrapped function."""
 
-    def __init__(self, fun: Callable, eps: float | None, scheme: str, manifold: Manifold | None, x_scale=None):
+    def __init__(
+        self, fun: Callable, eps: float | None, scheme: str, manifold: Manifold | None, x_scale: XScale | None = None
+    ):
         if scheme not in _SCHEMES:
             raise ValueError(f"scheme must be one of {_SCHEMES}, got {scheme!r}")
         if eps is not None and not eps > 0:
@@ -174,7 +176,7 @@ def finite_difference(
     eps: float | None = None,
     scheme: str = "central",
     manifold: Manifold | None = None,
-    x_scale=None,
+    x_scale: XScale | None = None,
 ) -> Callable:
     """Make a black-box function look differentiable, so that any solver can use it.
 
