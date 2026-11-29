@@ -11,6 +11,7 @@ from ._gauss_newton import gauss_newton, levenberg_marquardt
 from ._lbfgs import bfgs, lbfgs
 from ._least_squares import least_squares, least_squares_system
 from ._linear_solvers import LinearSolver, cg_solver, dense_solver
+from ._local_quadratic_model import LocalQuadraticModel
 from ._losses import LOSSES, robust_cost
 from ._manifolds import SE3, SO3, Euclidean, Manifold, Product, Subset, se3_exp, se3_log, so3_exp, so3_hat, so3_log
 from ._minimize import MINIMIZE_METHODS, minimize
@@ -36,6 +37,7 @@ __all__ = [
     "Euclidean",
     "IterationInfo",
     "LinearSolver",
+    "LocalQuadraticModel",
     "Manifold",
     "OptimizeResult",
     "Product",

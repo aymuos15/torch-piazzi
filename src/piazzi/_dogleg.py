@@ -19,7 +19,6 @@ from ._common import (
     OptimizeResult,
     check_tolerances,
     check_x0,
-    detach_tree,
     function_change_small,
     gradient_small,
     relative_step_small,
@@ -28,6 +27,7 @@ from ._common import (
     unmoved,
 )
 from ._linear_solvers import LinearSolver, cg_solver, dense_solver, diagonal, is_sparse, matvec
+from ._local_quadratic_model import LocalQuadraticModel, all_finite, system_loss
 from ._manifolds import Manifold
 from ._progress import with_progress
 
@@ -321,24 +321,19 @@ def dogleg(
     def eval_sys(xv):
         with torch.no_grad():
             out = system(xv.reshape(shape))
-        if has_aux:
-            loss, g, H, aux = out
-        else:
-            (loss, g, H), aux = out, None
         counts["sys"] += 1
-        return loss.detach(), detach_tree(aux), g.detach().reshape(-1).clone(), H.detach().clone()
+        # from_system_output copies: a system may write into the same output buffers at every call, and
+        # the solver keeps g and H of the current point while it evaluates trial points.
+        m = LocalQuadraticModel.from_system_output(out, has_aux)
+        return m.loss, m.aux, m.g, m.H
 
     def eval_value(xv):
         with torch.no_grad():
-            loss = value_fun(xv.reshape(shape)) if value_fun is not None else system(xv.reshape(shape))[0]
+            loss = value_fun(xv.reshape(shape)) if value_fun is not None else system_loss(system(xv.reshape(shape)))
         if isinstance(loss, tuple):
             loss = loss[0]
         counts["f"] += 1
         return loss.detach()
-
-    def all_finite(t):
-        values = t if not is_sparse(t) else (t.coalesce().values() if t.layout == torch.sparse_coo else t.values())
-        return bool(torch.isfinite(values).all())
 
     def host(t):
         return transfer(t, solve_device, solve_dtype)

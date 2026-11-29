@@ -17,3 +17,8 @@ example a sparse ``J^T J``), or to use one method without going through the inte
 .. autofunction:: lbfgs
 .. autofunction:: bfgs
 .. autofunction:: least_squares_system
+
+The solvers take a ``system`` that returns a :class:`LocalQuadraticModel` (or the equivalent tuple):
+
+.. autoclass:: LocalQuadraticModel
+   :members: from_normal, to, is_finite, diag, matvec

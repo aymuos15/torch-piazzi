@@ -38,6 +38,7 @@ build the normal equations yourself.
    lbfgs
    bfgs
    least_squares_system
+   LocalQuadraticModel
 
 :doc:`Separable problems <separable>`
 -------------------------------------------

@@ -1,0 +1,75 @@
+"""Tests of :class:`piazzi.LocalQuadraticModel` and of systems that return one."""
+
+import pytest
+import torch
+
+import piazzi
+
+CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse CSR tensor support is in beta:UserWarning")
+
+
+def quadratic_system(x):
+    A = torch.tensor([[2.0, 0.5], [0.5, 1.0]], dtype=x.dtype)
+    b = torch.tensor([1.0, -1.0], dtype=x.dtype)
+    r = A @ x - b
+    return 0.5 * torch.dot(r, r), A.T @ r, A.T @ A
+
+
+def as_model(x):
+    return piazzi.LocalQuadraticModel.from_normal(*quadratic_system(x))
+
+
+@pytest.mark.parametrize("method", ["lm", "gn"])
+def test_system_returning_a_model_matches_the_tuple(method):
+    x0 = torch.tensor([3.0, 3.0], dtype=torch.float64)
+    a = piazzi.gauss_newton(quadratic_system, x0, method=method)
+    b = piazzi.gauss_newton(as_model, x0, method=method)
+    assert torch.equal(a.x, b.x)
+    assert (a.n_iter, a.n_system, a.n_fun, a.message) == (b.n_iter, b.n_system, b.n_fun, b.message)
+
+
+@pytest.mark.parametrize("solver", [piazzi.dogleg, piazzi.trf])
+def test_other_solvers_accept_a_model(solver):
+    x0 = torch.tensor([3.0, 3.0], dtype=torch.float64)
+    a, b = solver(quadratic_system, x0), solver(as_model, x0)
+    assert torch.equal(a.x, b.x)
+    assert (a.n_iter, a.n_system, a.n_fun) == (b.n_iter, b.n_system, b.n_fun)
+
+
+def test_model_with_aux():
+    def system(x):
+        loss, g, H = quadratic_system(x)
+        return piazzi.LocalQuadraticModel.from_normal(loss, g, H, aux={"x": x})
+
+    res = piazzi.gauss_newton(system, torch.tensor([3.0, 3.0], dtype=torch.float64), has_aux=True)
+    assert torch.equal(res.aux["x"], res.x)
+
+
+def test_from_normal_copies_and_flattens():
+    g, H = torch.ones(2, 1), torch.eye(2)
+    m = piazzi.LocalQuadraticModel.from_normal(torch.tensor(1.0), g, H)
+    g.zero_(), H.zero_()  # a system may reuse its output buffers
+    assert m.g.shape == (2,) and m.g.sum() == 2 and m.H.sum() == 2
+
+
+@CSR_BETA
+def test_is_finite_and_diag_and_matvec_dense_and_sparse():
+    H = torch.tensor([[2.0, 1.0], [1.0, 3.0]])
+    v = torch.tensor([1.0, 2.0])
+    for mat in (H, H.to_sparse_coo(), H.to_sparse_csr()):
+        m = piazzi.LocalQuadraticModel.from_normal(torch.tensor(0.0), torch.ones(2), mat)
+        assert m.is_finite()
+        assert torch.allclose(m.diag(), torch.tensor([2.0, 3.0]))
+        assert torch.allclose(m.matvec(v), H @ v)
+        assert m.is_sparse == (mat.layout != torch.strided)
+    bad = piazzi.LocalQuadraticModel.from_normal(torch.tensor(0.0), torch.ones(2), H * torch.tensor(float("nan")))
+    assert not bad.is_finite()
+    assert not piazzi.LocalQuadraticModel.from_normal(
+        torch.tensor(0.0), torch.tensor([1.0, float("inf")]), H
+    ).is_finite()
+
+
+def test_to_changes_dtype():
+    m = piazzi.LocalQuadraticModel.from_normal(torch.tensor(0.0), torch.ones(2), torch.eye(2))
+    m64 = m.to("cpu", torch.float64)
+    assert m64.g.dtype == m64.H.dtype == torch.float64
