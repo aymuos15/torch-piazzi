@@ -56,6 +56,16 @@ def minimize(
     (``None`` included), the other ``"auto"`` becomes ``None``, so ``hess=None`` restores
     SciPy's behaviour.
 
+    Autodiff second derivatives differentiate the gradient a second time, so they need an
+    objective whose backward pass is itself differentiable. A custom
+    :class:`torch.autograd.Function` without a double backward makes the default raise a
+    ``RuntimeError``, and a piecewise-linear objective (``relu``, ``abs``) has a Hessian that is
+    zero almost everywhere, which stalls the Newton-type methods. For Newton-CG, pass
+    ``hess=None`` to approximate Hessian-vector products by finite differences of the gradient
+    instead (or ``hess="2-point"`` for the trust-region methods that take a full Hessian).
+    Autodiff Hessian-vector products reuse the graph of the gradient evaluation at the same
+    ``x`` when ``jac="autodiff"``, keeping it in memory until the next evaluation.
+
     Args:
         fun (Callable): ``fun(x) -> loss``, or ``(loss, aux)`` with ``has_aux=True``, where
             ``x`` has the shape of ``x0`` and ``loss`` is a scalar tensor.
@@ -71,10 +81,9 @@ def minimize(
             ``None``; not ``"cs"``). Methods that use no gradient (Nelder-Mead, Powell,
             COBYLA, COBYQA) get none. Default: ``"autodiff"``
         hess (str or Callable, optional): ``"auto"`` to choose by method (see above);
-            ``"autodiff"`` for the exact Hessian from autograd; a callable ``hess(x) -> H``
-            in PyTorch returning a tensor of shape
-            ``(n, n)``; or anything SciPy accepts (``"2-point"``, or a
-            :class:`scipy.optimize.HessianUpdateStrategy` such as
+            ``"autodiff"`` for the exact Hessian from autograd; a callable ``hess(x) -> H`` in
+            PyTorch returning a tensor of shape ``(n, n)``; or anything SciPy accepts
+            (``"2-point"``, or a :class:`scipy.optimize.HessianUpdateStrategy` such as
             :class:`scipy.optimize.BFGS`). ``None`` is SciPy's own behaviour: Newton-CG
             approximates Hessian-vector products by finite differences of the gradient, and the
             trust-region methods raise an error. Only Newton-type and trust-region methods use
@@ -143,9 +152,12 @@ def minimize(
     else:
         hess = None if isinstance(hess, str) and hess == "auto" else hess
         hessp = None if isinstance(hessp, str) and hessp == "auto" else hessp
+    if isinstance(method, str) and method.lower() in AUTO_HESS and hess is None and hessp is not None:
+        raise ValueError(f"method {method!r} needs the Hessian matrix: pass hess (e.g. hess='autodiff'), not hessp")
     n = like.numel()
     last: dict[str, Any] = {}
     counts = {"fg": 0, "f": 0, "sys": 0}
+    graph: dict[str, Any] = {}  # the last gradient with its graph, when Hessian-vector products will need it
 
     def to_torch(xn):
         return n2t(xn, like).reshape(shape)
@@ -165,7 +177,9 @@ def minimize(
         xg = to_torch(xn).requires_grad_(True)
         with torch.enable_grad():
             loss, aux = split_aux(fun(xg), has_aux)
-            (g,) = torch.autograd.grad(loss, xg)
+            (g,) = torch.autograd.grad(loss, xg, create_graph=hessp == "autodiff")
+        if hessp == "autodiff":
+            graph.update(x=np.array(xn), xg=xg, g=g)  # for autodiff_hessp, which then needs no new evaluation
         record(xn, loss, aux)
         counts["fg"] += 1
         return loss.item(), t2n(g).reshape(-1)
@@ -217,13 +231,17 @@ def minimize(
 
         def autodiff_hessp(xn, pn):
             counts["sys"] += 1
-            xg = to_torch(xn).requires_grad_(True)
+            if "x" in graph and np.array_equal(graph["x"], xn):
+                xg, g = graph["xg"], graph["g"]  # the gradient evaluation at this point left its graph
+            else:
+                xg = to_torch(xn).requires_grad_(True)
+                with torch.enable_grad():
+                    (g,) = torch.autograd.grad(scalar(xg), xg, create_graph=True)
             with torch.enable_grad():
-                (g,) = torch.autograd.grad(scalar(xg), xg, create_graph=True)
                 # An affine objective has a constant gradient with no graph: its Hessian is zero.
                 hv = None
                 if g.requires_grad:
-                    (hv,) = torch.autograd.grad(g, xg, grad_outputs=to_torch(pn), allow_unused=True)
+                    (hv,) = torch.autograd.grad(g, xg, grad_outputs=to_torch(pn), allow_unused=True, retain_graph=True)
             if hv is None:
                 hv = torch.zeros_like(xg)
             return t2n(hv).reshape(-1)
