@@ -58,7 +58,9 @@ def run(method, solver, **kwargs):
 def test_a_failing_linear_solver_leaves_a_finite_point_that_is_no_worse(method, kind):
     res, f0 = run(method, failing(kind))
     assert torch.isfinite(res.x).all() and torch.isfinite(res.fun)
-    assert res.fun <= f0  # monotone: whatever the solver returned, no step went uphill
+    # Monotone: whatever the solver returned, no step went uphill (f0 is summed differently from the cost, so the
+    # comparison has the rounding of that).
+    assert res.fun <= f0 * (1 + 1e-12)
 
 
 @pytest.mark.parametrize("method", METHODS)
@@ -74,7 +76,7 @@ def test_an_intermittent_failure_does_not_stop_the_run_from_converging(method, k
 def test_levenberg_marquardt_gives_up_on_a_solver_that_always_fails(kind):
     res, f0 = run("lm", failing(kind))
     assert not res.converged and res.message == "too many rejected steps in a row"
-    assert res.fun == f0  # it never left the start
+    torch.testing.assert_close(res.fun, f0, rtol=1e-12, atol=0)  # it never left the start
 
 
 def rank_deficient_problem():
