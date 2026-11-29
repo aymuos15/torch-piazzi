@@ -31,7 +31,7 @@ res = piazzi.minimize(cost, x0, method="torchmin-trust-exact")  # the same, by n
 {func}`piazzi.scipy.minimize` wraps {func}`scipy.optimize.minimize`, with the calling convention of {func}`piazzi.minimize` and any SciPy method:
 
 - By default each evaluation returns the value and its autograd gradient together; gradient-free methods (Nelder-Mead, Powell, COBYLA, COBYQA) get no gradient.
-- `hess="autodiff"` / `hessp="autodiff"` give exact Hessians or Hessian-vector products for Newton-CG and the trust-region methods.
+- Second-order information comes from autograd too: with neither `hess` nor `hessp` given, Newton-CG, trust-ncg and trust-krylov use exact Hessian-vector products (`hessp="autodiff"`, a double backward pass), and trust-exact and dogleg the exact Hessian (`hess="autodiff"`). Pass `hess=None` for SciPy's own behaviour (finite-difference Hessian-vector products for Newton-CG, an error for the trust-region methods), `hess="2-point"`, or a callable or `scipy.optimize.BFGS()`.
 - `callback(info)` gets an {class}`~piazzi.IterationInfo` and can stop the run by returning `True`, and `verbose=True` prints a table of the run as for the native solvers.
 - `bounds` may hold tensors, and other keyword arguments (`tol`, `constraints`, ...) go to SciPy, with SciPy's `options`.
 
