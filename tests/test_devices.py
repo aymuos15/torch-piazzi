@@ -69,6 +69,21 @@ def rosen(x):
 
 @device_dtype
 @placement
+@pytest.mark.parametrize("tr_solver", ["exact", "subspace"])
+def test_trf_with_bounds(device, dtype, placement, tr_solver):
+    """The second parameter is capped below its optimum, so a bound is active; the first compensates."""
+    fun, x0 = exp_problem(device, dtype)
+    bounds = (tensor([0.0, 0.0], device, dtype), tensor([5.0, 1.0], device, dtype))
+    res = piazzi.least_squares(
+        fun, x0, method="trf", bounds=bounds, tr_solver=tr_solver, **solve_options(placement, device, dtype)
+    )
+    assert res.converged, res.message
+    assert res.x.device.type == x0.device.type and res.x.dtype == dtype
+    assert 0 < res.x[1].item() < 1.0 and res.x[1].item() > 0.99  # next to its bound, strictly inside
+
+
+@device_dtype
+@placement
 @pytest.mark.parametrize("method", ["lm", "dogleg"])
 @pytest.mark.parametrize(
     ("kwargs", "message"), [({"xtol": 1e-3}, "step below step_tol"), ({"gtol": 1e6}, "gradient below gtol")]
