@@ -11,6 +11,8 @@ The result is the best point evaluated (`x`, `fun` and `aux`), not necessarily t
 
 Each iteration is one optimiser step, so `callback` sees every iterate. {class}`torch.optim.LBFGS` runs one L-BFGS iteration per step, with `max_iter`, `max_eval` and its `tolerance_grad` / `tolerance_change` tests applied to the whole run: it takes exactly the same path as a single upstream `step(closure)` with the same settings. Evaluations are memoised, so the point the strong-Wolfe line search accepts is not evaluated a second time at the start of the next step.
 
+A non-finite value or gradient (a correlation of a constant image, say) is treated as an uphill step. Torch's own strong-Wolfe line search raises an `IndexError` on NaN, so the objective passed to it reports a large finite value and a zero gradient there, and the line search shrinks the step and goes on. A run that ends on a non-finite point (the optimisers without a line search can step onto one) stops with the message `"non-finite value"`, and one whose line search gives up without moving with `"line search failed: non-finite value"`, both with `converged=False` and the best point so far. Neither returns a non-finite point. An exception raised by the optimiser after it met a non-finite point (torch's search can fail on one) ends the run the same way, with its message; any other exception, and every one raised by your function, propagates. A wrong option, say, is an error and not a result.
+
 `manifold=` is not supported with `torch.optim` methods, and raises an error.
 
 The {doc}`Rosenbrock notebook <../examples/rosenbrock>` compares piazzi's L-BFGS with PyTorch's, with and without the strong-Wolfe line search.
