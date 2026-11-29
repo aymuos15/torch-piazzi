@@ -10,8 +10,8 @@ import numpy as np
 import scipy.optimize
 import torch
 
-from .._common import OptimizeResult, check_x0, quiet_jvp_warnings
-from .._losses import Loss, check_loss, rho_and_derivatives
+from .._common import OptimizeResult, check_x0, detach_tree, quiet_jvp_warnings, split_aux
+from .._losses import Loss, check_loss, rho_and_derivatives, robust_cost
 from .._progress import with_progress
 from ._convert import bounds_to_scipy, iteration_callback, n2t, t2n, to_scipy_array
 
@@ -35,6 +35,7 @@ def least_squares(
     loss: Loss = "linear",
     f_scale: float = 1.0,
     bounds=(-np.inf, np.inf),
+    has_aux: bool = False,
     callback: Callable | None = None,
     verbose: bool | int = False,
     **kwargs,
@@ -47,8 +48,8 @@ def least_squares(
     same derivatives.
 
     Args:
-        fun (Callable): ``fun(x) -> r``, where ``x`` has the shape of ``x0`` and ``r`` is a
-            tensor of residuals of any shape.
+        fun (Callable): ``fun(x) -> r``, or ``(r, aux)`` with ``has_aux=True``, where ``x``
+            has the shape of ``x0`` and ``r`` is a tensor of residuals of any shape.
         x0 (Tensor): starting point, of any shape.
 
     Keyword Args:
@@ -66,9 +67,15 @@ def least_squares(
             or a :class:`scipy.optimize.Bounds`. Tensors and arrays in it are converted and
             flattened to match the flat ``x0``; 0-dim ones are scalars.
             Default: ``(-inf, inf)``
+        has_aux (bool, optional): whether ``fun`` also returns an auxiliary output (any tree
+            of tensors), as for :func:`piazzi.least_squares` (the coefficients of
+            :func:`piazzi.varpro_residual`, say). It comes from the last evaluation at SciPy's
+            final ``x``; if SciPy did not evaluate there last, the wrapper evaluates ``fun``
+            once more, which counts in ``n_fun``. Default: ``False``
         callback (Callable, optional): called after every iteration with an
             :class:`piazzi.IterationInfo`, as for the native solvers (``fun`` is the cost;
-            ``aux`` is ``None``); returning ``True`` stops the run. Needs SciPy 1.16 or
+            ``aux`` is the auxiliary output when SciPy's last evaluation was at the iterate, else
+            ``None``); returning ``True`` stops the run. Needs SciPy 1.16 or
             later. Default: ``None``
         verbose (bool or int, optional): print a table of the run's progress with
             :func:`piazzi.print_progress` before calling ``callback``: ``True`` prints every
@@ -83,9 +90,10 @@ def least_squares(
             both are empty by default.
 
     Returns:
-        OptimizeResult: ``x`` with the shape, dtype and device of ``x0``, and ``fun`` the
-        cost. SciPy does not report iterations, so ``n_iter`` is its Jacobian evaluation
-        count (``njev``), or ``nfev`` when ``njev`` is not reported. The counts are calls the
+        OptimizeResult: ``x`` with the shape, dtype and device of ``x0``, ``fun`` the
+        cost, and ``aux`` the auxiliary output at ``x`` with ``has_aux``. SciPy does not
+        report iterations, so ``n_iter`` is its Jacobian evaluation count (``njev``), or
+        ``nfev`` when ``njev`` is not reported. The counts are calls the
         wrapper made: ``n_fun`` residual evaluations (including those of finite
         differences, which SciPy's ``nfev`` leaves out for ``"trf"`` and ``"dogbox"``) and
         ``n_system`` Jacobian evaluations (``jac="autodiff"`` or a callable).
@@ -116,12 +124,26 @@ def least_squares(
             jac = _bind(jac, args, fun_kwargs)
 
     counts = {"fg": 0, "f": 0, "sys": 0}
+    last: dict[str, Any] = {}  # the most recent residual evaluation, for aux and the callback
+
+    def residual_tensor(out) -> tuple[torch.Tensor, Any]:
+        """``(r, aux)`` from ``fun``'s output, with a clear error for a forgotten ``has_aux``."""
+        r, aux = split_aux(tuple(out) if isinstance(out, list) else out, has_aux)
+        if not isinstance(r, torch.Tensor):
+            raise TypeError(
+                f"the residual function returned a {type(r).__name__}, not a tensor; if it returns "
+                "(residuals, aux), as piazzi.varpro_residual does, pass has_aux=True"
+            )
+        return r, aux
 
     def residuals(xn):
         counts["f"] += 1
         with torch.no_grad():
-            r = fun(n2t(xn, like).reshape(shape))
-        return t2n(r.reshape(-1))
+            r, aux = residual_tensor(fun(n2t(xn, like).reshape(shape)))
+        r = r.reshape(-1)
+        last.update(x=np.array(xn), fun=robust_cost(r, loss, f_scale), aux=detach_tree(aux))
+        last.setdefault("start", last["fun"])
+        return t2n(r)
 
     # What SciPy gets for jac and loss: a callable, or a name it understands.
     jacobian: Any = jac
@@ -131,7 +153,7 @@ def least_squares(
         def autodiff_jacobian(xn):
             counts["sys"] += 1
             with quiet_jvp_warnings():
-                J = torch.func.jacfwd(lambda xf: fun(xf.reshape(shape)).reshape(-1))(n2t(xn, like))
+                J = torch.func.jacfwd(lambda xf: residual_tensor(fun(xf.reshape(shape)))[0].reshape(-1))(n2t(xn, like))
             return t2n(J)
 
         jacobian = autodiff_jacobian
@@ -161,7 +183,7 @@ def least_squares(
     if callback is not None:
         if "callback" not in inspect.signature(scipy.optimize.least_squares).parameters:
             raise TypeError("callback needs SciPy 1.16 or later for least_squares")
-        kwargs["callback"] = iteration_callback(callback, like, shape, {}, counts, lambda r: r.cost)
+        kwargs["callback"] = iteration_callback(callback, like, shape, last, counts, lambda r: r.cost)
 
     res = scipy.optimize.least_squares(
         residuals,
@@ -172,10 +194,16 @@ def least_squares(
         bounds=bounds_to_scipy(tuple(bounds) if isinstance(bounds, list) else bounds),
         **kwargs,
     )
+    aux = None
+    if has_aux:
+        # SciPy's final x is usually the last point evaluated; otherwise evaluate it once more.
+        if "x" not in last or not np.array_equal(last["x"], res.x):
+            residuals(res.x)
+        aux = last["aux"]
     return OptimizeResult(
         x=n2t(res.x, like).reshape(shape),
         fun=n2t(res.cost, like),
-        aux=None,
+        aux=aux,
         n_iter=res.njev if res.njev is not None else res.nfev,
         n_fun=counts["f"],
         n_system=counts["sys"],

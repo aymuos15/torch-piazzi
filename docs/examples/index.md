@@ -11,6 +11,7 @@ uv run jupyter lab notebooks/
 |---|---|---|
 | {doc}`Robust nonlinear regression <robust_regression>` | The [SciPy Cookbook robust regression example](https://scipy-cookbook.readthedocs.io/items/robust_regression.html) with {func}`piazzi.least_squares` and L-BFGS: robust losses (Huber, soft L1, Cauchy, arctan, custom), checked against {func}`scipy.optimize.least_squares`. | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/cai4cai/torch-piazzi/blob/main/notebooks/robust_regression.ipynb) |
 | {doc}`The Rosenbrock function <rosenbrock>` | The classic test problem, after the [Ceres gradient tutorial](https://ceres-solver.readthedocs.io/latest/gradient_tutorial.html) and the [pytorch-minimize example](https://github.com/rfeinman/pytorch-minimize/blob/main/examples/rosen_minimize.ipynb): piazzi's and PyTorch's L-BFGS on the scalar function versus Gauss-Newton and Levenberg-Marquardt on its residuals, compared with SciPy's methods, plus the N-dimensional version and float32. | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/cai4cai/torch-piazzi/blob/main/notebooks/rosenbrock.ipynb) |
+| {doc}`Variable projection <variable_projection>` | Separable least squares after Golub and Pereyra: a sum of exponentials fitted with {func}`piazzi.varpro_residual` versus the joint fit, with Levenberg-Marquardt and L-BFGS (basins of attraction, full versus Kaufman Jacobian), and a 1D signal alignment with an unknown gain and offset by {func}`piazzi.correlation_residual` and by L-BFGS on the correlation coefficient, including inverted contrast. | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/cai4cai/torch-piazzi/blob/main/notebooks/variable_projection.ipynb) |
 | {doc}`Bundle adjustment <bundle_adjustment>` | The [SciPy Cookbook bundle adjustment example](https://scipy-cookbook.readthedocs.io/items/bundle_adjustment.html) (49 cameras, 7776 points), with camera poses on SE(3), autodiff Jacobians through the manifold, sparse normal equations, and two linear solvers (CG and a Schur complement), on the CPU and in float32 on a GPU. | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/cai4cai/torch-piazzi/blob/main/notebooks/bundle_adjustment.ipynb) |
 
 ```{toctree}
@@ -18,5 +19,6 @@ uv run jupyter lab notebooks/
 
 robust_regression
 rosenbrock
+variable_projection
 bundle_adjustment
 ```

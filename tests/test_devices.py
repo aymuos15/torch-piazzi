@@ -291,3 +291,28 @@ def test_scipy_wrappers_return_to_the_device(device, dtype):
     assert_result(res, device, dtype, EXP_SOLUTION)
     res = piazzi.scipy.minimize(rosen, tensor([-1.2, 1.0], device, dtype), method="BFGS")
     assert_result(res, device, dtype, torch.ones(2, dtype=torch.float64))
+
+
+@device_dtype
+@pytest.mark.parametrize("jacobian", ["full", "kaufman"])
+def test_varpro_and_correlation(device, dtype, jacobian):
+    t = torch.linspace(0, 4, 40, dtype=dtype, device=device)
+    y = 2.0 * torch.exp(-0.5 * t) + 1.0 * torch.exp(-3.0 * t) + 0.3
+
+    def varpro(rates):
+        Phi = torch.stack([torch.exp(-rates[0] * t), torch.exp(-rates[1] * t), torch.ones_like(t)], -1)
+        return piazzi.varpro_residual(Phi, y, jacobian=jacobian)
+
+    res = piazzi.least_squares(varpro, tensor([0.3, 1.5], device, dtype), has_aux=True)
+    assert_result(res, device, dtype, torch.tensor([0.5, 3.0]))
+    assert res.aux.device.type == device
+    torch.testing.assert_close(res.aux.cpu(), torch.tensor([2.0, 1.0, 0.3], dtype=dtype), atol=10 * atol(dtype), rtol=0)
+
+    x = torch.linspace(-3, 3, 200, dtype=dtype, device=device)
+    fixed = 5.0 - 2.0 * torch.exp(-((x - 0.4) ** 2))
+
+    def corr(p):
+        return piazzi.correlation_residual(torch.exp(-(((x - p[0]) / p[1]) ** 2)), fixed, absolute=True)
+
+    res = piazzi.least_squares(corr, tensor([0.0, 1.5], device, dtype))
+    assert_result(res, device, dtype, torch.tensor([0.4, 1.0]))
