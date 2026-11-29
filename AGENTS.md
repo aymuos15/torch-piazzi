@@ -27,10 +27,12 @@ uv run ruff check .
 uv run ruff format --check .   # also formats notebooks and README code blocks
 uv run pyright                 # type-checks src/ (standard mode)
 uv run pytest -q               # tests and docstring examples; warnings are errors (filterwarnings = ["error"])
-uv run python scripts/execute_notebooks.py   # when the library or a notebook changed
+uv run python scripts/execute_notebooks.py   # when the library or a notebook changed: ask first, see below
 uv run pytest -m slow tests/test_nist_benchmark.py   # when a change could alter solver behaviour, or a solver is added (about a minute)
 uv run --group docs sphinx-build -W --keep-going docs docs/_build/html   # when docs, docstrings or notebooks changed
 ```
+
+**The full notebook run is slow (many minutes) and needs the user's confirmation.** Do not start `scripts/execute_notebooks.py` on your own: when a change could alter a notebook's output (a solver's behaviour, an API a notebook uses, or a notebook edit), ask the user whether to run it, saying which notebooks are affected, and skip it if they decline. For a low-risk change (docstrings, docs, tests, a fix that cannot change what a notebook prints) say that you are skipping it and why, without asking; CI still runs every notebook with `--smoke`. Say in the PR which of these you did. A notebook you edited yourself is the exception to skipping: run at least that one (`uv run jupyter nbconvert --to notebook --execute --inplace notebooks/<name>.ipynb`) so that its committed outputs match its code.
 
 CI runs the same checks on Python 3.11 and 3.15 (the oldest and newest that PyTorch supports), a job with the lowest version of every direct dependency that `pyproject.toml` allows, a job with only the required dependencies (the tests of the optional extras must skip, not fail), the notebooks (with `--smoke`, which caps the iterations of the slow ones: CI checks that they run, the full run above is yours), and the documentation build (warnings are errors). All of it must pass before a PR is merged.
 
@@ -72,7 +74,7 @@ The docs build is nitpicky with warnings as errors, so a reference or type name 
 ## Notebooks
 
 - The first code cell installs piazzi from GitHub when running in Colab; local runs use `uv sync --group notebooks`.
-- Commit notebooks executed, with their outputs, and without stderr output. Re-execute them (`uv run jupyter nbconvert --to notebook --execute --inplace notebooks/<name>.ipynb`) whenever the library change affects their output.
+- Commit notebooks executed, with their outputs, and without stderr output. Re-execute them (`uv run jupyter nbconvert --to notebook --execute --inplace notebooks/<name>.ipynb`) whenever the library change affects their output, after the user has agreed to the run (see "Before every commit").
 - Numbers quoted in the prose (iterations, evaluations, costs, errors) must match the outputs. Check them after re-executing.
 - A dataset a notebook downloads goes to `data/downloads/` (git-ignored, found from the notebook's folder, or `PIAZZI_DATA_DIR`), is downloaded only if missing, and is listed in `data/README.md` with its source, size and terms of use; never download in the smoke path (use a generated stand-in). `bundle_adjustment.ipynb` and `nist_strd.ipynb` still cache next to the notebook, and should move there.
 - Show tabular results as tables, not as columns aligned with `print`: build a Markdown table and show it with `IPython.display.display(IPython.display.Markdown(...))`, which renders in Jupyter, Colab, GitHub and the docs, and needs no extra dependency. The same applies to tables in the Markdown docs and the README. Name each column (with its units, or the `OptimizeResult` field it shows), right-align numbers, and keep cells short: when a cell would hold a long value (a point, a message), give it a short label and list the labels in a second table or the prose. Leave styling to the viewer: Markdown cannot carry it, and `docs/_static/tables.css` adds alternating rows to the docs' tables (furo draws the column separators). Output that is shown as it appears in a terminal, such as `print_progress`, stays a text block.
