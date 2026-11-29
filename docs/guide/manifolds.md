@@ -9,6 +9,7 @@ Pass `manifold=` to {func}`~piazzi.least_squares`, {func}`~piazzi.gauss_newton`,
 | {class}`~piazzi.SO3` | 3 x 3 rotation | 3 | `R @ so3_exp(w)` (body frame), or `so3_exp(w) @ R` with `side="left"`. |
 | {class}`~piazzi.SE3` | 4 x 4 rigid transform | 6, `(rho, omega)` | `retraction="exp"` uses the true SE(3) exponential (a screw motion). `pivot` sets the point that rotations turn about. |
 | {class}`~piazzi.Product` | flat vector | sum | Use `M.join(...)` to build `x0` and `M.split(x)` to unpack it, for example a pose plus camera intrinsics. |
+| {class}`~piazzi.Scaled` | that of the manifold it wraps | same size | Rescales the tangent coordinates, `plus(x, y) = M.plus(x, scale * y)`: see below. |
 
 The manifolds also provide `minus(y, x)`, which inverts `plus`. The solvers don't use it, but it measures errors between points. {func}`~piazzi.so3_exp`, {func}`~piazzi.so3_log`, {func}`~piazzi.se3_exp`, {func}`~piazzi.se3_log` and {func}`~piazzi.so3_hat` work on batches, with finite derivatives in forward and reverse mode, including at the identity and near a half-turn.
 
@@ -23,6 +24,15 @@ res.x  # a 4 x 4 rigid transform
 ```
 
 **Set the pivot for registration.** Put `pivot` at the centre of the object. If the object sits far from the origin, a rotation about the origin also moves it a long way. Rotation and translation are then strongly coupled and Gauss-Newton crawls. In the tests, a point set 140 units from the origin converges in 5 Gauss-Newton iterations with the pivot at its centre, and has not converged after 10 without it.
+
+**Scale the tangent coordinates when they have different units.** The first three tangent coordinates of `SE3` are a translation, in the units of `x`, and the last three a rotation in radians. For an object 100 units from the pivot, a radian moves it 100 times more than a unit of translation, so the cost is badly scaled in these coordinates. Gauss-Newton steps are not affected (they carry the curvature), but L-BFGS starts from an identity Hessian, Levenberg-Marquardt damps with the identity, and `max_step`, `step_tol` and the step of {func}`~piazzi.finite_difference` are all measured in tangent coordinates. Wrap the manifold in {class}`~piazzi.Scaled`, with a scale for each coordinate, the size of a unit change of it:
+
+```python
+M = piazzi.Scaled(piazzi.SE3(pivot=P.mean(0)), torch.tensor([100.0] * 3 + [1.0] * 3))
+res = piazzi.minimize(cost, torch.eye(4), "lbfgs", manifold=M)
+```
+
+The solution is the same; only the path to it changes. In the tests (60 points about 100 units from the pivot, L-BFGS with an Armijo line search) the scale of 100 reduces the value-and-gradient evaluations from 37 to 8 in float64 and from 40 to 9 in float32. `max_step` and `step_tol` then apply to the scaled coordinates. A good scale is the ratio of the sensitivities of the cost to a unit of each coordinate (here, the distance of the data from the pivot), which you can estimate from the columns of the Jacobian at the start.
 
 **Set `max_step` for the problem's units.** It caps every tangent component, so it applies to radians and translation units alike. Its default of 1 can slow down a large translation.
 

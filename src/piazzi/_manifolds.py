@@ -69,6 +69,7 @@ __all__ = [
     "Euclidean",
     "Manifold",
     "Product",
+    "Scaled",
     "Subset",
     "se3_exp",
     "se3_log",
@@ -613,3 +614,67 @@ class Product(Manifold):
     def entry_scale(self, x):
         blocks = zip(self.manifolds, self._blocks(x), strict=True)
         return torch.cat([m.entry_scale(b).reshape(-1) for m, b in blocks]).reshape(x.shape)
+
+
+class Scaled(Manifold):
+    """Another manifold with its tangent coordinates rescaled: ``plus(x, y) = manifold.plus(x, scale * y)``.
+
+    The solvers work in the tangent coordinates ``y``, and several of their ingredients depend on how
+    those are scaled: the identity Hessian that L-BFGS starts from, the identity damping of
+    Levenberg-Marquardt, ``max_step`` and ``step_tol``, and the step of :func:`piazzi.finite_difference`.
+    On :class:`piazzi.SE3`, the first three coordinates are a translation (in the units of ``x``) and the
+    last three a rotation in radians, which move a registered object by very different amounts: a radian of
+    rotation moves a point 100 units from the pivot by 100 units. Scale the coordinates so that a unit change
+    of each has a comparable effect on the objective. The solution does not change, only the path to it.
+    Gauss-Newton steps are invariant to the scale (up to the effect of ``damping``, ``max_step`` and the
+    stopping tolerances).
+
+    Args:
+        manifold (Manifold): the manifold to rescale. Its ``ambient_shape`` is kept, so a scaled block can
+            be one factor of a :class:`piazzi.Product`.
+        scale (float or Tensor): the size, in the manifold's own tangent units, of a unit change of each
+            coordinate: a float for all of them, or a tensor of shape ``(tangent_size,)`` (``(6,)`` for
+            :class:`piazzi.SE3`). Entries must be positive and finite. It is cast to the dtype and device
+            of the tangent vector when used.
+
+    Example::
+
+        >>> M = piazzi.Scaled(piazzi.SE3(), torch.tensor([100.0] * 3 + [1.0] * 3))
+        >>> y = torch.tensor([0.01, 0.0, 0.0, 0.0, 0.0, 0.01])  # 1 unit of x, 0.01 rad
+        >>> M.plus(torch.eye(4), y)[:3, 3]
+        tensor([1., 0., 0.])
+    """
+
+    def __init__(self, manifold: Manifold, scale):
+        scale = torch.as_tensor(scale)
+        if not scale.is_floating_point():
+            scale = scale.to(torch.get_default_dtype())
+        if scale.ndim > 1:
+            raise ValueError(f"scale must be a float or a vector, got shape {tuple(scale.shape)}")
+        if not bool(((scale > 0) & torch.isfinite(scale)).all()):
+            raise ValueError("scale must be positive and finite")
+        self.manifold = manifold
+        self.scale = scale
+        self.ambient_shape = manifold.ambient_shape
+
+    def _scale_for(self, x: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
+        scale = self.scale.to(dtype=like.dtype, device=like.device)
+        if scale.ndim == 1 and scale.numel() != self.manifold.tangent_size(x):
+            raise ValueError(
+                f"scale has {scale.numel()} entries, the tangent space has {self.manifold.tangent_size(x)}"
+            )
+        return scale
+
+    def tangent_size(self, x):
+        return self.manifold.tangent_size(x)
+
+    def plus(self, x, delta):
+        delta = delta.reshape(-1)
+        return self.manifold.plus(x, self._scale_for(x, delta) * delta)
+
+    def minus(self, y, x):
+        delta = self.manifold.minus(y, x)
+        return delta / self._scale_for(x, delta)
+
+    def entry_scale(self, x):
+        return self.manifold.entry_scale(x)
