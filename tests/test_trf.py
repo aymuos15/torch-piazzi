@@ -1,0 +1,276 @@
+"""Tests of :func:`piazzi.trf`, including tests ported from SciPy's ``test_least_squares.py``.
+
+Ported (BSD-3-Clause; see ``problems.py`` for the licence): ``BoundsMixin`` (``test_inconsistent``,
+``test_infeasible``, ``test_wrong_number``, ``test_inconsistent_shape``, ``test_in_bounds``,
+``test_bounds_shape``), ``test_rosenbrock_bounds``, ``SparseMixin.test_with_bounds``,
+``test_gh_18793_and_19351`` and ``test_gh_19103``. ``SciPy:`` in a docstring names the test.
+
+Differences from SciPy: piazzi takes ``(loss, g, H)`` systems and has no ``jac`` argument, so the
+``jac`` loops are dropped; ``tr_solver="lsmr"`` is ``"subspace"``; ``x_scale="jac"`` is
+``damping="marquardt"``; the optimality measure SciPy returns as ``res.optimality`` is computed here from the
+gradient; ``Bounds`` objects and ``res.active_mask`` do not exist in piazzi; and BroydenTridiagonal's random
+bounds come from a ``torch.Generator``, not NumPy's.
+"""
+
+import importlib.util
+import math
+
+import pytest
+import torch
+from problems import F64, fun_2d_trivial, fun_broyden_tridiagonal, fun_rosenbrock, fun_trivial
+
+import piazzi
+from piazzi._trf import _cl_scaling, _make_strictly_feasible
+
+INF = math.inf
+CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse CSR tensor support is in beta:UserWarning")
+NEEDS_CG = pytest.mark.skipif(
+    importlib.util.find_spec("torchsparsegradutils") is None, reason="needs torchsparsegradutils (piazzi[sparse])"
+)
+
+
+def t(*values):
+    return torch.tensor(values, dtype=F64)
+
+
+def optimality(fun, x, lb, ub):
+    """SciPy's optimality for ``trf``: the max-norm of the scaled gradient ``v * g``."""
+    _, g, _ = piazzi.least_squares_system(fun)(x)
+    v, _ = _cl_scaling(x, g, torch.as_tensor(lb, dtype=F64).expand_as(x), torch.as_tensor(ub, dtype=F64).expand_as(x))
+    return (v * g).abs().max().item()
+
+
+def run(fun, x0, bounds=None, **kwargs):
+    kwargs.setdefault("max_iter", 500)
+    return piazzi.least_squares(fun, x0, method="trf", bounds=bounds, **kwargs)
+
+
+# Argument checks.
+
+
+def test_inconsistent():
+    """SciPy: BoundsMixin.test_inconsistent."""
+    with pytest.raises(ValueError, match="strictly less"):
+        run(fun_trivial, t(2.0), (10.0, 0.0))
+
+
+def test_infeasible():
+    """SciPy: BoundsMixin.test_infeasible."""
+    with pytest.raises(ValueError, match="infeasible"):
+        run(fun_trivial, t(2.0), (3.0, 4.0))
+
+
+def test_wrong_number():
+    """SciPy: BoundsMixin.test_wrong_number."""
+    with pytest.raises(ValueError, match="pair"):
+        run(fun_trivial, t(2.0), (1.0, 2.0, 3.0))
+
+
+def test_inconsistent_shape():
+    """SciPy: BoundsMixin.test_inconsistent_shape. A bound is a scalar or has the shape of x0: no broadcasting."""
+    with pytest.raises(ValueError, match="shape"):
+        run(fun_trivial, t(2.0), (1.0, [2.0, 3.0]))
+    with pytest.raises(ValueError, match="shape"):
+        run(fun_rosenbrock, t(1.0, 2.0), (t(0.0), t(3.0, 4.0)))
+
+
+def test_bounds_need_trf_and_no_manifold():
+    """SciPy: test_bounds_not_supported (method='lm')."""
+    for method in ("lm", "gn", "dogleg"):
+        with pytest.raises(ValueError, match="trf"):
+            piazzi.least_squares(fun_trivial, t(2.0), method=method, bounds=(-3.0, 3.0))
+    with pytest.raises(ValueError, match="manifold"):
+        run(fun_trivial, t(2.0), (-3.0, 3.0), manifold=piazzi.Euclidean())
+    with pytest.raises(ValueError, match="tr_solver"):
+        run(fun_trivial, t(2.0), tr_solver="best")
+
+
+# Solutions in and on the bounds.
+
+
+@pytest.mark.parametrize("tr_solver", ["exact", "subspace"])
+def test_in_bounds(tr_solver):
+    """SciPy: BoundsMixin.test_in_bounds (the solution is inside, then on the lower bound)."""
+    res = run(fun_trivial, t(2.0), (-1.0, 3.0), tr_solver=tr_solver)
+    assert torch.allclose(res.x, t(0.0), atol=1e-4) and -1 <= res.x.item() <= 3
+    res = run(fun_trivial, t(2.0), (0.5, 3.0), tr_solver=tr_solver)
+    assert torch.allclose(res.x, t(0.5), atol=1e-4) and 0.5 <= res.x.item() <= 3
+
+
+@pytest.mark.parametrize("tr_solver", ["exact", "subspace"])
+def test_bounds_shape(tr_solver):
+    """SciPy: BoundsMixin.test_bounds_shape."""
+    x0 = t(1.0, 1.0)
+    run_ = lambda b: run(fun_2d_trivial, x0, b, tr_solver=tr_solver).x  # noqa: E731
+    assert torch.allclose(run(fun_2d_trivial, x0, tr_solver=tr_solver).x, t(0.0, 0.0), atol=1e-6)
+    assert torch.allclose(run_((0.5, t(2.0, 2.0))), t(0.5, 0.5))
+    assert torch.allclose(run_((t(0.3, 0.2), 3.0)), t(0.3, 0.2))
+    assert torch.allclose(run_((t(-1.0, 0.5), t(1.0, 3.0))), t(0.0, 0.5), atol=1e-5)
+
+
+@pytest.mark.parametrize("damping", ["identity", "marquardt"])
+@pytest.mark.parametrize("tr_solver", ["exact", "subspace"])
+@pytest.mark.parametrize(
+    ("x0", "lb", "ub"),
+    [
+        ([-2.0, 1.0], [-INF, -1.5], INF),
+        ([2.0, 2.0], [-INF, 1.5], INF),
+        ([-2.0, 2.0], [-INF, 1.5], INF),
+        ([0.0, 2.0], [-INF, 1.5], [1.0, INF]),
+        ([2.0, 2.0], [1.0, 1.5], [3.0, 3.0]),
+        ([-1.2, 1.0], [-50.0, 0.0], [0.5, 100.0]),
+    ],
+)
+def test_rosenbrock_bounds(x0, lb, ub, tr_solver, damping):
+    """SciPy: test_rosenbrock_bounds (x_scale 'jac' is damping='marquardt')."""
+    bounds = (torch.as_tensor(lb, dtype=F64), torch.as_tensor(ub, dtype=F64))
+    bounds = tuple(b.expand(2).clone() if b.dim() == 0 else b for b in bounds)
+    # SciPy's xtol is 1e-8: piazzi's step_tol (absolute, 1e-5 by default) is tightened to match.
+    res = run(fun_rosenbrock, t(*x0), bounds, tr_solver=tr_solver, damping=damping, gtol=1e-8, step_tol=1e-10)
+    assert optimality(fun_rosenbrock, res.x, *bounds) < 1e-5, res
+    assert ((res.x > bounds[0]) & (res.x < bounds[1])).all()  # strictly feasible
+
+
+def broyden_with_bounds(n=100, seed=123440):
+    """SciPy's BroydenTridiagonal with random bounds around x0 = -1 (from a ``torch.Generator``)."""
+    g = torch.Generator().manual_seed(seed)
+    noise = lambda: 0.1 * torch.randn(n, generator=g, dtype=F64)  # noqa: E731
+    lb = torch.linspace(-2, -1.5, n, dtype=F64) + noise()
+    ub = torch.linspace(-0.8, 0.0, n, dtype=F64) + noise()
+    x0 = -torch.ones(n, dtype=F64) + noise()
+    return _make_strictly_feasible(x0, lb, ub, rstep=1e-10), lb, ub
+
+
+@pytest.mark.parametrize("which", ["lb", "ub", "both"])
+@pytest.mark.parametrize("tr_solver", ["exact", "subspace"])
+def test_with_bounds(which, tr_solver):
+    """SciPy: SparseMixin.test_with_bounds (BroydenTridiagonal with a lower, an upper, or both bounds)."""
+    x0, lb, ub = broyden_with_bounds()
+    inf = torch.full_like(x0, INF)
+    bounds = {"lb": (lb, inf), "ub": (-inf, ub), "both": (lb, ub)}[which]
+    res = run(fun_broyden_tridiagonal, x0, bounds, tr_solver=tr_solver, gtol=1e-10, step_tol=1e-12)
+    assert optimality(fun_broyden_tridiagonal, res.x, *bounds) < 1e-8, res.message
+    assert ((res.x > bounds[0]) & (res.x < bounds[1])).all()
+
+
+def test_gh_18793_and_19351():
+    """SciPy: test_gh_18793_and_19351: a start next to the minimiser ends on the scaled gradient."""
+    answer = 1e-12
+    res = run(lambda x: (x - answer) ** 2, t(1.1e-12), (0.0, INF), gtol=1e-15)
+    assert res.converged and res.message == "gradient below gtol"
+    _, g, _ = piazzi.least_squares_system(lambda x: (x - answer) ** 2)(res.x)
+    v, _ = _cl_scaling(res.x, g, t(0.0), t(INF))
+    assert (v * g).abs().max() < 1e-15
+
+
+def test_gh_19103():
+    """SciPy: test_gh_19103: a start exactly on a bound is moved inside, and the run succeeds."""
+    y = t(*([0.0] * 66 + [1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 2, 1, 0, 3, 1, 6, 5, 0, 0, 2, 8]))
+    y = torch.cat([y, t(4, 4, 6, 9, 7, 2, 7, 8, 2, 13, 9, 8, 11, 10, 13, 14, 19, 11, 15, 18, 26, 19, 32, 29)])
+    y = torch.cat([y, t(28, 36, 32, 35, 36, 43, 52, 32, 58, 56, 52, 67, 53, 72, 88, 77, 95, 94, 84, 86, 101)])
+    y = torch.cat([y, t(107, 108, 118, 96, 115, 138, 137)])
+    xdata = torch.arange(y.numel(), dtype=F64) * 0.1
+
+    def exponential(p):
+        a, b, x0 = p
+        return a * torch.exp(b * (xdata - x0)) - y
+
+    res = run(exponential, t(0.01, 1.0, 5.0), (t(0.01, 0.0, 0.0), t(INF, 10.0, 20.9)))
+    assert res.converged, res.message
+    assert (res.x > t(0.01, 0.0, 0.0)).all()
+
+
+# trf's own behaviour.
+
+
+@pytest.mark.parametrize("tr_solver", ["exact", "subspace"])
+@pytest.mark.parametrize("damping", ["identity", "marquardt"])
+def test_unbounded_rosenbrock_converges(tr_solver, damping):
+    res = run(fun_rosenbrock, t(-1.2, 1.0), tr_solver=tr_solver, damping=damping)
+    assert res.converged, res.message
+    assert torch.allclose(res.x, torch.ones(2, dtype=F64), atol=1e-6)
+
+
+def test_exact_and_subspace_agree_on_a_bounded_fit():
+    tt = torch.linspace(0, 1, 20, dtype=F64)
+    y = 2 * torch.exp(-3 * tt)
+
+    def fun(p):
+        return p[0] * torch.exp(-p[1] * tt) - y
+
+    exact = run(fun, t(1.0, 1.0), (0.0, 2.5), tr_solver="exact")
+    subspace = run(fun, t(1.0, 1.0), (0.0, 2.5), tr_solver="subspace")
+    assert torch.allclose(exact.x, subspace.x, atol=1e-6)
+    assert torch.allclose(exact.x, t(1.845071, 2.5), atol=1e-5)  # p[1] is held at its bound
+    assert exact.x[1] < 2.5  # strictly inside
+
+
+def test_counts_and_callback():
+    infos = []
+    res = run(fun_rosenbrock, t(-1.2, 1.0), callback=infos.append)
+    assert infos[-1].n_system == res.n_system and infos[-1].n_fun == res.n_fun
+    assert all(i.fun <= i.fun_start for i in infos if i.accepted)
+
+
+def test_float32_bounded_fit_matches_float64_and_stays_inside():
+    def fit(dtype):
+        tt = torch.linspace(0, 4, 40, dtype=dtype)
+        y = 2.5 * torch.exp(-1.3 * tt)
+        bounds = (torch.tensor([0.0, 0.0], dtype=dtype), torch.tensor([2.0, 5.0], dtype=dtype))  # p[0] is capped
+        return piazzi.least_squares(
+            lambda p: p[0] * torch.exp(-p[1] * tt) - y,
+            torch.tensor([1.0, 0.5], dtype=dtype),
+            method="trf",
+            bounds=bounds,
+        )
+
+    res, ref = fit(torch.float32), fit(F64)
+    assert res.converged and ref.converged, (res.message, ref.message)
+    assert res.x.dtype == torch.float32 and 0 < res.x[0] < 2.0 and ref.x[0] < 2.0
+    assert torch.allclose(res.x.double(), ref.x, atol=2e-3)
+
+
+@pytest.mark.parametrize("name", ["ftol", "gtol", "xtol"])
+def test_tolerances(name):
+    full = run(fun_rosenbrock, t(-1.2, 1.0), (t(-50.0, -1.5), t(0.5, 100.0)), step_tol=1e-12)
+    kwargs = {"ftol": 1e-1, "gtol": 1e-2, "xtol": 1e-2}
+    res = run(fun_rosenbrock, t(-1.2, 1.0), (t(-50.0, -1.5), t(0.5, 100.0)), step_tol=1e-12, **{name: kwargs[name]})
+    assert res.converged and res.n_iter <= full.n_iter
+    assert (
+        res.message
+        == {
+            "ftol": "function change below ftol",
+            "gtol": "gradient below gtol",
+            "xtol": "step below step_tol",
+        }[name]
+    )
+
+
+def sparse_system(fun):
+    dense = piazzi.least_squares_system(fun)
+
+    def system(x):
+        loss, g, H = dense(x)
+        return loss, g, H.to_sparse_coo()
+
+    return system
+
+
+def test_exact_solver_needs_a_dense_h():
+    x0, lb, ub = broyden_with_bounds(20)
+    with pytest.raises(ValueError, match="dense"):
+        piazzi.trf(sparse_system(fun_broyden_tridiagonal), x0, bounds=(lb, ub), tr_solver="exact")
+
+
+@NEEDS_CG
+@CSR_BETA
+def test_sparse_h_with_the_subspace_solver_matches_the_dense_run():
+    """The default solver for a sparse H is the subspace one, with conjugate gradients for the linear solves."""
+    x0, lb, ub = broyden_with_bounds(30)
+    dense = run(fun_broyden_tridiagonal, x0, (lb, ub), tr_solver="subspace", gtol=1e-8, step_tol=1e-10)
+    sparse = piazzi.trf(
+        sparse_system(fun_broyden_tridiagonal), x0, bounds=(lb, ub), gtol=1e-8, step_tol=1e-10, max_iter=500
+    )
+    assert sparse.converged, sparse.message
+    assert torch.allclose(sparse.x, dense.x, atol=1e-4)
+    assert ((sparse.x > lb) & (sparse.x < ub)).all()
