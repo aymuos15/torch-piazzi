@@ -58,6 +58,11 @@ def varpro_residual(
       and usually converges in as many iterations as ``"full"``; it can be slower when the
       residual at the solution is large. The values of ``r`` and ``c`` are the same for both.
 
+    The two give the same gradient of ``0.5 * ||r||^2``, ``-(dPhi c)^T W^(1/2) r``, which is
+    exact: the reduced cost is minimal in ``c``, so its derivative is that at fixed ``c``. They
+    differ only in the curvature ``J^T J``. So the reduced cost ``0.5 * ||r||^2`` can also be
+    minimised by :func:`piazzi.minimize` (L-BFGS), where the choice of ``jacobian`` has no effect.
+
     Parameters of ``theta`` that only rescale columns of ``Phi``, or mix them, change neither
     the span of the columns nor ``r``: they are null directions of the Jacobian and belong in
     ``c``, not in ``theta``. Levenberg-Marquardt copes with them, but the solution along them

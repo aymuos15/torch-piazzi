@@ -337,3 +337,22 @@ def test_least_squares_explains_a_forgotten_has_aux():
         piazzi.least_squares(lambda x: piazzi.varpro_residual(basis(x), y), torch.tensor([0.4, 2.5], dtype=F64))
     with pytest.raises(ValueError, match=r"\(residuals, aux\)"):
         piazzi.least_squares(lambda x: basis(x) @ COEFFS - y, torch.tensor([0.4, 2.5], dtype=F64), has_aux=True)
+
+
+@pytest.mark.parametrize("weights", [None, WEIGHTS])
+def test_varpro_gradient_is_exact_for_kaufman_too(weights):
+    # The gradient of 0.5 ||r||^2 is -(dPhi c)^T W^(1/2) r, as if c were fixed at its optimum
+    # (Golub and Pereyra), so the dropped term of Kaufman's Jacobian does not change it.
+    y = noisy_data(sigma=0.1)
+    x = torch.tensor([0.4, 2.0], dtype=F64)
+    grads = []
+    for jac in ("full", "kaufman"):
+        xg = x.clone().requires_grad_()
+        r, _ = piazzi.varpro_residual(basis(xg), y, weights=weights, jacobian=jac)
+        grads.append(torch.autograd.grad(0.5 * r.square().sum(), xg)[0])
+    r, c = piazzi.varpro_residual(basis(x), y, weights=weights)
+    sw = torch.ones_like(y) if weights is None else weights.sqrt()
+    dPhi = jacobian(basis, x)  # (N, k, p)
+    expected = -torch.einsum("nkp,k,n->p", dPhi, c, sw * r)
+    torch.testing.assert_close(grads[0], expected)
+    torch.testing.assert_close(grads[1], expected)
