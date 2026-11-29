@@ -53,6 +53,7 @@ dev = ["pyright[nodejs]==1.1.414", "pypose>=0.9", "pytest>=8", "pytorch-minimize
 notebooks = [
     "jupyterlab>=4",
     "matplotlib>=3.7",
+    "nanodrr[plot]>=0.1.7",
     "nbclient>=0.10",
     "numpy>=1.24",
     "pytorch-minimize>=0.1.0",
