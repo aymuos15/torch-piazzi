@@ -236,3 +236,84 @@ def test_scipy_callback_gets_iteration_info_and_can_stop(x0):
     assert seen[0].fun_start.item() == pytest.approx(rosenbrock(x0).item())
     assert seen[-1].aux is not None and torch.equal(seen[-1].aux["x0"], seen[-1].x[0])
     assert torch.equal(seen[-1].x, res.x)
+
+
+@needs_scipy
+@pytest.mark.parametrize("method", ["Newton-CG", "trust-ncg", "trust-krylov", "trust-exact", "dogleg"])
+def test_scipy_hessians_default_to_autodiff(method, x0):
+    """The Newton and trust-region methods run without ``hess`` or ``hessp`` and count Hessian evaluations."""
+
+    # trust-krylov's Lanczos process breaks down on Rosenbrock, so use a smooth convex quartic
+    def quartic(x):
+        return ((x - torch.tensor([1.0, -2.0], dtype=x.dtype)) ** 4).sum() + (x**2).sum()
+
+    res = pzs.minimize(quartic, x0, method=method)
+    assert res.converged
+    assert res.n_system > 0
+    explicit = pzs.minimize(
+        quartic, x0, method=method, **{"hess" if method in ("trust-exact", "dogleg") else "hessp": "autodiff"}
+    )
+    assert (res.n_fun_grad, res.n_system) == (explicit.n_fun_grad, explicit.n_system)
+    assert torch.equal(res.x, explicit.x)
+
+
+@needs_scipy
+def test_scipy_newton_cg_default_needs_no_extra_gradients(x0):
+    """SciPy's default would approximate ``H p`` by finite differences of the gradient, calling ``jac`` more."""
+    auto = pzs.minimize(rosenbrock, x0, method="Newton-CG")
+    fd = pzs.minimize(rosenbrock, x0, method="Newton-CG", hess=None)
+    assert auto.n_system > 0 and fd.n_system == 0
+    assert auto.n_fun_grad < fd.n_fun_grad
+
+
+@needs_scipy
+def test_scipy_explicit_hessian_choices_are_respected(x0):
+    with pytest.raises(ValueError, match="Hessian"):
+        pzs.minimize(rosenbrock, x0, method="trust-exact", hess=None)  # SciPy's behaviour, on request
+    # Giving one of the two leaves the other to SciPy, not to autodiff
+    res = pzs.minimize(rosenbrock, x0, method="trust-constr", hess=scipy.optimize.BFGS())
+    assert res.converged and res.n_system == 0
+    res = pzs.minimize(rosenbrock, x0, method="Newton-CG", hess="autodiff")
+    assert res.n_system > 0
+    assert pzs.minimize(rosenbrock, x0, method="BFGS").n_system == 0
+
+
+@needs_scipy
+def test_scipy_autodiff_hessp_reuses_the_gradient_graph(x0):
+    """A Hessian-vector product at a point where the gradient was just evaluated costs no new call to ``fun``."""
+    calls = []
+
+    def fun(x):
+        calls.append(None)
+        return rosenbrock(x)
+
+    res = pzs.minimize(fun, x0, method="Newton-CG")
+    assert res.converged and res.n_system > 0
+    assert len(calls) <= res.n_fun_grad + 1  # the final re-evaluation, if any; no call per Hessian-vector product
+
+
+@needs_scipy
+def test_scipy_hessian_defaults_with_args_float32_and_callable_method(x0):
+    def fun(x, c):
+        return rosenbrock(x) * c
+
+    res = pzs.minimize(fun, x0, method="trust-ncg", args=(2.0,))
+    assert res.converged and res.n_system > 0
+    x32 = torch.tensor([0.5, 0.5], dtype=torch.float32)
+    res = pzs.minimize(lambda x: ((x - 1) ** 4).sum() + (x**2).sum(), x32, method="trust-exact")
+    assert res.x.dtype == torch.float32 and res.n_system > 0
+    received = {}
+
+    def custom(fun, x0, args=(), jac=None, hess=None, hessp=None, **options):
+        received.update(hess=hess, hessp=hessp)
+        return scipy.optimize.OptimizeResult(x=x0, fun=fun(x0), success=True, message="", nit=0)
+
+    pzs.minimize(rosenbrock, x0, method=custom)
+    assert received == {"hess": None, "hessp": None}  # a callable method gets SciPy's default
+
+
+@needs_scipy
+@pytest.mark.parametrize("method", ["trust-exact", "dogleg"])
+def test_scipy_matrix_methods_reject_hessp_only(method, x0):
+    with pytest.raises(ValueError, match="Hessian matrix"):
+        pzs.minimize(rosenbrock, x0, method=method, hessp="autodiff")
