@@ -1,9 +1,13 @@
-"""Levenberg-Marquardt from far starts on NIST MGH17 (Osborne 1) and MGH10 (Meyer), regression tests for #54.
+"""Levenberg-Marquardt's scaling and far starts, regression tests for #54.
 
-The data are NIST StRD's MGH17 (public domain, https://www.itl.nist.gov/div898/strd/nls/data/mgh17.shtml); the
-model is ``y = b1 + b2 exp(-b4 x) + b3 exp(-b5 x)``. NIST's start 1 is far from the minimum: with a damping scaled
-by the current ``diag(H)`` and at most 6 rejected steps in a row, ``lm`` stopped at the first iteration; with
-more rejections it fell into a local minimum of cost 0.553.
+- NIST MGH17 (Osborne 1; public domain, https://www.itl.nist.gov/div898/strd/nls/data/mgh17.shtml), model
+  ``y = b1 + b2 exp(-b4 x) + b3 exp(-b5 x)``, from NIST's start 1. With a damping scaled by the current ``diag(H)``
+  and at most 6 rejected steps in a row, ``lm`` stopped at the first iteration; with more rejections it fell into
+  a local minimum of cost 0.553.
+- The damping of ``damping="marquardt"`` follows the largest ``diag(H)`` seen, as in MINPACK, but the check steps
+  that judge convergence use the current one.
+- NIST MGH10 (Meyer; https://www.itl.nist.gov/div898/strd/nls/data/mgh10.shtml), model ``y = b1 exp(b2 / (x + b3))``,
+  from NIST's start 1: solved with a tiny initial damping ``tau``.
 """
 
 import pytest
@@ -142,6 +146,38 @@ def test_lm_marquardt_scales_by_the_largest_curvature_seen():
     # damping = lam * (the largest diag(H) seen so far): the ratio between coordinates follows the running maxima.
     largest = torch.cummax(curvature, dim=0).values
     assert torch.allclose(damping[:, 1] / damping[:, 0], largest[:, 1] / largest[:, 0], rtol=1e-9)
+
+
+def test_lm_judges_the_distance_to_the_minimiser_with_the_current_curvature():
+    """The lightly ridged Gauss-Newton check steps are scaled by the current ``diag(H)``, not by the largest seen.
+
+    A ridge scaled by a curvature that has since collapsed would be heavy, the checked step short, and a short
+    damped step would then be taken for convergence.
+    """
+    calls = []
+
+    def solver(H, g, damping):
+        calls.append((H.diagonal().clone(), damping.clone()))
+        return torch.linalg.solve(H + torch.diag(damping), -g)
+
+    def residual(x):
+        return torch.stack([x[0] - 1.0, 1000.0 * torch.exp(-x[1]) - 1.0])
+
+    piazzi.least_squares(
+        residual,
+        torch.tensor([0.0, 0.0], dtype=torch.float64),
+        method="lm",
+        damping="marquardt",
+        linear_solver=solver,
+        max_iter=200,
+        step_tol=0.5,  # steps become short while the curvature of x[1] has partly collapsed: check steps are taken
+    )
+    curvature = torch.stack([d for d, _ in calls])
+    damping = torch.stack([m for _, m in calls])
+    ratio = damping / curvature
+    checks = (ratio[:, 0] - 1e-6).abs() < 1e-12  # the first coordinate's curvature is constant: its ratio is the ridge
+    assert checks.any()  # the run does take check steps
+    assert torch.allclose(ratio[checks, 1], torch.full_like(ratio[checks, 1], 1e-6), rtol=1e-9)
 
 
 # NIST StRD MGH10 (public domain, https://www.itl.nist.gov/div898/strd/nls/data/mgh10.shtml): y = b1 exp(b2 / (x + b3)).

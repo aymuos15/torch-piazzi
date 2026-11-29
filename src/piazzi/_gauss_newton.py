@@ -281,14 +281,16 @@ def gauss_newton(
 
     curvature_seen: list[torch.Tensor | None] = [None]  # largest diag(H) seen so far (marquardt)
 
-    def damping_vector(Hc, lam):
+    def damping_vector(Hc, lam, current=False):
         diag = diagonal(Hc)
         if damping == "identity":
             return torch.full_like(diag, lam)
-        if method == "lm":
+        if method == "lm" and not current:
             # MINPACK's scaling: the largest curvature seen so far, so that a coordinate whose curvature
             # collapses (an exponential saturating, say) is not damped less and less. The ridge of
-            # Gauss-Newton keeps the current curvature: the line search has no damping to adapt.
+            # Gauss-Newton keeps the current curvature: the line search has no damping to adapt. So do
+            # the lightly ridged steps that judge the distance to the minimiser (current=True): a ridge
+            # scaled by a curvature that has since collapsed would shorten them and look like convergence.
             seen = curvature_seen[0]
             diag = diag if seen is None or seen.shape != diag.shape else torch.maximum(seen, diag)
             curvature_seen[0] = diag
@@ -311,7 +313,8 @@ def gauss_newton(
     def gauss_newton_step(Hc, gc):
         """The lightly ridged Gauss-Newton step, or None if it is not a descent direction."""
         return descent_or_none(
-            gc, solve(Hc, gc, check_ridge * (diagonal(Hc).mean().item() if damping == "identity" else 1.0))
+            gc,
+            solve(Hc, gc, check_ridge * (diagonal(Hc).mean().item() if damping == "identity" else 1.0), current=True),
         )
 
     def gauss_newton_unmoved(Hc, gc, x):
@@ -319,7 +322,7 @@ def gauss_newton(
         d = gauss_newton_step(Hc, gc)
         return d is not None and unmoved(manifold, x, retract(manifold, x, transfer(d, x.device, x.dtype)))
 
-    def solve(Hc, gc, lam):
+    def solve(Hc, gc, lam, current=False):
         if linear_solver is not None:
             solver = linear_solver
         else:
@@ -328,7 +331,7 @@ def gauss_newton(
                 solvers[key] = cg_solver() if key else dense_solver
             solver = solvers[key]
         with torch.no_grad():  # the step is never differentiated; keep custom solvers from recording a graph
-            d = solver(Hc, gc, damping_vector(Hc, lam))
+            d = solver(Hc, gc, damping_vector(Hc, lam, current))
         return d * min(1.0, max_step / max(d.abs().max().item(), 1e-12))
 
     def result(n_iter, converged, message):
