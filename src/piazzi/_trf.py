@@ -114,11 +114,30 @@ def _make_strictly_feasible(x, lb, ub, rstep=0.0):
     return xc.to(dev)
 
 
+def _scale_inverse(H, damping, previous=None):
+    """Inverse variable scale: 1, or with Marquardt damping the column norms ``sqrt(diag H)`` (the largest seen)."""
+    if damping == "identity":
+        return torch.ones(H.shape[0], dtype=H.dtype, device=H.device)
+    norms = diagonal(H).clamp(min=0).sqrt()
+    norms[norms == 0] = 1.0
+    return norms if previous is None else torch.maximum(previous, norms)
+
+
+def _default_radius(x, g, H, lb, ub, damping):
+    """SciPy's initial radius: the norm of ``x`` in the scaled variables, or 1 if that is 0."""
+    v, dv = _cl_scaling(x, g, lb, ub)
+    scale_inv = _scale_inverse(H, damping)
+    v[dv != 0] *= scale_inv[dv != 0]
+    return (x * scale_inv / v.sqrt()).norm().item() or 1.0
+
+
 def _solve_more(lam, V, gt, radius, alpha0, rtol=0.01, max_iter=10):
     """More's trust-region solve in the eigenbasis of ``B_h`` (SciPy's ``solve_lsq_trust_region``).
 
     ``lam`` are the (non-negative) eigenvalues, ``V`` the eigenvectors and ``gt = V^T g_h``. Returns
     ``(p_h, alpha)`` with ``(B_h + alpha I) p_h = -g_h`` and ``|p_h| = radius`` (or the Newton step, ``alpha = 0``).
+    When the scaling is so extreme that the root finding under- or overflows (bounds near the largest float),
+    it returns the steepest-descent step to the trust-region boundary and ``alpha = None``.
     """
     eps = torch.finfo(lam.dtype).eps
     full_rank = lam[-1].item() > 0 and lam[0].item() > eps * lam.numel() * lam[-1].item()  # ascending order
@@ -126,31 +145,47 @@ def _solve_more(lam, V, gt, radius, alpha0, rtol=0.01, max_iter=10):
     def phi_and_derivative(alpha):
         denom = lam + alpha
         p_norm = (gt / denom).norm().item()
-        return p_norm - radius, -((gt**2) / denom**3).sum().item() / p_norm
+        slope = ((gt**2) / denom**3).sum().item()
+        if not (p_norm > 0 and slope > 0 and math.isfinite(p_norm) and math.isfinite(slope)):
+            raise ArithmeticError  # an under- or overflow
+        return p_norm - radius, -slope / p_norm
 
-    if full_rank:
-        p = -V @ (gt / lam)
-        if p.norm().item() <= radius:
-            return p, 0.0
-    alpha_upper = gt.norm().item() / radius
-    alpha_lower = -(lambda pd: pd[0] / pd[1])(phi_and_derivative(0.0)) if full_rank else 0.0
-    if alpha0 is None or (not full_rank and alpha0 == 0):
-        alpha = max(0.001 * alpha_upper, (alpha_lower * alpha_upper) ** 0.5)
-    else:
-        alpha = alpha0
-    for _ in range(max_iter):
-        if alpha < alpha_lower or alpha > alpha_upper:
+    def iterate():
+        if full_rank:
+            p = -V @ (gt / lam)
+            if p.norm().item() <= radius:
+                return p, 0.0
+        alpha_upper = gt.norm().item() / radius
+        if full_rank:
+            phi, phi_prime = phi_and_derivative(0.0)
+            alpha_lower = -phi / phi_prime
+        else:
+            alpha_lower = 0.0
+        if alpha0 is None or (not full_rank and alpha0 == 0):
             alpha = max(0.001 * alpha_upper, (alpha_lower * alpha_upper) ** 0.5)
-        phi, phi_prime = phi_and_derivative(alpha)
-        if phi < 0:
-            alpha_upper = alpha
-        ratio = phi / phi_prime
-        alpha_lower = max(alpha_lower, alpha - ratio)
-        alpha -= (phi + radius) * ratio / radius
-        if abs(phi) < rtol * radius:
-            break
-    p = -V @ (gt / (lam + alpha))
-    return p * (radius / p.norm().item()), alpha
+        else:
+            alpha = alpha0
+        for _ in range(max_iter):
+            if alpha < alpha_lower or alpha > alpha_upper:
+                alpha = max(0.001 * alpha_upper, (alpha_lower * alpha_upper) ** 0.5)
+            phi, phi_prime = phi_and_derivative(alpha)
+            if phi < 0:
+                alpha_upper = alpha
+            ratio = phi / phi_prime
+            alpha_lower = max(alpha_lower, alpha - ratio)
+            alpha -= (phi + radius) * ratio / radius
+            if abs(phi) < rtol * radius:
+                break
+        p = -V @ (gt / (lam + alpha))
+        p_norm = p.norm().item()
+        if not (p_norm > 0 and math.isfinite(p_norm)):
+            raise ArithmeticError
+        return p * (radius / p_norm), alpha
+
+    try:
+        return iterate()
+    except ArithmeticError:
+        return -V @ (gt / gt.norm()) * radius, None
 
 
 def trf(
@@ -218,8 +253,9 @@ def trf(
     order of the distance to it) is below ``step_tol`` in max-norm; when a trial fails and the
     Gauss-Newton step leaves ``x`` unmoved (64 units in the last place of each entry) or the model
     predicts less than the rounding noise ``8 * eps * |loss|`` for it; or when a trial step below
-    ``step_tol`` has a predicted decrease below that noise (the trust region collapsed, as at a singular
-    minimiser). A Gauss-Newton step from a heavily regularised subspace solve is no distance estimate
+    ``step_tol`` has a predicted decrease below that noise and the radius has shrunk below its initial
+    value (the trust region collapsed, as at a singular minimiser; a tiny initial radius, from an ``x0`` on a
+    bound, is no collapse). A Gauss-Newton step from a heavily regularised subspace solve is no distance estimate
     and ends no run. A trial with a non-finite value is never accepted, and a non-finite value at ``x0``
     stops the run at once.
 
@@ -230,8 +266,8 @@ def trf(
             bound are moved to the interior.
 
     Keyword Args:
-        bounds (tuple, optional): ``(lb, ub)``, each a float or a tensor that broadcasts to the shape of
-            ``x0`` (``-inf`` / ``inf`` for no bound). Every ``lb`` must be strictly less than the
+        bounds (tuple, optional): ``(lb, ub)``, each a float or a tensor of the shape of ``x0``, with no
+            broadcasting of other shapes (``-inf`` / ``inf`` for no bound). Every ``lb`` must be strictly less than the
             matching ``ub``. Default: ``None``, which is no bounds.
         tr_solver (str, optional): ``"auto"``, ``"exact"`` or ``"subspace"``. Default: ``"auto"``
         has_aux (bool, optional): whether ``system`` also returns an auxiliary output (any tree of
@@ -250,7 +286,10 @@ def trf(
             tolerance when the 2-norm of the change of ``x`` along it is at most ``xtol * (xtol + |x|)``.
             Default: ``0.0``
         initial_radius (float, optional): initial trust-region radius in the scaled variables.
-            Default: ``None``, which is ``|x0 / sqrt(v)|`` (``1`` if that is zero), as in SciPy.
+            Default: ``None``, which is the norm of ``x0`` in the scaled variables, ``|x0 * scale_inv / sqrt(v)|``
+            (``1`` if that is zero), as in SciPy, with ``scale_inv`` the column norms ``sqrt(diag(H))`` for
+            ``damping="marquardt"`` and 1 otherwise. An ``x0`` on a bound gives a tiny radius, which doubles
+            with every good step.
         max_rejections (int, optional): stop after this many rejected trials in a row. Default: ``20``
         first_trial (str, optional): ``"system"``, ``"value"`` or ``"auto"``, as for :func:`piazzi.dogleg`.
             Default: ``"auto"``
@@ -389,13 +428,8 @@ def trf(
             self.H, self.g = Hc, gc
             v, dv = _cl_scaling(x_h, gc, lb_h, ub_h)
             self.g_norm = (gc * v).abs().max().item()
-            if damping == "identity":
-                scale_inv = torch.ones_like(gc)
-            else:
-                norms = diagonal(Hc).clamp(min=0).sqrt()
-                norms[norms == 0] = 1.0
-                scale_inv = norms if scale_inv_state[0] is None else torch.maximum(scale_inv_state[0], norms)
-                scale_inv_state[0] = scale_inv
+            scale_inv = _scale_inverse(Hc, damping, scale_inv_state[0])
+            scale_inv_state[0] = scale_inv
             scale = 1.0 / scale_inv
             self.v, self.dv, self.scale_inv = v, dv, scale_inv
             v_s = v.clone()
@@ -406,8 +440,6 @@ def trf(
             self.theta = max(THETA_MIN, 1.0 - self.g_norm)
             self.dense = not is_sparse(Hc)
             self.exact = tr_solver == "exact" or (tr_solver == "auto" and self.dense)
-            if self.exact and not self.dense:
-                raise ValueError("tr_solver='exact' needs a dense H; use tr_solver='subspace' for a sparse one")
             self.alpha: float | None = None
             self.gn_h = self.gn_pred = None
             self.distance = None  # the Gauss-Newton step in x coordinates, when it estimates the distance
@@ -521,11 +553,10 @@ def trf(
     if g.numel() == 0:
         return result(0, True, "no free parameters")
     gc, Hc = host(g), host(H)
-    if initial_radius is not None:
-        radius = initial_radius
-    else:  # as SciPy: the size of x0 in the scaled variables
-        v0, _ = _cl_scaling(host(x), gc, lb_h, ub_h)
-        radius = (host(x) / v0.sqrt()).norm().item() or 1.0
+    if tr_solver == "exact" and is_sparse(H):  # the layout is only known once the system has been evaluated
+        raise ValueError("tr_solver='exact' needs a dense H; use tr_solver='subspace' for a sparse one")
+    radius = initial_radius if initial_radius is not None else _default_radius(host(x), gc, Hc, lb_h, ub_h, damping)
+    radius0 = radius
     new_model, rejections = True, 0
     model: Model | None = None
     gn_unmoved: bool | None = None
@@ -560,15 +591,17 @@ def trf(
         finite = math.isfinite(fn)
         actual = f_val - fn
         ratio = actual / pred if pred > 0 else (1.0 if pred == actual == 0 else 0.0)
+        radius_before = radius
         small = step.abs().max().item() < step_tol and fn <= f_val + noise(f_val)
         # No measurable decrease from a trial step below step_tol: no step at that scale can improve the loss
         # (a singular minimiser, where the Gauss-Newton step is no distance estimate and the radius collapses).
-        stalled = small and finite and pred <= noise(f_val)
+        # Only a radius that has shrunk below its initial value counts as collapsed: an x0 on a bound starts
+        # with a radius of about 1e-10, whose tiny first steps say nothing about the minimiser.
+        stalled = small and finite and pred <= noise(f_val) and radius_before < radius0
         accept = moved and finite and (actual > 0 or (pred <= 0 and fn <= f_val) or small)
         if first_trial == "auto" and rejections == 0:
             full_first = accept
         # SciPy's radius rule, on every trial.
-        radius_before = radius
         if not finite or ratio < 0.25:
             radius = 0.25 * step_h_norm
         elif ratio > 0.75 and step_h_norm > 0.95 * radius:

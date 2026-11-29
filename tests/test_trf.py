@@ -20,7 +20,7 @@ import torch
 from problems import F64, fun_2d_trivial, fun_broyden_tridiagonal, fun_rosenbrock, fun_trivial
 
 import piazzi
-from piazzi._trf import _cl_scaling, _make_strictly_feasible
+from piazzi._trf import _cl_scaling, _default_radius, _make_strictly_feasible
 
 INF = math.inf
 CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse CSR tensor support is in beta:UserWarning")
@@ -257,9 +257,17 @@ def sparse_system(fun):
 
 
 def test_exact_solver_needs_a_dense_h():
+    """The layout is only known once the system has been evaluated: the error comes after that one evaluation."""
     x0, lb, ub = broyden_with_bounds(20)
+    system, calls = sparse_system(fun_broyden_tridiagonal), []
+
+    def counted(x):
+        calls.append(1)
+        return system(x)
+
     with pytest.raises(ValueError, match="dense"):
-        piazzi.trf(sparse_system(fun_broyden_tridiagonal), x0, bounds=(lb, ub), tr_solver="exact")
+        piazzi.trf(counted, x0, bounds=(lb, ub), tr_solver="exact")
+    assert len(calls) == 1
 
 
 @NEEDS_CG
@@ -274,3 +282,35 @@ def test_sparse_h_with_the_subspace_solver_matches_the_dense_run():
     assert sparse.converged, sparse.message
     assert torch.allclose(sparse.x, dense.x, atol=1e-4)
     assert ((sparse.x > lb) & (sparse.x < ub)).all()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, F64])
+def test_start_on_a_bound_reaches_the_minimiser(dtype):
+    """x0 on a bound is moved just inside it, so SciPy's initial radius is about 1e-10. In float32 the tiny first
+    steps used to pass for a collapsed trust region ('predicted decrease below rounding noise', x = 1.9e-6)."""
+    res = piazzi.least_squares(
+        lambda p: p - torch.tensor([5.0], dtype=dtype),
+        torch.tensor([0.0], dtype=dtype),
+        method="trf",
+        bounds=(0.0, 1.0),
+    )
+    assert res.converged, res.message
+    assert res.x.item() > 0.999 and res.x.item() < 1.0
+
+
+@pytest.mark.parametrize("bound", [1e30, 1e100, 1e300])
+@pytest.mark.parametrize("tr_solver", ["exact", "subspace"])
+def test_huge_finite_bounds(bound, tr_solver):
+    """Bounds near the largest float used to overflow the scaling and divide by zero in More's solve."""
+    res = run(lambda p: p - 5.0, t(0.5), (-bound, bound), tr_solver=tr_solver)
+    assert res.converged, res.message
+    assert torch.allclose(res.x, t(5.0), atol=1e-6)
+
+
+def test_default_radius_follows_the_marquardt_scaling():
+    """SciPy's initial radius is |x0 * scale_inv / sqrt(v)| with scale_inv the column norms: here sqrt(1e6)."""
+    x, g, H = t(1.0, 2.0), t(1.0, -1.0), torch.diag(t(1e6, 4.0))
+    inf = t(-INF, -INF), t(INF, INF)
+    assert _default_radius(x, g, H, *inf, "identity") == pytest.approx(math.sqrt(5.0))
+    assert _default_radius(x, g, H, *inf, "marquardt") == pytest.approx(math.sqrt(1e6 + 16.0))
+    assert _default_radius(t(0.0, 0.0), g, H, *inf, "marquardt") == 1.0
