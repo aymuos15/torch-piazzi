@@ -83,7 +83,7 @@ The evaluation counts are split by kind, because their costs differ: `n_fun_grad
 
 ## Callbacks
 
-`callback(info)` receives an {class}`~piazzi.IterationInfo` after every iteration, accepted or not: the current point and value, the value at the start of the iteration, whether the step was accepted, and the evaluation counts so far (`info.n_fun_grad`, `info.n_fun`, `info.n_system`). Plot progress against those counts rather than iterations, which hide the evaluations a line search spends. Return `True` to stop the run.
+`callback(info)` receives an {class}`~piazzi.IterationInfo` after every iteration, accepted or not: the current point and value, the value at the start of the iteration, whether the step was accepted, and the evaluation counts so far (`info.n_fun_grad`, `info.n_fun`, `info.n_system`), and `info.best_fun`, which is the lowest value evaluated so far for non-monotone `torch.optim` methods and just `info.fun` for every other solver and wrapper. Plot progress against those counts rather than iterations, which hide the evaluations a line search spends. Return `True` to stop the run.
 
 To watch a run, pass `verbose=True` to any solver or wrapper. It prints a table of the run, one row per iteration, in the spirit of Ceres Solver's per-iteration summary, and your own `callback` still runs after it:
 

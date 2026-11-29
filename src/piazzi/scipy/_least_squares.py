@@ -47,6 +47,9 @@ def least_squares(
     from forward-mode autodiff, as in :func:`piazzi.least_squares`, so the two run on the
     same derivatives.
 
+    The result is SciPy's, which accepts only steps that lower the cost, so ``x`` is the best point
+    evaluated.
+
     Args:
         fun (Callable): ``fun(x) -> r``, or ``(r, aux)`` with ``has_aux=True``, where ``x``
             has the shape of ``x0`` and ``r`` is a tensor of residuals of any shape.

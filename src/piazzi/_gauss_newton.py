@@ -60,7 +60,8 @@ def gauss_newton(
     ``J^T W J``) at each point. Only the ``(n, n)`` system is moved to ``solve_device`` and
     solved in ``solve_dtype``: float64 on the CPU by default, which avoids float32 trouble
     and is cheap when ``n`` is small. Steps are capped so that no coordinate moves more
-    than ``max_step``.
+    than ``max_step``. The run is monotone: a step is accepted only if the loss is finite and
+    does not rise, so the result is the best point evaluated.
 
     - ``method="lm"`` (Levenberg-Marquardt): step ``-(H + lam D)^{-1} g``, with ``lam``
       initialised from ``tau`` and updated from the gain ratio (actual / predicted

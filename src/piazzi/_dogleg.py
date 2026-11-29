@@ -172,7 +172,8 @@ def dogleg(
 
     Minimises a loss given its gradient ``g`` and a curvature model ``H`` (usually
     ``J^T J``) at each point, like :func:`piazzi.gauss_newton`, but globalises with a trust
-    region instead of damping or a line search. Each iteration solves the normal equations
+    region instead of damping or a line search. The run is monotone: a step is accepted only if the
+    loss is finite and falls, so the result is the best point evaluated. Each iteration solves the normal equations
     once, for the Gauss-Newton step, and computes the Cauchy step (the minimiser of the model
     along the steepest-descent direction). The trial step follows the path origin, Cauchy
     point, Gauss-Newton point as far as the trust region allows. A rejected trial costs no
