@@ -39,6 +39,9 @@ from ._progress import with_progress
 
 __all__ = ["trf"]
 
+# torch.linalg.LinAlgError is not seen as exported by pyright; it is what a singular solve raises.
+LINALG_ERROR: type[Exception] = getattr(torch.linalg, "LinAlgError", RuntimeError)
+
 THETA_MIN = 0.995  # how far a step may go towards a bound (SciPy's theta)
 
 
@@ -454,13 +457,20 @@ def trf(
                     self.distance = self.d * self.gn_h
             else:
                 bh_diag = self.d**2 * diagonal(Hc) + self.diag_h
+                unit = max(bh_diag.mean().item(), torch.finfo(gc.dtype).tiny)
                 reg = self._reg_term(radius)
-                ridge = (self.diag_h + reg) / self.d**2
-                gn = solve(Hc, gc, ridge)
-                if all_finite(gn) and torch.dot(gc, gn).item() < 0:
-                    self.gn_h = gn / self.d
-                    if reg <= 1e-3 * max(bh_diag.mean().item(), torch.finfo(gc.dtype).tiny):
-                        self.distance = gn
+                # A singular H (and no regularisation) makes the linear solve fail, or return a step that is
+                # not a descent direction: retry with a ridge that grows from 1e-10 of the curvature.
+                for extra in (0.0, *(unit * 10.0**k for k in range(-10, 1, 2))):
+                    try:
+                        gn = solve(Hc, gc, (self.diag_h + reg + extra) / self.d**2)
+                    except LINALG_ERROR:
+                        continue
+                    if all_finite(gn) and torch.dot(gc, gn).item() < 0:
+                        self.gn_h = gn / self.d
+                        if reg + extra <= 1e-3 * unit:
+                            self.distance = gn
+                        break
                 self.subspace = None
             if self.gn_h is not None:
                 self.gn_pred = -self.value(self.gn_h)

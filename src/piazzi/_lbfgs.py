@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from typing import Literal
+from typing import Any, Literal
 
 import torch
 
@@ -21,8 +21,10 @@ from ._common import (
     relative_step_small,
     retract,
     split_aux,
+    transfer,
     within,
 )
+from ._lbfgsb import bounded_direction, parse_bounds, projected_gradient_norm
 from ._line_search import armijo_search, hager_zhang_search, wolfe_search
 from ._manifolds import Manifold
 from ._progress import with_progress
@@ -36,12 +38,24 @@ __all__ = ["lbfgs"]
 NEAR_ULPS = 16 * RESOLUTION_ULPS
 
 
+def feasible_step(x: torch.Tensor, d: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor) -> float:
+    """The largest ``t`` with ``lb <= x + t d <= ub`` (``inf`` if ``d`` never reaches a bound)."""
+    up, down = d > 0, d < 0
+    t = math.inf
+    if bool(up.any()):
+        t = min(t, ((ub - x) / d)[up].min().item())
+    if bool(down.any()):
+        t = min(t, ((lb - x) / d)[down].min().item())
+    return max(t, 0.0)
+
+
 def lbfgs(
     fun: Callable,
     x0: torch.Tensor,
     *,
     has_aux: bool = False,
     manifold: Manifold | None = None,
+    bounds: Any = None,
     value_fun: Callable | None = None,
     max_iter: int = 100,
     lr: float = 1.0,
@@ -62,6 +76,23 @@ def lbfgs(
     """Minimise a scalar function with L-BFGS and a line search.
 
     Built for expensive, deterministic objectives, where every evaluation counts.
+
+    With ``bounds`` this is L-BFGS-B (Byrd, Lu, Nocedal and Zhu, 1995): each iteration finds the
+    generalised Cauchy point of the limited-memory quadratic model along the projected gradient path,
+    minimises the model over the variables that are free there, and searches along the direction to the
+    result, which stays inside the box for steps up to 1. The Armijo search backtracks from a unit step
+    (as before, a rejected trial costs a forward pass only). The strong Wolfe and Hager-Zhang searches
+    may extrapolate beyond it, up to the largest step that stays inside the box, which finds the scale of
+    a badly scaled problem much faster. The iterates are always feasible. The
+    direction needs ``O(n m)`` memory for the compact representation and is computed on the CPU in
+    float64. The optimality measure, for ``gtol`` and the zero-gradient stop, is the max-norm of the
+    projected gradient ``P(x - g) - x``, which vanishes at a constrained minimiser. A solution on a
+    bound is reached exactly, unlike with :func:`piazzi.trf`, whose iterates stay strictly inside.
+
+    An accepted step that leaves ``x`` unchanged would be repeated by every later iteration, so it ends the run: as
+    converged, with the message ``predicted decrease below rounding noise``, when the model predicted no more than
+    the rounding noise of the loss (a gradient of rounding size, not exactly zero, at a minimiser); otherwise as not
+    converged, with ``step does not change x``.
 
     The optional tolerances ``gtol``, ``ftol`` and ``xtol`` (all off by default) add stopping rules with
     their own messages: ``gradient below gtol``, ``function change below ftol``, and for ``xtol``, a
@@ -129,6 +160,13 @@ def lbfgs(
             coordinates without vector transport (as in Ceres Solver's line-search
             solver). ``max_step`` and ``step_tol`` apply to the tangent step.
             Default: ``None``
+        bounds (tuple or Tensor, optional): the box ``lb <= x <= ub`` to minimise in, with L-BFGS-B (see above):
+            a ``(lb, ub)`` pair, each a float or a tensor of the shape of ``x0`` (``-inf`` / ``inf`` for
+            none), an ``(n, 2)`` tensor of ``(min, max)`` rows, or an object with ``lb`` and ``ub``
+            attributes such as :class:`scipy.optimize.Bounds`, as in the SciPy wrappers. Every ``lb``
+            must not exceed the matching ``ub``; an ``x0`` outside the box is projected onto it. The
+            strong Wolfe and Hager-Zhang searches extrapolate up to the largest step that stays inside
+            the box. Does not combine with ``manifold``. Default: ``None``
         value_fun (Callable, optional): a cheaper ``value_fun(x) -> loss`` for the Armijo
             backtracking evaluations, run under :class:`torch.no_grad`. The gradient at an
             accepted backtracked point then needs one more call to ``fun``. With the default,
@@ -225,6 +263,14 @@ def lbfgs(
     check_tolerances(ftol, gtol, xtol)
     callback = with_progress(callback, verbose)
     x, shape = check_x0(x0)
+    bounded = bounds is not None
+    lb = ub = lb_h = ub_h = torch.empty(0)  # unused without bounds
+    if bounded:
+        if manifold is not None:
+            raise ValueError("bounds do not combine with a manifold")
+        lb, ub = parse_bounds(bounds, x, shape)
+        x = torch.minimum(torch.maximum(x, lb), ub)  # an x0 outside the box is projected onto it
+        lb_h, ub_h = transfer(lb, "cpu", torch.float64), transfer(ub, "cpu", torch.float64)
     counts = {"fg": 0, "f": 0}
 
     def leaf(xv):
@@ -289,16 +335,29 @@ def lbfgs(
         return mk_result(0, True, "no free parameters")
     S: list[torch.Tensor] = []
     Y: list[torch.Tensor] = []
+
+    def retract_ls(manifold_, xv, dv):
+        # Inside the box, as a step of at most 1 along the L-BFGS-B direction is, up to rounding.
+        return torch.minimum(torch.maximum(xv + dv, lb), ub) if bounded else retract(manifold_, xv, dv)
+
+    def box_direction(memory):
+        """The L-BFGS-B direction from ``x`` (on the CPU in float64), back on the device of ``x``."""
+        s_h, y_h = ([transfer(v, "cpu", torch.float64) for v in vs] if memory else [] for vs in (S, Y))
+        d_h = bounded_direction(
+            transfer(x, "cpu", torch.float64), transfer(g, "cpu", torch.float64), lb_h, ub_h, s_h, y_h
+        )
+        return transfer(d_h, x.device, x.dtype)
+
     fails, stalled, x_stalled = 0, None, None
     eps = torch.finfo(g.dtype).eps
     for it in range(max_iter):
         f_val = f.item()
-        g_max = g.abs().max().item()
+        g_max = projected_gradient_norm(x, g, lb, ub) if bounded else g.abs().max().item()
         if g_max == 0:  # stationary: nothing to do, and no direction to search
             return mk_result(it, True, "gradient is zero")
         if gradient_small(gtol, g_max):
             return mk_result(it, True, "gradient below gtol")
-        # Two-loop recursion.
+        # Two-loop recursion (L-BFGS-B: the generalised Cauchy point and a subspace minimisation instead).
         qv = -g
         alphas = []
         for s_, y_ in reversed(list(zip(S, Y, strict=True))):
@@ -311,17 +370,23 @@ def lbfgs(
         for (s_, y_), (rho, a) in zip(zip(S, Y, strict=True), reversed(alphas), strict=True):
             b = rho * torch.dot(y_, qv)
             qv = qv + s_ * (a - b)
-        d = qv
+        d = box_direction(True) if bounded else qv
         gtd = torch.dot(g, d).item()
         # Not a descent direction (relative to the scale of g and d, so that objectives with
         # tiny gradients still count as descending): restart from steepest descent.
         if not math.isfinite(gtd) or gtd >= -eps * (torch.linalg.vector_norm(g) * torch.linalg.vector_norm(d)).item():
             S.clear()
             Y.clear()
-            d, gtd = -g, -torch.dot(g, g).item()
+            d = box_direction(False) if bounded else -g
+            gtd = torch.dot(g, d).item()
         t = lr if S else lr * min(1.0, 1.0 / max(g.abs().sum().item(), 1e-12))
         t = min(t, max_step / max(d.abs().max().item(), 1e-12))
         used_memory = bool(S)
+        # The extrapolating searches may not step past max_step, nor (as in L-BFGS-B, after the first
+        # iteration) past the box along d: a step of 1 reaches the boundary of the Cauchy-subspace point.
+        t_cap = max_step / max(d.abs().max().item(), 1e-12)
+        if bounded and it > 0:
+            t_cap = min(t_cap, feasible_step(x, d, lb, ub))
         pred, step0 = -t * gtd, t * d.abs().max().item()
         step0_small = step0 < step_tol or (xtol > 0 and relative_step_small(xtol, x, retract(manifold, x, t * d)))
 
@@ -341,7 +406,7 @@ def lbfgs(
                 eval_value,
                 accept,
                 reject,
-                retract,
+                retract_ls,
                 value_fun,
             )
         elif line_search == "hager_zhang":
@@ -352,7 +417,7 @@ def lbfgs(
                 aux,
                 d,
                 t,
-                max_step / max(d.abs().max().item(), 1e-12),
+                t_cap,
                 gtd,
                 used_memory,
                 manifold,
@@ -361,7 +426,7 @@ def lbfgs(
                 hz_epsilon,
                 max_backtracks,
                 eval_full,
-                retract,
+                retract_ls,
             )
         else:
             x_new, f_new, aux_new, g_new, t, x_first, first_unmoved, search_ok = wolfe_search(
@@ -371,7 +436,7 @@ def lbfgs(
                 aux,
                 d,
                 t,
-                max_step / max(d.abs().max().item(), 1e-12),
+                t_cap,
                 gtd,
                 used_memory,
                 manifold,
@@ -379,7 +444,7 @@ def lbfgs(
                 c2,
                 max_backtracks,
                 eval_full,
-                retract,
+                retract_ls,
             )
 
         if not search_ok:  # no sufficient decrease found
@@ -413,6 +478,16 @@ def lbfgs(
                 return mk_result(it + 1, False, "stopped by callback")
             continue
         fails = 0
+        if torch.equal(x_new, x):
+            # An accepted step that does not change x: every further iteration would repeat it. That is a
+            # stationary point to working precision when the model predicts no measurable decrease (a gradient of
+            # rounding size, not exactly zero, at a minimiser).
+            at_noise = pred <= 8 * torch.finfo(f.dtype).eps * abs(f_val)
+            if callback is not None:
+                callback(IterationInfo(it, x.reshape(shape), f, f, aux, False, counts["fg"], counts["f"]))
+            if at_noise:
+                return mk_result(it + 1, True, "predicted decrease below rounding noise")
+            return mk_result(it + 1, False, "step does not change x")
         # An earlier verdict holds across steepest-descent steps that succeed on noise at a noise
         # floor, not across real progress: an accepted step from memory clears it, and so does
         # leaving the neighbourhood where it was given. A minimiser is only determined to about
@@ -434,6 +509,8 @@ def lbfgs(
                 callback(IterationInfo(it, x.reshape(shape), f, f_start, aux, True, counts["fg"], counts["f"]))
             return mk_result(it + 1, False, "gradient is not finite")
         s_vec, y_vec = t * d, g_new - g  # tangent step (equals x_new - x without a manifold)
+        if bounded:
+            s_vec = x_new - x  # the step actually taken, after keeping it inside the box
         # Keep only pairs with positive curvature, relative to the scale of s and y. Armijo does
         # not guarantee it, nor does a strong Wolfe search that ended on Armijo alone (budget
         # spent, or step capped by max_step).

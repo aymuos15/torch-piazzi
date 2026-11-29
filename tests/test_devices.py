@@ -68,6 +68,23 @@ def rosen(x):
 
 
 @device_dtype
+@pytest.mark.parametrize("line_search", ["armijo", "strong_wolfe", "hager_zhang"])
+def test_lbfgs_with_bounds(device, dtype, line_search):
+    """L-BFGS-B: the direction is computed on the CPU in float64 and moved back; the solution is on a bound."""
+    target = tensor([5.0, -0.5, 0.3], device, dtype)
+    bounds = (tensor([0.0, -1.0, -1.0], device, dtype), tensor([1.0, 1.0, 1.0], device, dtype))
+    res = piazzi.lbfgs(
+        lambda x: ((x - target) ** 2).sum(),
+        tensor([0.5, 0.5, 0.5], device, dtype),
+        bounds=bounds,
+        line_search=line_search,
+    )
+    assert res.converged, res.message
+    assert res.x.device.type == target.device.type and res.x.dtype == dtype
+    assert torch.allclose(res.x.cpu().double(), torch.tensor([1.0, -0.5, 0.3], dtype=torch.float64), atol=1e-5)
+
+
+@device_dtype
 @placement
 @pytest.mark.parametrize("tr_solver", ["exact", "subspace"])
 def test_trf_with_bounds(device, dtype, placement, tr_solver):
