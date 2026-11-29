@@ -13,7 +13,20 @@ from collections.abc import Callable
 
 import torch
 
-from ._common import Callback, IterationInfo, OptimizeResult, check_x0, detach_tree, retract, transfer, unmoved
+from ._common import (
+    Callback,
+    IterationInfo,
+    OptimizeResult,
+    check_tolerances,
+    check_x0,
+    detach_tree,
+    function_change_small,
+    gradient_small,
+    relative_step_small,
+    retract,
+    transfer,
+    unmoved,
+)
 from ._linear_solvers import LinearSolver, cg_solver, dense_solver, diagonal, is_sparse, matvec
 from ._manifolds import Manifold
 from ._progress import with_progress
@@ -140,6 +153,9 @@ def dogleg(
     value_fun: Callable | None = None,
     max_iter: int = 100,
     step_tol: float = 1e-5,
+    ftol: float = 0.0,
+    gtol: float = 0.0,
+    xtol: float = 0.0,
     initial_radius: float = 1.0,
     max_radius: float = 1e16,
     min_gain: float = 1e-3,
@@ -190,6 +206,10 @@ def dogleg(
     roots of a quartic, and predicts a larger decrease than the traditional step at the same
     radius.
 
+    ``gtol``, ``ftol`` and ``xtol`` (all off by default) add the stopping rules of the same names, with the
+    messages ``gradient below gtol``, ``function change below ftol`` and, as for ``step_tol``,
+    ``step below step_tol``; ``xtol`` is judged on the Gauss-Newton step.
+
     The run stops, as converged, once the Gauss-Newton step from the current point is below
     ``step_tol`` (max-norm) and a step is accepted; when the gradient is exactly zero; or when
     a trial fails and either the Gauss-Newton step leaves ``x`` unmoved (every entry within 64
@@ -231,6 +251,15 @@ def dogleg(
             Default: ``100``
         step_tol (float, optional): the Gauss-Newton step's max-norm below which an accepted
             step ends the run as converged. Default: ``1e-5``
+        ftol (float, optional): stop, as converged, after an accepted step that changes the loss by
+            at most ``ftol * max(|f_old|, |f_new|)`` (Ceres's ``function_tolerance``).
+            Default: ``0.0``, which is off.
+        gtol (float, optional): stop, as converged, once the max-norm of the gradient (in tangent
+            coordinates on a manifold) is at most ``gtol``, checked at every point including ``x0``.
+            A gradient that is exactly zero always stops the run. Default: ``0.0``
+        xtol (float, optional): like ``step_tol`` but relative: the Gauss-Newton step also counts as
+            below tolerance when its 2-norm is at most ``xtol * (xtol + |x|)``, with ``|x|`` the norm of
+            ``x`` (of the manifold's entry scales on a manifold). Default: ``0.0``
         initial_radius (float, optional): initial trust-region radius, in the units of ``x``
             (of ``D s`` with ``damping="marquardt"``). Default: ``1.0``
         max_radius (float, optional): largest trust-region radius. Default: ``1e16``
@@ -282,6 +311,7 @@ def dogleg(
         raise ValueError(f"first_trial must be 'auto', 'system' or 'value', got {first_trial!r}")
     if not (initial_radius > 0 and max_radius > 0):
         raise ValueError("initial_radius and max_radius must be positive")
+    check_tolerances(ftol, gtol, xtol)
     callback = with_progress(callback, verbose)
     x, shape = check_x0(x0)
     counts = {"sys": 0, "f": 0}
@@ -421,8 +451,11 @@ def dogleg(
         if new_model:
             if not (all_finite(gc) and all_finite(Hc)):
                 return result(it, False, "gradient or curvature is not finite")
-            if gc.abs().max().item() == 0:
+            g_max = gc.abs().max().item()
+            if g_max == 0:
                 return result(it, True, "gradient is zero")
+            if gradient_small(gtol, g_max):
+                return result(it, True, "gradient below gtol")
             model, gn_unmoved, new_model = Model(Hc, gc), None, False
         assert model is not None
         s, step_norm = model.step(radius)
@@ -457,13 +490,18 @@ def dogleg(
             mu_state[0] = max(MIN_MU, 2.0 * mu_state[0] / MU_FACTOR)
             # The Gauss-Newton step from the old point estimates the distance to the minimiser.
             d_gn = model.distance_step()
-            converged = d_gn is not None and d_gn.abs().max().item() < step_tol
+            converged = d_gn is not None and (
+                d_gn.abs().max().item() < step_tol or relative_step_small(xtol, manifold, x, d_gn)
+            )
+            ftol_hit = function_change_small(ftol, f_val, fn)
             x, f, aux = x_new, f_new, aux_new
             gc, Hc = host(g_new), host(H_new)
             new_model, rejections = True, 0
             stop = notify(it, f_start, True)
             if converged:
                 return result(it + 1, True, "step below step_tol")
+            if ftol_hit:
+                return result(it + 1, True, "function change below ftol")
             if stalled:
                 return result(it + 1, True, "predicted decrease below rounding noise")
             if stop:

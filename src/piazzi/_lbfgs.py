@@ -13,8 +13,12 @@ from ._common import (
     Callback,
     IterationInfo,
     OptimizeResult,
+    check_tolerances,
     check_x0,
     detach_tree,
+    function_change_small,
+    gradient_small,
+    relative_step_small,
     retract,
     split_aux,
     within,
@@ -49,12 +53,19 @@ def lbfgs(
     max_backtracks: int = 10,
     max_step: float = 1.0,
     step_tol: float = 1e-5,
+    ftol: float = 0.0,
+    gtol: float = 0.0,
+    xtol: float = 0.0,
     callback: Callback | None = None,
     verbose: bool | int = False,
 ) -> OptimizeResult:
     """Minimise a scalar function with L-BFGS and a line search.
 
     Built for expensive, deterministic objectives, where every evaluation counts.
+
+    The optional tolerances ``gtol``, ``ftol`` and ``xtol`` (all off by default) add stopping rules with
+    their own messages: ``gradient below gtol``, ``function change below ftol``, and for ``xtol``, a
+    relative version of ``step_tol`` that is judged on the same step (``step below step_tol``).
 
     **Armijo backtracking** (``line_search="armijo"``, the default): each iteration
     tries the full step (``lr`` times the L-BFGS direction, scaled by
@@ -158,6 +169,16 @@ def lbfgs(
             full step barely moved ``x`` (1024 units in the last place of each entry's scale),
             as at a float32 noise floor.
             Default: ``1e-5``
+        ftol (float, optional): stop, as converged, after an accepted step that changes the loss by
+            at most ``ftol * max(|f_old|, |f_new|)`` (Ceres's ``function_tolerance``). It is your
+            own criterion, applied to every accepted step. Default: ``0.0``, which is off.
+        gtol (float, optional): stop, as converged, once the max-norm of the gradient (in tangent
+            coordinates on a manifold) is at most ``gtol``, checked at every point including ``x0``.
+            A gradient that is exactly zero always stops the run. Default: ``0.0``
+        xtol (float, optional): like ``step_tol`` but relative: a step also counts as below
+            tolerance when its 2-norm is at most ``xtol * (xtol + |x|)``, with ``|x|`` the norm of
+            ``x`` (of the manifold's entry scales on a manifold). The same conditions apply as for
+            ``step_tol``. Default: ``0.0``
         callback (Callable, optional): called with an :class:`piazzi.IterationInfo` after
             every iteration, accepted or not; returning ``True`` stops the run.
             Default: ``None``
@@ -200,6 +221,7 @@ def lbfgs(
         raise ValueError(f"{line_search} needs 0 < c1 < c2 < 1, got c1={c1!r}, c2={c2!r}")
     if line_search == "hager_zhang" and not (c1 < 0.5 and hz_epsilon >= 0):
         raise ValueError(f"hager_zhang needs c1 < 1/2 and hz_epsilon >= 0, got c1={c1!r}, hz_epsilon={hz_epsilon!r}")
+    check_tolerances(ftol, gtol, xtol)
     callback = with_progress(callback, verbose)
     x, shape = check_x0(x0)
     counts = {"fg": 0, "f": 0}
@@ -270,8 +292,11 @@ def lbfgs(
     eps = torch.finfo(g.dtype).eps
     for it in range(max_iter):
         f_val = f.item()
-        if g.abs().max().item() == 0:  # stationary: nothing to do, and no direction to search
+        g_max = g.abs().max().item()
+        if g_max == 0:  # stationary: nothing to do, and no direction to search
             return mk_result(it, True, "gradient is zero")
+        if gradient_small(gtol, g_max):
+            return mk_result(it, True, "gradient below gtol")
         # Two-loop recursion.
         qv = -g
         alphas = []
@@ -297,6 +322,7 @@ def lbfgs(
         t = min(t, max_step / max(d.abs().max().item(), 1e-12))
         used_memory = bool(S)
         pred, step0 = -t * gtd, t * d.abs().max().item()
+        step0_small = step0 < step_tol or relative_step_small(xtol, manifold, x, t * d)
 
         # ---- line search ----
         if line_search == "armijo":
@@ -371,7 +397,7 @@ def lbfgs(
             verdict = None
             if first_unmoved:
                 verdict = "step below the resolution of x"
-            elif flat and step0 < step_tol:
+            elif flat and step0_small:
                 verdict = "step below step_tol"
             elif flat and pred <= noise:
                 verdict = "predicted decrease below rounding noise"
@@ -433,8 +459,11 @@ def lbfgs(
         step = s_vec.abs().max().item()
         no_progress = f_start.item() - f.item() <= 8 * torch.finfo(f.dtype).eps * abs(f_start.item())
         full_near = within(manifold, x_prev, x_first, NEAR_ULPS * torch.finfo(x.dtype).eps)
-        if used_memory and step < step_tol and (step0 < step_tol or full_near or no_progress):
+        step_small = step < step_tol or relative_step_small(xtol, manifold, x_prev, s_vec)
+        if used_memory and step_small and (step0_small or full_near or no_progress):
             return mk_result(it + 1, True, "step below step_tol")
+        if function_change_small(ftol, f_start.item(), f.item()):
+            return mk_result(it + 1, True, "function change below ftol")
         if stop:
             return mk_result(it + 1, False, "stopped by callback")
     return mk_result(max_iter, False, "max_iter reached")

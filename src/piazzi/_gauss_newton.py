@@ -7,7 +7,20 @@ from collections.abc import Callable
 
 import torch
 
-from ._common import Callback, IterationInfo, OptimizeResult, check_x0, detach_tree, retract, transfer, unmoved
+from ._common import (
+    Callback,
+    IterationInfo,
+    OptimizeResult,
+    check_tolerances,
+    check_x0,
+    detach_tree,
+    function_change_small,
+    gradient_small,
+    relative_step_small,
+    retract,
+    transfer,
+    unmoved,
+)
 from ._linear_solvers import LinearSolver, cg_solver, dense_solver, diagonal, is_sparse, matvec
 from ._manifolds import Manifold
 from ._progress import with_progress
@@ -26,6 +39,9 @@ def gauss_newton(
     max_iter: int = 100,
     max_step: float = 1.0,
     step_tol: float = 1e-5,
+    ftol: float = 0.0,
+    gtol: float = 0.0,
+    xtol: float = 0.0,
     c1: float = 1e-4,
     max_backtracks: int = 10,
     gn_ridge: float = 1e-6,
@@ -57,6 +73,11 @@ def gauss_newton(
       steepest descent.
 
     ``D`` is the identity, or ``diag(H)`` with ``damping="marquardt"``.
+
+    Three optional tolerances (all off by default) add stopping rules, each with its own ``message``
+    and ``converged=True``: ``gtol`` on the gradient (``gradient below gtol``), ``ftol`` on the change
+    of the loss over an accepted step (``function change below ftol``), and ``xtol``, a relative
+    version of ``step_tol`` that is judged on the same step (``step below step_tol``).
 
     The run stops, as converged, once a step is below ``step_tol`` (max-norm), when the
     gradient is exactly zero (a stationary point, where ``H`` may be singular), or when a
@@ -112,6 +133,17 @@ def gauss_newton(
             damped step is that short, also the undamped Gauss-Newton step. A step shortened by
             backtracking or damping alone does not count, and a step that does not change ``x``
             at all is never accepted. Default: ``1e-5``
+        ftol (float, optional): stop, as converged, after an accepted step that changes the loss by
+            at most ``ftol * max(|f_old|, |f_new|)`` (Ceres's ``function_tolerance``). It is your
+            own criterion: a heavily damped step of Levenberg-Marquardt can change the loss little far
+            from a minimiser. Default: ``0.0``, which is off.
+        gtol (float, optional): stop, as converged, once the max-norm of the gradient ``g`` (in
+            tangent coordinates on a manifold) is at most ``gtol``, checked at every point
+            including ``x0``. A gradient that is exactly zero always stops the run. Default: ``0.0``
+        xtol (float, optional): like ``step_tol`` but relative: a step also counts as below
+            tolerance when its 2-norm is at most ``xtol * (xtol + |x|)`` (as in SciPy and Ceres),
+            with ``|x|`` the norm of ``x``, or of the manifold's entry scales on a manifold. The same
+            safeguards apply as for ``step_tol``. Default: ``0.0``
         c1 (float, optional): Armijo sufficient-decrease constant (``method="gn"``).
             Default: ``1e-4``
         max_backtracks (int, optional): maximum number of step halvings in one line search
@@ -168,6 +200,7 @@ def gauss_newton(
         raise ValueError("method must be 'gn' or 'lm'")
     if damping not in ("identity", "marquardt"):
         raise ValueError(f"damping must be 'identity' or 'marquardt', got {damping!r}")
+    check_tolerances(ftol, gtol, xtol)
     callback = with_progress(callback, verbose)
     x, shape = check_x0(x0)
     counts = {"sys": 0, "f": 0}
@@ -202,6 +235,10 @@ def gauss_newton(
     def noise(f_val):
         """Rounding noise of a loss value ``f_val`` in the objective's dtype."""
         return 8 * torch.finfo(f.dtype).eps * abs(f_val)
+
+    def short(step_vec, x_at):
+        """Whether a step is below ``step_tol`` (max-norm) or ``xtol`` (relative, 2-norm) from ``x_at``."""
+        return step_vec.abs().max().item() < step_tol or relative_step_small(xtol, manifold, x_at, step_vec)
 
     def at_noise_floor(f_new, f_val, step):
         # A step below step_tol whose value went up by no more than rounding noise: we are at a
@@ -299,8 +336,11 @@ def gauss_newton(
         f_val, f_start = f.item(), f
         if not (all_finite(gc) and all_finite(Hc)):
             return result(it, False, "gradient or curvature is not finite")
-        if gc.abs().max().item() == 0:  # stationary, and H may be singular (e.g. J = 0)
+        g_max = gc.abs().max().item()
+        if g_max == 0:  # stationary, and H may be singular (e.g. J = 0)
             return result(it, True, "gradient is zero")
+        if gradient_small(gtol, g_max):
+            return result(it, True, "gradient below gtol")
         if method == "gn":
             d = solve(Hc, gc, gn_ridge * (diagonal(Hc).mean().item() if damping == "identity" else 1.0))
             gtd = torch.dot(gc, d).item()
@@ -340,15 +380,18 @@ def gauss_newton(
             # The full step, not the backtracked t * d: backtracking shortens the step without the
             # minimiser being any closer, so only the full step estimates the distance to it. A
             # large gn_ridge damps the step itself: then the lightly ridged one is judged instead.
-            step = d.abs().max().item()
-            if step < step_tol and newton and not gn_step_is_distance:
-                d_gn = gauss_newton_step(Hc, gc)
-                step = math.inf if d_gn is None else d_gn.abs().max().item()
+            step_vec = d
+            if short(d, x) and newton and not gn_step_is_distance:
+                step_vec = gauss_newton_step(Hc, gc)
+            small_step = step_vec is not None and short(step_vec, x)
+            ftol_hit = function_change_small(ftol, f_val, f_new.item())
             x, f, aux = x_new, f_new, aux_new
             gc, Hc = host(g_new), host(H_new)
             stop = notify(it, f_start, True)
-            if step < step_tol:
+            if small_step:
                 return result(it + 1, True, "step below step_tol")
+            if ftol_hit:
+                return result(it + 1, True, "function change below ftol")
             if stop:
                 return result(it + 1, False, "stopped by callback")
             continue
@@ -389,20 +432,22 @@ def gauss_newton(
                 f_new, aux_new, g_new, H_new = eval_sys(x_new)
             lam *= max(1.0 / 3.0, 1.0 - (2.0 * rho - 1.0) ** 3)
             nu, rejections = 2.0, 0
-            step = d.abs().max().item()
             converged = False
-            if step < step_tol:
+            if short(d, x):
                 # The damped step is short, which may only mean that lam is large: the undamped
                 # Gauss-Newton step from the same point (one extra solve, no evaluation, unless
                 # the damping is light) is what estimates the distance to the minimiser. Without
                 # a Gauss-Newton descent step there is no such estimate, and no convergence.
                 d_gn = descent_or_none(gc, d) if lightly_damped else gauss_newton_step(Hc, gc)
-                converged = d_gn is not None and d_gn.abs().max().item() < step_tol
+                converged = d_gn is not None and short(d_gn, x)
+            ftol_hit = function_change_small(ftol, f_val, fn)
             x, f, aux = x_new, f_new, aux_new
             gc, Hc = host(g_new), host(H_new)
             stop = notify(it, f_start, True)
             if converged:
                 return result(it + 1, True, "step below step_tol")
+            if ftol_hit:
+                return result(it + 1, True, "function change below ftol")
             if stop:
                 return result(it + 1, False, "stopped by callback")
         else:

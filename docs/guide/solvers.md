@@ -56,6 +56,16 @@ Steps of Gauss-Newton and Levenberg-Marquardt are capped so that no coordinate m
 
 Every solver returns an {class}`~piazzi.OptimizeResult` with `x`, `fun`, `aux`, evaluation counts, `converged` and `message`. `converged` means a minimiser was reached to working precision: the step fell below `step_tol`, or the gradient is zero. The step judged against `step_tol` is one that estimates the distance to the minimiser (the full Gauss-Newton or L-BFGS step, Levenberg-Marquardt's undamped Gauss-Newton step, or the dog-leg method's Gauss-Newton step), so heavy damping (a large `tau`) or a long backtracking line search cannot end a run early, and a step too small to change `x` at all is never accepted. In float32, Gauss-Newton, Levenberg-Marquardt, dog-leg and L-BFGS also recognise a minimiser once the predicted decrease falls below the rounding noise of the loss (for dog-leg, of a trial step below `step_tol`, which also ends runs whose Gauss-Newton step is no distance estimate because `H` is singular at the minimiser), or once a Newton-like step no longer moves `x` beyond a few units in the last place of each entry (message `step below the resolution of x`). The second rule catches minimisers near a zero residual, where the loss's rounding noise is absolute rather than relative to the loss.
 
+Three optional tolerances, all off by default so that results do not change, add stopping rules to {func}`~piazzi.gauss_newton` (and so {func}`~piazzi.least_squares`), {func}`~piazzi.dogleg` and {func}`~piazzi.lbfgs` (and so {func}`~piazzi.minimize`). Each ends the run as converged, with its own `message`:
+
+| Keyword | Stops when | `message` |
+|---|---|---|
+| `gtol` | the max-norm of the gradient (of the tangent gradient on a manifold) is at most `gtol`, at any point including `x0` | `gradient below gtol` |
+| `ftol` | an accepted step changes the loss by at most `ftol * max(|f_old|, |f_new|)` (Ceres's `function_tolerance`) | `function change below ftol` |
+| `xtol` | the step's 2-norm is at most `xtol * (xtol + |x|)`, a relative version of `step_tol` (as in SciPy and Ceres) judged on the same distance-estimating step | `step below step_tol` |
+
+`xtol` is scale-free, where `step_tol` is an absolute length: it treats a translation in millimetres and a rotation in radians alike. `ftol` and `gtol` are your own criteria and carry no safeguard: a heavily damped Levenberg-Marquardt step can change the loss little far from a minimiser, and a relative `ftol` never triggers while the loss goes to zero (a zero-residual fit). SciPy's `gtol` is scaled differently (by `x_scale`, or the cosine between `J` and `r` for `lm`); piazzi's is the plain max-norm.
+
 The evaluation counts are split by kind, because their costs differ: `n_fun_grad` (value and gradient), `n_fun` (value only, as in a line search) and `n_system` (normal equations).
 
 ## Callbacks
