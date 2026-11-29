@@ -34,6 +34,11 @@ def torch_optimizer(
     ``max_eval`` counted over the whole run and its ``tolerance_grad`` and
     ``tolerance_change`` tests applied after every iteration, so it follows the same path
     and stops at the same point as a single upstream ``step`` with those settings.
+
+    The result is the best point evaluated (``x``, ``fun`` and ``aux``), which for the
+    non-monotone optimisers (Adam, SGD, Rprop, ...) need not be the last iterate; ``IterationInfo``
+    reports the current iterate, and its ``best_fun`` the value of that best point so far. Points with
+    a non-finite value are never returned.
     """
     x, shape = check_x0(x0)
     lbfgs = issubclass(optimizer, torch.optim.LBFGS)
@@ -47,6 +52,7 @@ def torch_optimizer(
     opt = optimizer([param], **optimizer_options)
     cache: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, object]] = []
     counts = {"fg": 0}
+    best: list[tuple[torch.Tensor, torch.Tensor, object]] = []  # [(x, value, aux)] of the best finite point
 
     def evaluate():
         """``(x, value, gradient, aux)`` at the current point, from the cache if possible."""
@@ -63,6 +69,9 @@ def torch_optimizer(
         entry = (xv.clone(), loss.detach(), grad.detach(), detach_tree(aux))
         cache.append(entry)
         counts["fg"] += 1
+        # The best point evaluated, ties going to the later one; costs no evaluation.
+        if math.isfinite(entry[1].item()) and (not best or entry[1].item() <= best[0][1].item()):
+            best[:] = [(entry[0], entry[1], entry[3])]
         return entry
 
     def closure():
@@ -76,10 +85,13 @@ def torch_optimizer(
         return entry[1:]
 
     def result(n_iter, converged, message):
+        # The best point evaluated, which for a non-monotone optimiser need not be the last one.
+        # None is finite only if x0 is not (then the result is x0 itself).
+        bx, bf, baux = best[0] if best else (param.detach(), f, aux)
         return OptimizeResult(
-            x=param.detach().clone(),
-            fun=f,
-            aux=aux,
+            x=bx.clone(),
+            fun=bf.clone(),
+            aux=baux,
             n_iter=n_iter,
             n_fun_grad=counts["fg"],
             converged=converged,
@@ -108,10 +120,12 @@ def torch_optimizer(
                 param.copy_(x_old)
             f, aux = f_old, aux_old
             if callback is not None:
-                callback(IterationInfo(it, x_old, f, f, aux, False, n_fun_grad=counts["fg"]))
+                callback(IterationInfo(it, x_old, f, f, aux, False, n_fun_grad=counts["fg"], best_fun=best[0][1]))
             return result(it + 1, False, "non-finite value")
         step = (param.detach() - x_old).abs().max().item()
-        info = IterationInfo(it, param.detach().clone(), f, f_old, aux, True, n_fun_grad=counts["fg"])
+        info = IterationInfo(
+            it, param.detach().clone(), f, f_old, aux, True, n_fun_grad=counts["fg"], best_fun=best[0][1]
+        )
         stop = callback is not None and bool(callback(info))
         if lbfgs:
             # Upstream's tests; a zero step means the directional derivative was above

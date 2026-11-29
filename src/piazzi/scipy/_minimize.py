@@ -49,6 +49,10 @@ def minimize(
     each call. Use a float64 ``x0`` for tight tolerances: SciPy's line searches and finite
     differences struggle with float32 noise.
 
+    The result is SciPy's: ``x`` is the point the method ends at, which is its best point for the
+    monotone methods (line-search and trust-region ones; Nelder-Mead returns its best vertex) but not
+    guaranteed otherwise. To be sure of the best point evaluated, track it in ``callback``.
+
     Second-order information defaults to autograd, as the gradient does. With ``hess`` and
     ``hessp`` both left at ``"auto"``, ``"Newton-CG"``, ``"trust-ncg"`` and ``"trust-krylov"``
     use ``hessp="autodiff"``, ``"trust-exact"`` and ``"dogleg"`` (which need the matrix) use

@@ -42,7 +42,9 @@ def upstream_lbfgs(fun, x0, **options):
 def test_lbfgs_matches_a_single_upstream_step(x0, options, max_iter):
     x_ref, evals_ref, iters_ref = upstream_lbfgs(rosen, x0, max_iter=max_iter, **options)
     res = piazzi.minimize(rosen, x0, method=torch.optim.LBFGS, options={"max_iter": max_iter, **options})
-    assert torch.equal(res.x, x_ref)
+    # The result is the best point evaluated: the upstream final point unless a fixed-step run
+    # (no line search) went through a better one on its way (here, a diverging one).
+    assert torch.equal(res.x, x_ref) or res.fun < rosen(x_ref)
     assert res.n_iter == iters_ref
     # Upstream does not evaluate the last point of a fixed-step run cut off by max_iter; piazzi
     # does, for result.fun. The point a line search accepts is not evaluated twice.
@@ -112,7 +114,9 @@ def test_first_order_optimizers(optimizer, options):
     # At most one evaluation per step plus the final point (a zero step, as when Rprop skips
     # one, reuses the last); the callback sees every iterate, unaliased.
     assert res.n_fun_grad <= res.n_iter + 1 and res.n_iter == len(seen)
-    assert torch.equal(seen[-1], res.x) and not torch.equal(seen[0], seen[-1])
+    # The result is the best point evaluated, which may be an earlier iterate than the last (Rprop
+    # overshoots by rounding noise at the end).
+    assert any(torch.equal(x, res.x) for x in seen) and not torch.equal(seen[0], seen[-1])
 
 
 @pytest.mark.parametrize("optimizer", [torch.optim.LBFGS, torch.optim.SGD])
@@ -174,3 +178,46 @@ def test_method_must_be_a_name_or_an_optimizer_class():
 def test_max_eval_needs_lbfgs():
     with pytest.raises(ValueError, match="max_eval"):
         piazzi.minimize(rosen, torch.zeros(2, dtype=F64), method=torch.optim.Adam, options={"max_eval": 10})
+
+
+@pytest.mark.parametrize("lr", [0.5, 1.2, 3.0])
+def test_result_is_the_best_point_evaluated(lr):
+    """Adam is not monotone: the result is the best point it evaluated, not its last (#63)."""
+    vals, pts, bests = [], [], []
+
+    def callback(info):
+        vals.append(info.fun.item())
+        pts.append(info.x)
+        bests.append(info.best_fun.item())
+
+    x0 = torch.tensor([1.0, -2.0], dtype=F64)
+    res = piazzi.minimize(
+        lambda x: (x**2).sum(), x0, torch.optim.Adam, options={"lr": lr, "max_iter": 40}, callback=callback
+    )
+    assert res.fun.item() == min([*vals, (x0**2).sum().item()])
+    # info.best_fun is the running minimum, and ends at the result.
+    running = [min([(x0**2).sum().item(), *vals[: i + 1]]) for i in range(len(vals))]
+    assert bests == running and bests[-1] == res.fun.item()
+    assert res.fun.item() <= vals[-1]
+    assert lr != 1.2 or res.fun.item() < vals[-1] / 100  # the last iterate is much worse than the best
+    assert torch.equal(res.fun, (res.x**2).sum())
+    # No evaluation was added to find it, and the result owns its tensors.
+    assert res.n_fun_grad <= res.n_iter + 1
+    res.x.zero_()  # the result does not alias what the callback saw
+    assert all(p.abs().max() > 0 for p in pts)
+
+
+def test_best_point_returns_its_aux():
+    def fun(x):
+        return (x**2).sum(), x * 10  # aux is a function of the point it came from
+
+    res = piazzi.minimize(
+        fun, torch.tensor([1.0, -2.0], dtype=F64), torch.optim.Adam, has_aux=True, options={"lr": 1.2, "max_iter": 40}
+    )
+    assert torch.equal(res.aux, res.x * 10)
+
+
+def test_best_fun_defaults_to_fun_for_monotone_solvers():
+    seen = []
+    piazzi.lbfgs(rosen, torch.tensor([-1.2, 1.0], dtype=F64), max_iter=5, callback=seen.append)
+    assert seen and all(torch.equal(i.best_fun, i.fun) for i in seen)

@@ -89,6 +89,16 @@ def _bracket_resolved(manifold, retract, x: torch.Tensor, d: torch.Tensor, a: fl
     return within(manifold, retract(manifold, x, a * d), retract(manifold, x, b * d), torch.finfo(x.dtype).eps)
 
 
+def _lower_end(f0: float, f1: float) -> int:
+    """Index (0 or 1) of the lower end of a bracket; a non-finite value is the higher one.
+
+    A plain ``f0 <= f1`` is False when either is NaN, which would make a NaN trial point the low end.
+    """
+    if not math.isfinite(f0):
+        return 1 if math.isfinite(f1) else 0
+    return 0 if not math.isfinite(f1) or f0 <= f1 else 1
+
+
 def _armijo_ok(fn: float, bound: float) -> bool:
     """``True`` iff ``fn`` is finite and satisfies ``fn <= bound``."""
     return math.isfinite(fn) and fn <= bound
@@ -319,7 +329,7 @@ def wolfe_search(
         )
 
     # ---- zoom phase (Algorithm 3.6) ----
-    low_pos = 0 if bracket_f[0] <= bracket_f[-1] else 1
+    low_pos = _lower_end(bracket_f[0], bracket_f[-1])
     high_pos = 1 - low_pos
     insuf_progress = False
     while ls_iter < max_ls:
@@ -366,7 +376,8 @@ def wolfe_search(
             bracket_aux[high_pos] = aux_new
             bracket_x[high_pos] = x_new
             bracket_gtd[high_pos] = gtd_new
-            low_pos, high_pos = (0, 1) if bracket_f[0] <= bracket_f[1] else (1, 0)
+            low_pos = _lower_end(bracket_f[0], bracket_f[1])
+            high_pos = 1 - low_pos
         else:
             if abs(gtd_new) <= -c2 * gtd:
                 # Strong Wolfe conditions satisfied.

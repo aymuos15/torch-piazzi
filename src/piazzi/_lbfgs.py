@@ -131,6 +131,10 @@ def lbfgs(
     keeps the loss from rising), a non-finite trial shrinks the step instead of failing the
     search, and the interpolation is by secant steps on the slope, not cubic.
 
+    **Monotone:** a trial point is accepted only if its value is finite and satisfies the line search's
+    decrease condition, so the result is the best point evaluated, except that Hager-Zhang may accept a rise
+    of at most ``hz_epsilon * |loss|`` per step.
+
     **Convergence** (every line search): curvature pairs with ``s·y ≤ 0`` are skipped
     (the strong Wolfe curvature condition rules them out when it holds). If no sufficient
     decrease is found, the memory is reset and the iterate does not move; the run retries

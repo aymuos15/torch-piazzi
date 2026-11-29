@@ -33,6 +33,11 @@ class IterationInfo:
         n_fun (int): value-only evaluations so far.
         n_system (int): evaluations of second-order information so far (see
             :class:`piazzi.OptimizeResult`).
+        best_fun (Tensor): the lowest finite objective value evaluated so far (a scalar tensor),
+            which is what :class:`piazzi.OptimizeResult` will report if the run stops now. Only
+            the non-monotone :class:`torch.optim.Optimizer` methods of :func:`piazzi.minimize`
+            can have ``best_fun < fun``; every other solver and wrapper reports ``fun`` (for
+            Hager-Zhang, up to its ``hz_epsilon`` tolerance). Default: ``fun``.
     """
 
     iteration: int
@@ -44,6 +49,11 @@ class IterationInfo:
     n_fun_grad: int = 0
     n_fun: int = 0
     n_system: int = 0
+    best_fun: torch.Tensor | None = None
+
+    def __post_init__(self):
+        if self.best_fun is None:
+            self.best_fun = self.fun
 
 
 @dataclass
@@ -51,7 +61,11 @@ class OptimizeResult:
     """Outcome of a solver run, returned by every solver and wrapper.
 
     Attributes:
-        x (Tensor): the solution, with the shape, dtype and device of ``x0``.
+        x (Tensor): the solution, with the shape, dtype and device of ``x0``: the best point
+            evaluated. The native solvers are monotone, so it is their last iterate (up to the
+            ``hz_epsilon`` tolerance of Hager-Zhang); for the non-monotone
+            :class:`torch.optim.Optimizer` methods of :func:`piazzi.minimize` (Adam, SGD, Rprop,
+            ...) it may be an earlier one. The SciPy wrappers return SciPy's own result.
         fun (Tensor): the objective value at ``x`` (for least squares, the cost, not the
             residuals).
         aux (Any): the auxiliary output at ``x`` with ``has_aux=True``, detached, else
