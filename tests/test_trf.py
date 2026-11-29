@@ -332,7 +332,7 @@ def test_a_singular_h_in_the_subspace_solver_does_not_crash():
 def test_other_linear_solver_errors_are_not_swallowed():
     """Only a singular solve is retried: any other RuntimeError from a custom linear_solver propagates."""
 
-    def failing(H, g, damping):
+    def failing(model, damping):
         raise RuntimeError("CUDA out of memory")
 
     with pytest.raises(RuntimeError, match="out of memory"):

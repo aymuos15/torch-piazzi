@@ -73,9 +73,9 @@ def test_a_rejected_trial_costs_no_linear_solve():
     # for the smaller radii. The solves are counted by a custom linear solver.
     solves = []
 
-    def counting(H, g, damping):
+    def counting(model, damping):
         solves.append(1)
-        return piazzi.dense_solver(H, g, damping)
+        return piazzi.dense_solver(model, damping)
 
     infos = []
     res = piazzi.least_squares(

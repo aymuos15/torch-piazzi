@@ -2,25 +2,29 @@
 
 ``H`` is a dense tensor or a sparse COO/CSR tensor and ``damping`` a vector (n,) added to
 its diagonal (``lam`` everywhere for identity damping, ``lam * diag(H)`` for Marquardt
-damping). A solver is any callable ``solver(H, g, damping) -> d``; :func:`gauss_newton`
-picks :func:`dense_solver` for a dense ``H`` and :func:`cg_solver` for a sparse one, unless
-``linear_solver`` says otherwise.
+damping). A solver is any callable ``solver(model, damping) -> d`` on a
+:class:`~piazzi.LocalQuadraticModel`; :func:`gauss_newton` picks :func:`dense_solver` for a
+dense ``H`` and :func:`cg_solver` for a sparse one, unless ``linear_solver`` says otherwise.
 """
 
 from __future__ import annotations
 
 import warnings
 from collections.abc import Callable
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 
+if TYPE_CHECKING:
+    from ._local_quadratic_model import LocalQuadraticModel
+
 __all__ = ["LinearSolver", "cg_solver", "dense_solver"]
 
-#: Signature of a linear solver for :func:`piazzi.gauss_newton`: ``solver(H, g, damping) -> d``
-#: solves ``(H + diag(damping)) d = -g``, with ``H`` of shape ``(n, n)`` (dense, or sparse COO
-#: or CSR) and ``g``, ``damping`` and ``d`` of shape ``(n,)``.
-LinearSolver = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
+#: Signature of a linear solver for :func:`piazzi.gauss_newton`: ``solver(model, damping) -> d``
+#: solves ``(H + diag(damping)) d = -g`` for the :class:`~piazzi.LocalQuadraticModel` ``model``
+#: (``model.H`` of shape ``(n, n)``, dense or sparse COO or CSR, and ``model.g`` of shape
+#: ``(n,)``), with ``damping`` and ``d`` of shape ``(n,)``.
+LinearSolver = Callable[["LocalQuadraticModel", torch.Tensor], torch.Tensor]
 
 
 def is_sparse(H: torch.Tensor) -> bool:
@@ -43,23 +47,27 @@ def matvec(H: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     return (H @ v[:, None])[:, 0] if is_sparse(H) else H @ v
 
 
-def dense_solver(H: torch.Tensor, g: torch.Tensor, damping: torch.Tensor) -> torch.Tensor:
+def default_solver(model: LocalQuadraticModel) -> LinearSolver:
+    """The solver :func:`gauss_newton` and its siblings use for ``model``: CG for a sparse ``H``, else dense."""
+    return cg_solver() if is_sparse(model.H) else dense_solver
+
+
+def dense_solver(model: LocalQuadraticModel, damping: torch.Tensor) -> torch.Tensor:
     """Solve the damped normal equations directly, with :func:`torch.linalg.solve`.
 
     The default :data:`piazzi.LinearSolver` of :func:`piazzi.gauss_newton` for a dense ``H``.
     A sparse ``H`` is densified first.
 
     Args:
-        H (Tensor): curvature model of shape ``(n, n)``, dense or sparse.
-        g (Tensor): gradient of shape ``(n,)``.
+        model (LocalQuadraticModel): the model, with a curvature ``H`` of shape ``(n, n)``, dense or
+            sparse, and a gradient ``g`` of shape ``(n,)``.
         damping (Tensor): diagonal damping of shape ``(n,)``.
 
     Returns:
         Tensor: the step ``d`` of shape ``(n,)`` that solves ``(H + diag(damping)) d = -g``.
     """
-    if is_sparse(H):
-        H = H.to_dense()
-    return torch.linalg.solve(H + torch.diag(damping), -g)
+    H = model.H.to_dense() if is_sparse(model.H) else model.H
+    return torch.linalg.solve(H + torch.diag(damping), -model.g)
 
 
 def cg_solver(
@@ -91,7 +99,7 @@ def cg_solver(
             Default: ``"jacobi"``
 
     Returns:
-        LinearSolver: ``solver(H, g, damping) -> d``, for the ``linear_solver`` argument of
+        LinearSolver: ``solver(model, damping) -> d``, for the ``linear_solver`` argument of
         :func:`piazzi.gauss_newton`.
 
     .. _torchsparsegradutils: https://github.com/cai4cai/torchsparsegradutils
@@ -108,7 +116,8 @@ def cg_solver(
             "or pass another linear_solver (for example piazzi.dense_solver)"
         ) from err
 
-    def solve(H, g, damping):
+    def solve(model, damping):
+        H, g = model.H, model.g
         precond: Callable | None
         if preconditioner == "jacobi":
             inv_diag = 1.0 / (diagonal(H) + damping).clamp(min=torch.finfo(H.dtype).tiny)

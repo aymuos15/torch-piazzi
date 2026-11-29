@@ -12,6 +12,7 @@ damped normal-equations system is solved. See the :doc:`sparse problems guide
 
 .. py:data:: LinearSolver
 
-   Signature of a linear solver for :func:`gauss_newton`: ``solver(H, g, damping) -> d``
-   solves ``(H + diag(damping)) d = -g``, with ``H`` of shape ``(n, n)`` (dense, or sparse COO
-   or CSR) and ``g``, ``damping`` and ``d`` of shape ``(n,)``.
+   Signature of a linear solver for :func:`gauss_newton`: ``solver(model, damping) -> d``
+   solves ``(H + diag(damping)) d = -g`` for a :class:`LocalQuadraticModel` ``model``, with
+   ``model.H`` of shape ``(n, n)`` (dense, or sparse COO or CSR), and ``model.g``, ``damping`` and
+   ``d`` of shape ``(n,)``.

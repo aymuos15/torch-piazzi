@@ -8,6 +8,12 @@ import piazzi
 from piazzi._linear_solvers import diagonal, matvec
 
 D = torch.float64
+
+
+def model(H, g):
+    return piazzi.LocalQuadraticModel(torch.tensor(0.0, dtype=D), g, H)
+
+
 CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse CSR tensor support is in beta:UserWarning")
 # cg_solver, the default solver for a sparse H, needs the optional "sparse" extra.
 NEEDS_CG = pytest.mark.skipif(
@@ -52,15 +58,15 @@ def test_cg_solver_matches_dense(preconditioner):
             return lambda v: M @ v
 
     solver = piazzi.cg_solver(tol=1e-12, max_iter=200, preconditioner=preconditioner)
-    expected = piazzi.dense_solver(H, g, damping)
-    torch.testing.assert_close(solver(H.to_sparse_coo(), g, damping), expected, atol=1e-9, rtol=0)
-    torch.testing.assert_close(piazzi.dense_solver(H.to_sparse_csr(), g, damping), expected)
+    expected = piazzi.dense_solver(model(H, g), damping)
+    torch.testing.assert_close(solver(model(H.to_sparse_coo(), g), damping), expected, atol=1e-9, rtol=0)
+    torch.testing.assert_close(piazzi.dense_solver(model(H.to_sparse_csr(), g), damping), expected)
 
 
 @NEEDS_CG
 def test_cg_solver_inexact_step_is_silent():
     H, g = spd(30, 2), torch.ones(30, dtype=D)
-    d = piazzi.cg_solver(tol=1e-14, max_iter=2)(H.to_sparse_coo(), g, torch.zeros(30, dtype=D))
+    d = piazzi.cg_solver(tol=1e-14, max_iter=2)(model(H.to_sparse_coo(), g), torch.zeros(30, dtype=D))
     assert torch.isfinite(d).all()  # no warning (pytest turns warnings into errors)
 
 
@@ -116,9 +122,9 @@ def test_custom_linear_solver_is_used():
     fun, x0 = exp_problem()
     calls = []
 
-    def solver(H, g, damping):
+    def solver(model, damping):
         calls.append(damping.shape)
-        return piazzi.dense_solver(H, g, damping)
+        return piazzi.dense_solver(model, damping)
 
     res = piazzi.least_squares(fun, x0, linear_solver=solver)
     assert res.converged and calls and calls[0] == (2,)
@@ -139,7 +145,7 @@ def test_cg_solver_rejects_non_positive_tol():
 def test_cg_solver_breakdown_falls_back_to_gradient_step():
     H = torch.zeros(3, 3, dtype=D).to_sparse_coo()  # damped system is singular: p^T A p = 0
     g = torch.tensor([1.0, -2.0, 0.5], dtype=D)
-    d = piazzi.cg_solver(preconditioner=None)(H, g, torch.zeros(3, dtype=D))
+    d = piazzi.cg_solver(preconditioner=None)(model(H, g), torch.zeros(3, dtype=D))
     torch.testing.assert_close(d, -g)
 
 

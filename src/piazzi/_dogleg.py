@@ -26,7 +26,7 @@ from ._common import (
     transfer,
     unmoved,
 )
-from ._linear_solvers import LinearSolver, cg_solver, dense_solver, diagonal, is_sparse, matvec
+from ._linear_solvers import LinearSolver, default_solver, diagonal, matvec
 from ._local_quadratic_model import LocalQuadraticModel, all_finite, system_loss
 from ._manifolds import Manifold
 from ._progress import with_progress
@@ -278,7 +278,7 @@ def dogleg(
             Default: ``torch.float64``
         solve_device (str or torch.device, optional): device of the linear solve.
             Default: ``"cpu"``
-        linear_solver (LinearSolver, optional): ``solver(H, g, damping) -> d``, as for
+        linear_solver (LinearSolver, optional): ``solver(model, damping) -> d``, as for
             :func:`piazzi.gauss_newton`. The Gauss-Newton step should be accurate, so use an
             exact solver (the default for a dense ``H``) or a tight ``tol`` for
             :func:`piazzi.cg_solver`. Default: ``None``
@@ -350,15 +350,16 @@ def dogleg(
     solvers = {}
 
     def solve(Hc, gc, ridge):
-        if linear_solver is not None:
-            solver = linear_solver
-        else:
-            key = is_sparse(Hc)
+        # The model of the current point, on the solve device: f is the loss there.
+        model = LocalQuadraticModel(f, gc, Hc)
+        solver = linear_solver
+        if solver is None:
+            key = model.is_sparse
             if key not in solvers:
-                solvers[key] = cg_solver() if key else dense_solver
+                solvers[key] = default_solver(model)
             solver = solvers[key]
         with torch.no_grad():
-            return solver(Hc, gc, ridge)
+            return solver(model, ridge)
 
     def result(n_iter, converged, message):
         return OptimizeResult(

@@ -33,7 +33,7 @@ from ._common import (
     unmoved,
 )
 from ._dogleg import _Subspace
-from ._linear_solvers import LinearSolver, cg_solver, dense_solver, diagonal, is_sparse, matvec
+from ._linear_solvers import LinearSolver, default_solver, diagonal, is_sparse, matvec
 from ._local_quadratic_model import LocalQuadraticModel, all_finite, system_loss
 from ._progress import with_progress
 
@@ -301,7 +301,7 @@ def trf(
             the role of ``x_scale="jac"`` in :func:`scipy.optimize.least_squares`. Default: ``"identity"``
         solve_dtype (torch.dtype, optional): dtype of the linear algebra. Default: ``torch.float64``
         solve_device (str or torch.device, optional): device of the linear algebra. Default: ``"cpu"``
-        linear_solver (LinearSolver, optional): ``solver(H, g, damping) -> d``, for ``tr_solver="subspace"``
+        linear_solver (LinearSolver, optional): ``solver(model, damping) -> d``, for ``tr_solver="subspace"``
             (see :func:`piazzi.gauss_newton`). Default: ``None``
         callback (Callable, optional): called with an :class:`piazzi.IterationInfo` after every iteration,
             accepted or not; returning ``True`` stops the run. Default: ``None``
@@ -387,15 +387,16 @@ def trf(
     solvers = {}
 
     def solve(Hc, gc, ridge):
-        if linear_solver is not None:
-            solver = linear_solver
-        else:
-            key = is_sparse(Hc)
+        # The model of the current point, on the solve device: f is the loss there.
+        model = LocalQuadraticModel(f, gc, Hc)
+        solver = linear_solver
+        if solver is None:
+            key = model.is_sparse
             if key not in solvers:
-                solvers[key] = cg_solver() if key else dense_solver
+                solvers[key] = default_solver(model)
             solver = solvers[key]
         with torch.no_grad():
-            return solver(Hc, gc, ridge)
+            return solver(model, ridge)
 
     def result(n_iter, converged, message):
         return OptimizeResult(

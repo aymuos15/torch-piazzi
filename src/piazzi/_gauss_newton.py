@@ -20,7 +20,7 @@ from ._common import (
     transfer,
     unmoved,
 )
-from ._linear_solvers import LinearSolver, cg_solver, dense_solver, diagonal, is_sparse, matvec
+from ._linear_solvers import LinearSolver, default_solver, diagonal, matvec
 from ._local_quadratic_model import LocalQuadraticModel, all_finite, system_loss
 from ._manifolds import Manifold
 from ._progress import with_progress
@@ -174,7 +174,7 @@ def gauss_newton(
             Default: ``torch.float64``
         solve_device (str or torch.device, optional): device of the linear solve.
             Default: ``"cpu"``
-        linear_solver (LinearSolver, optional): ``solver(H, g, damping) -> d`` solving
+        linear_solver (LinearSolver, optional): ``solver(model, damping) -> d`` solving
             ``(H + diag(damping)) d = -g`` (see :data:`piazzi.LinearSolver`).
             Default: ``None``, which uses :func:`piazzi.dense_solver` for a dense ``H`` and
             :func:`piazzi.cg_solver` (Jacobi-preconditioned conjugate gradients, which
@@ -317,15 +317,16 @@ def gauss_newton(
         return d is not None and unmoved(manifold, x, retract(manifold, x, transfer(d, x.device, x.dtype)))
 
     def solve(Hc, gc, lam, current=False):
-        if linear_solver is not None:
-            solver = linear_solver
-        else:
-            key = is_sparse(Hc)
+        # The model of the current point, on the solve device: f is the loss there.
+        model = LocalQuadraticModel(f, gc, Hc)
+        solver = linear_solver
+        if solver is None:
+            key = model.is_sparse
             if key not in solvers:
-                solvers[key] = cg_solver() if key else dense_solver
+                solvers[key] = default_solver(model)
             solver = solvers[key]
         with torch.no_grad():  # the step is never differentiated; keep custom solvers from recording a graph
-            d = solver(Hc, gc, damping_vector(Hc, lam, current))
+            d = solver(model, damping_vector(Hc, lam, current))
         return d * min(1.0, max_step / max(d.abs().max().item(), 1e-12))
 
     def result(n_iter, converged, message):

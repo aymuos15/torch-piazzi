@@ -6,7 +6,7 @@
 |---|---|
 | {func}`piazzi.dense_solver` | Direct `torch.linalg.solve`. This is the default for a dense `H`. |
 | {func}`piazzi.cg_solver` | Preconditioned conjugate gradients from [torchsparsegradutils](https://github.com/cai4cai/torchsparsegradutils). This is the default for a sparse `H`. It accepts your own preconditioner, for example block-Jacobi. It is an optional dependency: `pip install "piazzi[sparse]"`. |
-| any `solver(H, g, damping) -> d` | See {data}`piazzi.LinearSolver`. For example a Schur-complement solver that eliminates the points in bundle adjustment. |
+| any `solver(model, damping) -> d` | See {data}`piazzi.LinearSolver`. For example a Schur-complement solver that eliminates the points in bundle adjustment. |
 
 `damping="marquardt"` (see {doc}`solvers`) is usually needed on these problems, whose parameters have very different scales.
 
