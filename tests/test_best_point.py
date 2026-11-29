@@ -15,7 +15,6 @@ import piazzi
 
 C = torch.tensor([0.7, -0.4])
 SCALE = torch.tensor([1.0, 3.0])
-X_STAR_GUESS = C  # the minimiser is near c; the sine term moves it a little
 
 CASES = ["plain", "nan_region", "nan_ball"]
 
@@ -104,3 +103,21 @@ def test_torch_optim_methods_return_the_best_finite_point(optimizer, case, minim
     res = piazzi.minimize(cost, torch.tensor([1.5, 1.0], dtype=torch.float64), optimizer, options=options)
     assert torch.isfinite(res.x).all() and torch.isfinite(res.fun)
     assert res.fun.item() == min(log)
+
+
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_native_solvers_never_accept_a_step_uphill(solver, minimiser):
+    """Per iteration: a step raises the loss by at most hz_epsilon * abs(loss), the Hager-Zhang tolerance."""
+    kind, run = SOLVERS[solver]
+    residual, cost, _ = make_problem("plain", torch.float64, minimiser)
+    infos = []
+    run(
+        cost if kind == "cost" else residual,
+        torch.tensor([1.5, 1.0], dtype=torch.float64),
+        max_iter=50,
+        callback=infos.append,
+    )
+    assert infos
+    for i in infos:
+        assert i.fun.item() <= i.fun_start.item() * (1 + 1e-6) + 1e-14
+        assert i.accepted or i.fun.item() == i.fun_start.item()

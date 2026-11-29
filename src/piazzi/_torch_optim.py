@@ -84,10 +84,18 @@ def torch_optimizer(
         cache[:] = [entry]  # the optimisers never return to earlier points
         return entry[1:]
 
-    def result(n_iter, converged, message):
+    def result(n_iter, converged, message, tol=None):
         # The best point evaluated, which for a non-monotone optimiser need not be the last one.
         # None is finite only if x0 is not (then the result is x0 itself).
         bx, bf, baux = best[0] if best else (param.detach(), f, aux)
+        # The stopping test was judged at the last iterate, not at the point returned: it vouches for the
+        # returned point only if that is within the test's own tolerance (``tol``, in x) of the iterate.
+        if (
+            converged
+            and not torch.equal(bx, param.detach())
+            and (tol is None or (bx - param.detach()).abs().max().item() > tol)
+        ):
+            converged, message = False, f"{message} at the last iterate, which is not the best point evaluated"
         return OptimizeResult(
             x=bx.clone(),
             fun=bf.clone(),
@@ -117,14 +125,17 @@ def torch_optimizer(
         f, g, aux = current()
         if not math.isfinite(f.item()):
             with torch.no_grad():
-                param.copy_(x_old)
-            f, aux = f_old, aux_old
+                param.copy_(x_old)  # keeps the optimiser in ``raw`` at a finite point; the result is the best one
             if callback is not None:
-                callback(IterationInfo(it, x_old, f, f, aux, False, n_fun_grad=counts["fg"], best_fun=best[0][1]))
+                callback(
+                    IterationInfo(
+                        it, x_old, f_old, f_old, aux_old, False, n_fun_grad=counts["fg"], best_fun=best[0][1].clone()
+                    )
+                )
             return result(it + 1, False, "non-finite value")
         step = (param.detach() - x_old).abs().max().item()
         info = IterationInfo(
-            it, param.detach().clone(), f, f_old, aux, True, n_fun_grad=counts["fg"], best_fun=best[0][1]
+            it, param.detach().clone(), f, f_old, aux, True, n_fun_grad=counts["fg"], best_fun=best[0][1].clone()
         )
         stop = callback is not None and bool(callback(info))
         if lbfgs:
@@ -133,11 +144,11 @@ def torch_optimizer(
             if g.abs().max().item() <= group["tolerance_grad"]:
                 return result(it + 1, True, "gradient below tolerance_grad")
             if step <= group["tolerance_change"]:
-                return result(it + 1, True, "step below tolerance_change")
+                return result(it + 1, True, "step below tolerance_change", group["tolerance_change"])
             if abs(f.item() - f_old.item()) < group["tolerance_change"]:
                 return result(it + 1, True, "change in value below tolerance_change")
         if step_tol is not None and step <= step_tol:
-            return result(it + 1, True, "step below step_tol")
+            return result(it + 1, True, "step below step_tol", step_tol)
         if stop:
             return result(it + 1, False, "stopped by callback")
     return result(max_iter, False, "max_iter reached")

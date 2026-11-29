@@ -34,10 +34,11 @@ class IterationInfo:
         n_system (int): evaluations of second-order information so far (see
             :class:`piazzi.OptimizeResult`).
         best_fun (Tensor): the lowest finite objective value evaluated so far (a scalar tensor),
-            which is what :class:`piazzi.OptimizeResult` will report if the run stops now. Only
-            the non-monotone :class:`torch.optim.Optimizer` methods of :func:`piazzi.minimize`
-            can have ``best_fun < fun``; every other solver and wrapper reports ``fun`` (for
-            Hager-Zhang, up to its ``hz_epsilon`` tolerance). Default: ``fun``.
+            which :class:`piazzi.OptimizeResult` reports if the run stops now, for the
+            :class:`torch.optim.Optimizer` methods of :func:`piazzi.minimize`, which are not
+            monotone. Every other solver and wrapper just reports ``fun`` here (the native
+            solvers are monotone, up to ``hz_epsilon`` for Hager-Zhang; SciPy's methods are not
+            all, so track the minimum in the callback to be sure). It is ``fun`` unless set.
     """
 
     iteration: int

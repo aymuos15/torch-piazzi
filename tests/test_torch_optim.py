@@ -44,7 +44,7 @@ def test_lbfgs_matches_a_single_upstream_step(x0, options, max_iter):
     res = piazzi.minimize(rosen, x0, method=torch.optim.LBFGS, options={"max_iter": max_iter, **options})
     # The result is the best point evaluated: the upstream final point unless a fixed-step run
     # (no line search) went through a better one on its way (here, a diverging one).
-    assert torch.equal(res.x, x_ref) or res.fun < rosen(x_ref)
+    assert torch.equal(res.x, x_ref) or ("line_search_fn" not in options and res.fun < rosen(x_ref))
     assert res.n_iter == iters_ref
     # Upstream does not evaluate the last point of a fixed-step run cut off by max_iter; piazzi
     # does, for result.fun. The point a line search accepts is not evaluated twice.
@@ -145,9 +145,19 @@ def test_aux_float32_and_stop_by_callback(optimizer):
 
 def test_step_tol():
     res = piazzi.minimize(
-        lambda x: (x**2).sum(), torch.ones(3, dtype=F64), method=torch.optim.Adam, options={"lr": 0.1, "step_tol": 1e-3}
+        lambda x: (x**2).sum(), torch.ones(3, dtype=F64), method=torch.optim.SGD, options={"lr": 0.1, "step_tol": 1e-3}
     )
     assert res.converged and res.message == "step below step_tol"
+
+
+def test_step_tol_at_the_turn_of_an_oscillation_is_not_convergence():
+    # Adam overshoots and turns round with a tiny step at a point 70 times worse than one it evaluated:
+    # a step below step_tol there is no minimiser, and the result (the best point) must not claim one.
+    res = piazzi.minimize(
+        lambda x: (x**2).sum(), torch.ones(3, dtype=F64), method=torch.optim.Adam, options={"lr": 0.1, "step_tol": 1e-3}
+    )
+    assert not res.converged and res.message.startswith("step below step_tol")
+    assert res.fun.item() < 1e-3
 
 
 def test_non_finite_values():
@@ -221,3 +231,32 @@ def test_best_fun_defaults_to_fun_for_monotone_solvers():
     seen = []
     piazzi.lbfgs(rosen, torch.tensor([-1.2, 1.0], dtype=F64), max_iter=5, callback=seen.append)
     assert seen and all(torch.equal(i.best_fun, i.fun) for i in seen)
+
+
+class Scripted(torch.optim.Optimizer):
+    """Moves the parameter through a fixed list of points, one per step."""
+
+    def __init__(self, params, points):
+        super().__init__(params, {})
+        self.points = iter(points)
+
+    def step(self, closure=None):
+        loss = closure() if closure is not None else None
+        with torch.no_grad():
+            self.param_groups[0]["params"][0].copy_(torch.tensor(next(self.points), dtype=F64))
+        return loss
+
+
+def test_converged_is_not_reported_away_from_the_tested_point():
+    """A step test judged at the last iterate vouches for the best point only if it is within step_tol (#63)."""
+    x0 = torch.tensor([5.0], dtype=F64)
+
+    def run(points):
+        return piazzi.minimize(
+            lambda x: (x**2).sum(), x0, Scripted, options={"points": points, "max_iter": 10, "step_tol": 1e-3}
+        )
+
+    far = run([[0.0], [4.0], [4.0005]])  # best (0) is far from the last iterate, whose step is tiny
+    assert far.x.item() == 0.0 and not far.converged and "not the best point evaluated" in far.message
+    near = run([[1.0], [1.0004], [1.0007]])  # the best point is within step_tol of the last iterate
+    assert near.x.item() == 1.0 and near.converged and near.message == "step below step_tol"
