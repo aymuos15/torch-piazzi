@@ -16,6 +16,7 @@ import contextlib
 import io
 import json
 import math
+import os
 import re
 import time
 import urllib.request
@@ -29,7 +30,7 @@ import piazzi
 
 ROOT = Path(__file__).resolve().parent.parent
 NOTEBOOK = ROOT / "notebooks" / "nist_strd.ipynb"
-DATA = ROOT / "notebooks" / "nist"  # the notebook's cache of the NIST files, ignored by git
+DATA = ROOT / "data" / "downloads" / "nist"  # the notebook's cache of the NIST files, ignored by git
 BASELINE = Path(__file__).with_name("nist_baseline.json")
 TAGS = ("nist-definitions", "nist-loader", "nist-scoring", "nist-solvers")
 
@@ -45,6 +46,7 @@ class Benchmark:
             raise RuntimeError(f"{NOTEBOOK.name} has no cell tagged {missing}")
         self.namespace = {
             "math": math,
+            "os": os,
             "re": re,
             "time": time,
             "urllib": urllib,
