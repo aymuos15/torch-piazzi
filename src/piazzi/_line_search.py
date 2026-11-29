@@ -63,19 +63,23 @@ def cubic_interp(
 ) -> float:
     """Cubic minimiser of the Hermite interpolant through ``(t0, f0, g0)`` and ``(t1, f1, g1)``.
 
-    Clamped to ``[lo, hi]``.  When the discriminant is negative (complex root) the midpoint
-    is returned.  Ported from ``torch/optim/lbfgs.py::_cubic_interpolate``, which itself is
-    ported from ``torch/optim/lswolfe.lua`` (BSD-3-Clause).
+    Clamped to ``[lo, hi]``.  When the discriminant is negative (complex root), or the minimiser is
+    undefined (a zero denominator, as for a piecewise-linear function whose slopes agree, or a
+    NaN result) the midpoint is returned.  Ported from ``torch/optim/lbfgs.py::_cubic_interpolate``,
+    which itself is ported from ``torch/optim/lswolfe.lua`` (BSD-3-Clause).
     """
     d1 = g0 + g1 - 3.0 * (f0 - f1) / (t0 - t1)
     d2sq = d1 * d1 - g0 * g1
     if d2sq >= 0.0:
         d2 = math.sqrt(d2sq)
         if t0 <= t1:
-            t_min = t1 - (t1 - t0) * (g1 + d2 - d1) / (g1 - g0 + 2.0 * d2)
+            num, den, base, width = g1 + d2 - d1, g1 - g0 + 2.0 * d2, t1, t1 - t0
         else:
-            t_min = t0 - (t0 - t1) * (g0 + d2 - d1) / (g0 - g1 + 2.0 * d2)
+            num, den, base, width = g0 + d2 - d1, g0 - g1 + 2.0 * d2, t0, t0 - t1
+        t_min = base - width * num / den if den != 0.0 else math.nan
     else:
+        t_min = math.nan
+    if math.isnan(t_min):  # an infinite one is still clamped to the nearer end
         t_min = (lo + hi) / 2.0
     return min(max(t_min, lo), hi)
 

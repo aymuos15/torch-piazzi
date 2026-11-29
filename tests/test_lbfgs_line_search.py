@@ -327,3 +327,24 @@ def test_tiny_parameters_are_judged_at_their_own_scale(line_search, dtype):
     )
     assert res.converged, res.message
     assert res.n_iter > 1 and res.fun.item() < fun(x0).item()
+
+
+# A non-smooth objective: the strong Wolfe search used to raise ZeroDivisionError (#70)
+
+
+def test_cubic_interp_falls_back_to_the_midpoint_when_the_minimiser_is_undefined():
+    from piazzi._line_search import cubic_interp
+
+    # Equal slopes on a straight line: the denominator of the minimiser is exactly zero.
+    assert cubic_interp(0.0, 1.0, -1.0, 1.0, 0.0, -1.0, 0.0, 4.0) == 2.0
+    assert cubic_interp(1.0, 0.0, -1.0, 0.0, 1.0, -1.0, 0.0, 4.0) == 2.0  # and with the points reversed
+    assert cubic_interp(0.0, 1.0, -1.0, 1.0, math.nan, -1.0, 0.0, 4.0) == 2.0  # a non-finite value
+
+
+@pytest.mark.parametrize("solver", ["lbfgs", "bfgs"])
+@pytest.mark.parametrize("line_search", ["armijo", "strong_wolfe", "hager_zhang"])
+def test_a_piecewise_linear_objective_ends_the_run_instead_of_raising(solver, line_search):
+    x0 = torch.tensor([1.0, 0.7], dtype=torch.float64)
+    start = x0.abs().sum().item()
+    res = getattr(piazzi, solver)(lambda x: x.abs().sum(), x0, line_search=line_search, max_iter=100)
+    assert math.isfinite(res.fun.item()) and res.fun.item() < start
