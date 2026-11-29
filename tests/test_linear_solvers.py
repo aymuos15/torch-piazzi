@@ -45,6 +45,26 @@ def test_diagonal_and_matvec_sparse(layout):
     torch.testing.assert_close(matvec(Hs, v), H @ v)
 
 
+@CSR_BETA
+@pytest.mark.parametrize("layout", ["coo", "csr", "csc"])
+def test_diagonal_reads_each_layout(layout):
+    H = spd(40, 3)
+    H[5] = 0  # an empty row: its diagonal entry is zero
+    H[:, 5] = 0
+    Hs = {"coo": H.to_sparse_coo, "csr": H.to_sparse_csr, "csc": H.to_sparse_csc}[layout]()
+    torch.testing.assert_close(diagonal(Hs), H.diagonal())
+
+
+def test_diagonal_sums_the_duplicates_of_an_uncoalesced_coo_without_coalescing():
+    indices = torch.tensor([[0, 1, 1, 0, 1], [0, 1, 1, 1, 0]])
+    H = torch.sparse_coo_tensor(
+        indices, torch.tensor([1.0, 2.0, 3.0, 9.0, 9.0], dtype=D), (2, 2), check_invariants=True
+    )
+    assert not H.is_coalesced()
+    torch.testing.assert_close(diagonal(H), torch.tensor([1.0, 5.0], dtype=D))
+    assert not H.is_coalesced()  # diagonal did not coalesce (and so sort and copy) the caller's matrix
+
+
 @NEEDS_CG
 @CSR_BETA
 @pytest.mark.parametrize("preconditioner", ["jacobi", None, "block"])
@@ -169,3 +189,14 @@ def test_cg_solver_without_the_extra_says_how_to_install_it(monkeypatch):
     monkeypatch.setitem(sys.modules, "torchsparsegradutils.utils", None)
     with pytest.raises(ImportError, match=r"piazzi\[sparse\]"):
         piazzi.cg_solver()
+
+
+def test_all_finite_looks_at_the_stored_values_of_an_uncoalesced_coo():
+    from piazzi._sparse import all_finite
+
+    indices = torch.tensor([[0, 1, 1], [0, 1, 1]])
+    for value, finite in [(2.0, True), (float("nan"), False), (float("inf"), False)]:
+        H = torch.sparse_coo_tensor(indices, torch.tensor([1.0, 3.0, value], dtype=D), (2, 2), check_invariants=True)
+        assert not H.is_coalesced()
+        assert all_finite(H) is finite
+        assert not H.is_coalesced()  # and nothing was sorted or copied to find out
