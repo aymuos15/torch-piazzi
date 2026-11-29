@@ -37,6 +37,9 @@ myst_heading_anchors = 3
 # The notebooks are committed with their outputs and executed by CI (scripts/execute_notebooks.py),
 # so the docs render the stored outputs rather than running them again.
 nb_execution_mode = "off"
+# Markdown outputs (tables shown with IPython.display.Markdown) are parsed as MyST, like the pages, rather than
+# plain CommonMark, which has no tables or math.
+nb_render_markdown_format = "myst"
 
 
 def _copy_notebooks() -> None:
@@ -103,6 +106,7 @@ _GITHUB_MARK = (
 html_theme = "furo"
 html_title = f"piazzi {release}"
 html_static_path = ["_static"]
+html_css_files = ["tables.css"]  # alternating rows in tables, including notebook outputs
 # api.html redirects old links (the API reference moved to api/).
 html_extra_path = ["_extra"]
 html_theme_options = {

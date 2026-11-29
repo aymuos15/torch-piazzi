@@ -15,6 +15,7 @@ from ._losses import LOSSES, robust_cost
 from ._manifolds import SE3, SO3, Euclidean, Manifold, Product, Subset, se3_exp, se3_log, so3_exp, so3_hat, so3_log
 from ._minimize import MINIMIZE_METHODS, minimize
 from ._progress import print_progress
+from ._separable import correlation_residual, varpro_residual
 from ._trf import trf
 
 try:
@@ -40,6 +41,7 @@ __all__ = [
     "Product",
     "Subset",
     "cg_solver",
+    "correlation_residual",
     "dense_solver",
     "dogleg",
     "finite_difference",
@@ -57,4 +59,5 @@ __all__ = [
     "so3_hat",
     "so3_log",
     "trf",
+    "varpro_residual",
 ]

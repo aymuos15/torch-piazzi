@@ -18,6 +18,20 @@ from ._trf import trf
 __all__ = ["least_squares", "least_squares_system"]
 
 
+def _residuals(out, has_aux: bool) -> torch.Tensor:
+    """The residual tensor of ``fun``'s output, with a clear error for a forgotten ``has_aux``."""
+    if has_aux:
+        if not isinstance(out, (tuple, list)) or len(out) != 2:
+            raise ValueError("with has_aux=True the residual function must return (residuals, aux)")
+        out = out[0]
+    elif not isinstance(out, torch.Tensor):
+        raise TypeError(
+            f"the residual function returned a {type(out).__name__}, not a tensor; if it returns "
+            "(residuals, aux), as piazzi.varpro_residual does, pass has_aux=True"
+        )
+    return out
+
+
 def least_squares_system(
     residual_fun: Callable,
     has_aux: bool = False,
@@ -93,13 +107,14 @@ def least_squares_system(
 
         def flat(xf) -> tuple[torch.Tensor, tuple[Any, ...]]:
             out = residual_fun(xf.reshape(shape))
+            r = _residuals(out, has_aux)
             if has_aux:
-                r, aux = out
+                aux = out[1]
                 leaves, static["spec"] = pytree.tree_flatten(aux)
                 static["leaves"] = leaves
                 tensors = [leaf for leaf in leaves if isinstance(leaf, torch.Tensor)]
                 return r.reshape(-1), (r.reshape(-1), tensors)
-            return out.reshape(-1), (out.reshape(-1),)
+            return r.reshape(-1), (r.reshape(-1),)
 
         def rebuild(tensors):
             it = iter(tensors)
@@ -211,8 +226,7 @@ def least_squares(
     system = least_squares_system(fun, has_aux, loss=loss, f_scale=f_scale, curvature=curvature, manifold=manifold)
 
     def value_fun(x):
-        out = fun(x)
-        return robust_cost((out[0] if has_aux else out).reshape(-1), loss, f_scale)
+        return robust_cost(_residuals(fun(x), has_aux).reshape(-1), loss, f_scale)
 
     kwargs.setdefault("value_fun", value_fun)
     if method == "trf":

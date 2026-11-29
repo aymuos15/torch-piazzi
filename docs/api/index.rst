@@ -38,6 +38,18 @@ build the normal equations yourself.
    lbfgs
    least_squares_system
 
+:doc:`Separable problems <separable>`
+-------------------------------------------
+
+Residuals with the linear parameters eliminated, to call inside the residual function given
+to :func:`least_squares`.
+
+.. autosummary::
+   :nosignatures:
+
+   varpro_residual
+   correlation_residual
+
 :doc:`Results and callbacks <results>`
 --------------------------------------
 
@@ -131,6 +143,7 @@ Requires the ``piazzi[torchmin]`` extra.
 
    interfaces
    methods
+   separable
    results
    losses
    manifolds

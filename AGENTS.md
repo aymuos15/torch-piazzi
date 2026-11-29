@@ -74,6 +74,7 @@ The docs build is nitpicky with warnings as errors, so a reference or type name 
 - Commit notebooks executed, with their outputs, and without stderr output. Re-execute them (`uv run jupyter nbconvert --to notebook --execute --inplace notebooks/<name>.ipynb`) whenever the library change affects their output.
 - Numbers quoted in the prose (iterations, evaluations, costs, errors) must match the outputs. Check them after re-executing.
 - Data a notebook downloads is cached next to it and ignored by git.
+- Show tabular results as tables, not as columns aligned with `print`: build a Markdown table and show it with `IPython.display.display(IPython.display.Markdown(...))`, which renders in Jupyter, Colab, GitHub and the docs, and needs no extra dependency. The same applies to tables in the Markdown docs and the README. Name each column (with its units, or the `OptimizeResult` field it shows), right-align numbers, and keep cells short: when a cell would hold a long value (a point, a message), give it a short label and list the labels in a second table or the prose. Leave styling to the viewer: Markdown cannot carry it, and `docs/_static/tables.css` adds alternating rows to the docs' tables (furo draws the column separators). Output that is shown as it appears in a terminal, such as `print_progress`, stays a text block.
 
 ## Git and pull requests
 
