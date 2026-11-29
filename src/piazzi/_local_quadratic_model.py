@@ -9,7 +9,7 @@ import torch
 
 from ._common import detach_tree, transfer
 from ._linear_solvers import LinearSolver, cg_solver, dense_solver
-from ._sparse import all_finite, diagonal, is_sparse, matvec
+from ._sparse import all_finite, column_sq_norms, diagonal, is_sparse, matvec
 
 __all__ = ["LocalQuadraticModel"]
 
@@ -44,7 +44,7 @@ class LocalQuadraticModel:
         g (Tensor): the gradient, of shape ``(n,)``.
         H (Tensor): the curvature model, of shape ``(n, n)``, dense or sparse (COO, CSR or CSC). For a
             model made by :meth:`from_jacobian`, ``J^T J``, formed the first time it is read.
-        J (Tensor): the Jacobian, of shape ``(m, n)``, or ``None`` for a model that has only ``H``.
+        J (Tensor): the Jacobian, of shape ``(m, n)``, dense or sparse, or ``None`` for a model that has only ``H``.
         r (Tensor): the residuals, of shape ``(m,)``, or ``None`` for a model that has only ``H``.
         aux (Any): the auxiliary output at the point (any tree of tensors), or ``None``.
 
@@ -64,7 +64,12 @@ class LocalQuadraticModel:
     def H(self) -> torch.Tensor:
         if self._H is None:
             assert self.J is not None  # a model without H has a Jacobian
-            self._H = self.J.T @ self.J
+            if is_sparse(self.J):
+                # sparse @ sparse: COO only (CSR is not implemented on the CPU), and no transpose of a CSR tensor
+                J = self.J if self.J.layout == torch.sparse_coo else self.J.to_sparse_coo()
+                self._H = J.T @ J
+            else:
+                self._H = self.J.T @ self.J
         return self._H
 
     @classmethod
@@ -81,17 +86,19 @@ class LocalQuadraticModel:
         Args:
             loss (Tensor): the loss, a scalar tensor.
             r (Tensor): the residuals, of shape ``(m,)`` (or any shape with ``m`` entries).
-            J (Tensor): the Jacobian of the residuals, of shape ``(m, n)``. It must be dense.
+            J (Tensor): the Jacobian of the residuals, of shape ``(m, n)``, dense or sparse (COO, CSR or CSC).
+                A sparse ``J`` gives a sparse ``H``; only a solver that works on ``J`` through products
+                (:func:`piazzi.lsmr_solver`) never forms it.
             aux (Any, optional): an auxiliary output (any tree of tensors). Default: ``None``
 
         Returns:
             LocalQuadraticModel: the model, with capabilities ``"J"`` and ``"H"``.
         """
-        if is_sparse(J):
-            raise ValueError("from_jacobian needs a dense J; pass the normal equations of a sparse J to from_normal")
+        if is_sparse(J) and J.layout not in (torch.sparse_coo, torch.sparse_csr, torch.sparse_csc):
+            raise ValueError(f"from_jacobian needs a dense, COO, CSR or CSC J, got {J.layout}")
         r = r.detach().reshape(-1)
         J = J.detach()
-        model = cls(loss.detach(), J.T @ r, None, detach_tree(aux))
+        model = cls(loss.detach(), torch.adjoint(J).matmul(r), None, detach_tree(aux))
         model.J, model.r = J, r
         return model
 
@@ -170,7 +177,7 @@ class LocalQuadraticModel:
         """
         if self._H is None:
             assert self.J is not None
-            return (self.J * self.J).sum(dim=0)
+            return column_sq_norms(self.J)
         return diagonal(self._H)
 
     def matvec(self, v: torch.Tensor) -> torch.Tensor:
@@ -180,7 +187,7 @@ class LocalQuadraticModel:
         """
         if self._H is None:
             assert self.J is not None
-            return self.J.T @ (self.J @ v)
+            return torch.adjoint(self.J).matmul(self.J.matmul(v))
         return matvec(self._H, v)
 
     @property
@@ -190,8 +197,14 @@ class LocalQuadraticModel:
 
     @property
     def capabilities(self) -> frozenset[str]:
-        """What this model gives a linear solver, as a set, always ``"H"`` and also ``"J"`` for a Jacobian model."""
-        return frozenset({"H"}) if self.J is None else frozenset({"H", "J"})
+        """What this model gives a linear solver, as a set.
+
+        Always ``"H"`` (the curvature matrix, formed if need be). A Jacobian model also gives ``"J"`` (products with
+        the Jacobian and its transpose), and ``"J_dense"`` when the Jacobian is a dense matrix.
+        """
+        if self.J is None:
+            return frozenset({"H"})
+        return frozenset({"H", "J"} if is_sparse(self.J) else {"H", "J", "J_dense"})
 
     def _solve(self, damping: torch.Tensor, linear_solver: LinearSolver | None = None) -> torch.Tensor:
         """The step ``d`` that solves ``(H + diag(damping)) d = -g``.

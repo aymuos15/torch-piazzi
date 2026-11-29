@@ -4,39 +4,56 @@ from __future__ import annotations
 
 import torch
 
-__all__ = ["all_finite", "diagonal", "is_sparse", "matvec"]
+__all__ = ["all_finite", "column_sq_norms", "diagonal", "entries", "is_sparse", "matvec"]
 
 
 def is_sparse(H: torch.Tensor) -> bool:
     return H.layout != torch.strided
 
 
+def entries(A: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The stored entries ``(rows, cols, values)`` of a sparse (COO, CSR or CSC) matrix, as they are stored.
+
+    A COO tensor is not coalesced (a sort and a copy), so its duplicates are not summed, and a compressed one is
+    not converted to COO: only its compressed indices (the rows of CSR, the columns of CSC) are expanded. Any
+    other layout is converted to COO first.
+    """
+    if A.layout == torch.sparse_coo:
+        rows, cols = A._indices()
+        return rows, cols, A._values()
+    if A.layout == torch.sparse_csr:
+        ptr, stored, size = A.crow_indices(), A.col_indices(), A.shape[0]
+    elif A.layout == torch.sparse_csc:
+        ptr, stored, size = A.ccol_indices(), A.row_indices(), A.shape[1]
+    else:  # an exotic layout (block formats, say): the generic conversion to COO
+        return entries(A.to_sparse_coo())
+    expanded = torch.repeat_interleave(torch.arange(size, device=A.device), ptr[1:] - ptr[:-1])
+    stored = stored.long()  # CSR and CSC may store int32 indices; index_add_ and comparisons want int64
+    return (expanded, stored, A.values()) if A.layout == torch.sparse_csr else (stored, expanded, A.values())
+
+
 def diagonal(H: torch.Tensor) -> torch.Tensor:
     """Diagonal of a dense or sparse (COO, CSR or CSC) square matrix.
 
-    The entries are read as stored: a COO tensor is not coalesced (a sort and a copy) and a compressed one is
-    not converted to COO, only its compressed indices (the rows of CSR, the columns of CSC) are expanded.
-    Any other layout is converted to COO first. ``index_add_`` sums the duplicates of an uncoalesced COO
-    tensor, as ``H @ v`` does.
+    The entries are read as stored (see :func:`entries`); ``index_add_`` sums the duplicates of an uncoalesced
+    COO tensor, as ``H @ v`` does.
     """
     if not is_sparse(H):
         return H.diagonal()
-    if H.layout == torch.sparse_coo:
-        rows, cols = H._indices()  # as stored, without coalescing
-        values = H._values()
-    elif H.layout in (torch.sparse_csr, torch.sparse_csc):
-        if H.layout == torch.sparse_csr:
-            ptr, stored = H.crow_indices(), H.col_indices()
-        else:
-            ptr, stored = H.ccol_indices(), H.row_indices()
-        values = H.values()
-        expanded = torch.repeat_interleave(torch.arange(H.shape[0], device=H.device), ptr[1:] - ptr[:-1])
-        rows, cols = (expanded, stored) if H.layout == torch.sparse_csr else (stored, expanded)
-    else:  # an exotic layout (block formats, say): the generic conversion to COO
-        return diagonal(H.to_sparse_coo())
+    rows, cols, values = entries(H)
     on_diag = rows == cols
     out = torch.zeros(H.shape[0], dtype=H.dtype, device=H.device)
     return out.index_add_(0, rows[on_diag], values[on_diag])
+
+
+def column_sq_norms(A: torch.Tensor) -> torch.Tensor:
+    """The squared 2-norm of every column of a dense or sparse (COO, CSR or CSC) matrix, shape ``(n,)``."""
+    if not is_sparse(A):
+        return (A * A).sum(dim=0)
+    if A.layout == torch.sparse_coo and not A.is_coalesced():
+        A = A.coalesce()  # the square of a sum is not the sum of the squares of duplicates
+    _, cols, values = entries(A)
+    return torch.zeros(A.shape[1], dtype=A.dtype, device=A.device).index_add_(0, cols, values * values)
 
 
 def matvec(H: torch.Tensor, v: torch.Tensor) -> torch.Tensor:

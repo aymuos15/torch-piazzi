@@ -22,7 +22,7 @@ from ._sparse import diagonal, is_sparse, matvec
 if TYPE_CHECKING:
     from ._local_quadratic_model import LocalQuadraticModel
 
-__all__ = ["LinearSolver", "cg_solver", "dense_solver", "qr_solver"]
+__all__ = ["LinearSolver", "cg_solver", "dense_solver", "lsmr_solver", "qr_solver"]
 
 #: Signature of a linear solver for :func:`piazzi.gauss_newton`: ``solver(model, damping) -> d``
 #: solves ``(H + diag(damping)) d = -g`` for the :class:`~piazzi.LocalQuadraticModel` ``model``
@@ -74,7 +74,7 @@ def qr_solver() -> LinearSolver:
 class _QRSolver:
     """The solver of :func:`qr_solver`: a callable that says in ``requires`` what it needs from the model."""
 
-    requires = frozenset({"J"})
+    requires = frozenset({"J", "J_dense"})
 
     def __call__(self, model: LocalQuadraticModel, damping: torch.Tensor) -> torch.Tensor:
         J, r = model.J, model.r
@@ -182,11 +182,101 @@ def cg_solver(
     return solve
 
 
+def lsmr_solver(atol: float = 1e-10, btol: float = 1e-10, conlim: float = 0.0, max_iter: int = 500) -> LinearSolver:
+    """Make a solver that runs LSMR on the Jacobian, which is only used through products.
+
+    LSMR (Fong and Saunders) minimises ``||J d + r||^2 + sum(damping * d^2)`` iteratively, from products with ``J``
+    and ``J^T`` alone: ``J^T J`` is never formed, so the condition number is not squared, as with
+    :func:`piazzi.qr_solver`. Nothing is factorised and ``J`` is not copied (QR makes one temporary copy and costs
+    ``O(m n^2)``), so it suits a large ``J``, sparse (COO, CSR or CSC) or dense. Which of the two is faster on a dense
+    ``J`` depends on ``n`` and on the conditioning of the damped problem, since LSMR needs more iterations the worse
+    it is: for ``m = 30000`` and ``n = 1500``, one step takes 0.4 s with LSMR and 2.5 s with QR when ``J`` is well
+    conditioned, but QR is 7 to 50 times faster when ``cond(J)`` is 1e2 to 1e3, and about 10 times faster at
+    ``n = 40``, where QR is cheap (all on a CPU in float64, for a step with damping 1e-4 to 1e-2).
+    It needs a model that has the Jacobian (:meth:`piazzi.LocalQuadraticModel.from_jacobian`); a model with only
+    ``H`` makes the solve raise a :class:`ValueError`. It uses LSMR from `torchsparsegradutils`_, which needs the
+    optional dependency (``pip install "piazzi[sparse]"``).
+
+    Uniform damping (``damping="identity"``) is LSMR's own ``damp``. Otherwise the columns of ``J`` are scaled by
+    ``1 / sqrt(damping)`` (with no copy of ``J``), which makes the damping uniform. The step is inexact, as with
+    :func:`piazzi.cg_solver`: a Gauss-Newton or Levenberg-Marquardt step is checked by the line search or the gain
+    ratio. Every solve starts from zero, since each damping value is a different problem.
+
+    The tolerances are tight by default because the accuracy of the step is the accuracy of the fit: on the NIST
+    benchmark, ``1e-10`` solves exactly the runs that the normal equations solve (52 and 45 of 54 for ``lm`` and
+    ``gn``), where LSMR's usual ``1e-6`` loses digits on the ill-conditioned problems and solves 35 and 29. Loosen
+    them for a large problem whose fit does not need that, as for :func:`piazzi.cg_solver`.
+
+    Args:
+        atol (float, optional): LSMR's ``atol``, for a problem whose residual is nearly zero.
+            Default: ``1e-10``
+        btol (float, optional): LSMR's ``btol``, the relative tolerance on the residual. Default: ``1e-10``
+        conlim (float, optional): stop when the estimated condition number of the damped matrix exceeds this; ``0``
+            switches the test off, since the damping already regularises. Default: ``0.0``
+        max_iter (int, optional): maximum number of LSMR iterations per solve, as for :func:`piazzi.cg_solver`. In
+            exact arithmetic ``n`` would do, but with rounding an ill-conditioned problem needs a few hundred
+            more (``n`` iterations leave a step 90 % off on a ``J`` of condition number 1e3). Default: ``500``
+
+    Returns:
+        LinearSolver: ``solver(model, damping) -> d``, for the ``linear_solver`` argument of
+        :func:`piazzi.gauss_newton`, also selected by ``linear_solver="lsmr"`` (with these defaults).
+
+    .. _torchsparsegradutils: https://github.com/cai4cai/torchsparsegradutils
+    """
+    if not (atol >= 0 and btol >= 0 and conlim >= 0):
+        raise ValueError(f"atol, btol and conlim must be non-negative, got {atol!r}, {btol!r} and {conlim!r}")
+    if max_iter < 1:
+        raise ValueError(f"max_iter must be at least 1, got {max_iter!r}")
+    try:
+        from torchsparsegradutils.utils import lsmr
+    except ImportError as err:
+        raise ImportError(
+            'lsmr_solver needs torchsparsegradutils: pip install "piazzi[sparse]", '
+            "or pass another linear_solver (for example piazzi.qr_solver)"
+        ) from err
+    return _LSMRSolver(lsmr, atol, btol, conlim, max_iter)
+
+
+class _LSMRSolver:
+    """The solver of :func:`lsmr_solver`: a callable that says in ``requires`` what it needs from the model."""
+
+    requires = frozenset({"J"})
+
+    def __init__(self, lsmr: Callable, atol: float, btol: float, conlim: float, max_iter: int):
+        self.lsmr, self.atol, self.btol, self.conlim, self.max_iter = lsmr, atol, btol, conlim, max_iter
+
+    def __call__(self, model: LocalQuadraticModel, damping: torch.Tensor) -> torch.Tensor:
+        J, r = model.J, model.r
+        assert J is not None and r is not None  # the model has the "J" capability: `requires` says so
+        n = J.shape[1]
+        if bool((damping == damping[0]).all()):  # uniform damping: LSMR's own `damp`, and it takes J as it is
+            scale = None
+            damp = float(damping[0].sqrt())
+            A, Armat = J, None
+        else:  # d = y / scale makes the damping of y uniform; J is not copied, only its products are scaled
+            scale = damping.clamp(min=torch.finfo(damping.dtype).tiny).sqrt()
+            damp = 1.0
+            Jt = torch.adjoint(J)  # what lsmr itself does for a tensor: it also works for a CSR matrix
+            A, Armat = (lambda v: J.matmul(v / scale)), (lambda u: Jt.matmul(u) / scale)
+        y, _ = self.lsmr(
+            A,
+            -r,
+            Armat=Armat,
+            n=n,
+            damp=damp,
+            atol=self.atol,
+            btol=self.btol,
+            conlim=self.conlim,
+            maxiter=self.max_iter,
+        )
+        return y if scale is None else y / scale
+
+
 def resolve_linear_solver(linear_solver: LinearSolver | str | None) -> LinearSolver | None:
-    """A solver given by name (``"dense"``, ``"cg"``, ``"qr"``) as a callable; a callable or ``None`` as it is."""
+    """A solver given by name (``"dense"``, ``"cg"``, ``"qr"`` or ``"lsmr"``) as a callable; others as they are."""
     if linear_solver is None or callable(linear_solver):
         return linear_solver
-    named = {"dense": lambda: dense_solver, "cg": cg_solver, "qr": qr_solver}
+    named = {"dense": lambda: dense_solver, "cg": cg_solver, "qr": qr_solver, "lsmr": lsmr_solver}
     if linear_solver not in named:
         raise ValueError(f"linear_solver must be a callable, None or one of {sorted(named)}, got {linear_solver!r}")
     return named[linear_solver]()

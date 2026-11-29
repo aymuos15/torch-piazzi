@@ -23,7 +23,7 @@ def jacobian_model(J, r):
 def test_from_jacobian_gives_the_gradient_and_forms_h_only_when_asked():
     J, r = random_problem(30, 4)
     model = jacobian_model(J, r)
-    assert model.capabilities == {"H", "J"}
+    assert model.capabilities == {"H", "J", "J_dense"}
     assert torch.allclose(model.g, J.T @ r)
     # diag, matvec and the finiteness check do not form H = J^T J ...
     v = torch.arange(4, dtype=F64)
@@ -37,10 +37,10 @@ def test_from_jacobian_gives_the_gradient_and_forms_h_only_when_asked():
     assert torch.allclose(model.diag(), H.diagonal())
 
 
-def test_from_jacobian_rejects_a_sparse_jacobian():
+def test_from_jacobian_rejects_a_block_layout():
     J, r = random_problem(6, 3)
-    with pytest.raises(ValueError, match="dense J"):
-        LocalQuadraticModel.from_jacobian(torch.tensor(0.0), r, J.to_sparse_coo())
+    with pytest.raises(ValueError, match="dense, COO, CSR or CSC"):
+        LocalQuadraticModel.from_jacobian(torch.tensor(0.0), r, J.to_sparse_bsr((1, 1)))
 
 
 def test_as_normal_forms_h_and_lets_go_of_the_jacobian():
@@ -87,6 +87,16 @@ def test_the_factorisation_is_computed_once_per_model():
     for lam in (1.0, 10.0):  # rejected trials raise the damping: no new pass over J
         model._solve(torch.full((5,), lam, dtype=F64), solver)
         assert model._cache["qr"] is factor
+
+
+@pytest.mark.parametrize("layout", ["coo", "csr", "csc"])
+def test_qr_needs_a_dense_jacobian(layout):
+    J, r = random_problem(8, 3)
+    sparse = {"coo": J.to_sparse_coo, "csr": J.to_sparse_csr, "csc": J.to_sparse_csc}[layout]()
+    model = jacobian_model(sparse, r)
+    assert model.capabilities == {"H", "J"}
+    with pytest.raises(ValueError, match=r"needs.*J_dense"):
+        model._solve(torch.zeros(3, dtype=F64), piazzi.qr_solver())
 
 
 def test_qr_needs_the_jacobian():
