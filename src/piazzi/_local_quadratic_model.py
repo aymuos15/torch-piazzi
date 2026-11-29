@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from functools import cache
 from typing import Any
 
 import torch
 
 from ._common import detach_tree, transfer
+from ._linear_solvers import LinearSolver, cg_solver, dense_solver
+from ._sparse import all_finite, diagonal, is_sparse, matvec
 
 __all__ = ["LocalQuadraticModel"]
 
@@ -96,35 +99,44 @@ class LocalQuadraticModel:
         """Whether ``H`` has a sparse layout."""
         return is_sparse(self.H)
 
+    @property
+    def capabilities(self) -> frozenset[str]:
+        """The set of what this model gives a linear solver. It holds ``"H"``, the curvature matrix, dense or sparse."""
+        return frozenset({"H"})
 
-def all_finite(t: torch.Tensor) -> bool:
-    """Whether every entry of a dense tensor, or every stored value of a sparse one, is finite."""
-    values = t
-    if is_sparse(t):
-        values = t.coalesce().values() if t.layout == torch.sparse_coo else t.values()
-    return bool(torch.isfinite(values).all())
+    def solve(self, damping: torch.Tensor, linear_solver: LinearSolver | None = None) -> torch.Tensor:
+        """The step ``d`` that solves ``(H + diag(damping)) d = -g``.
+
+        The model chooses the algorithm unless ``linear_solver`` prescribes one: CG
+        (:func:`piazzi.cg_solver`) for a sparse ``H``, :func:`piazzi.dense_solver` for a dense one. A
+        solver whose ``requires`` attribute (a set of :attr:`capabilities`) names something this
+        model cannot provide raises a :class:`ValueError` instead of running. The solve is never
+        differentiated, so a custom solver cannot record a graph.
+
+        Args:
+            damping (Tensor): diagonal damping of shape ``(n,)``, in the dtype and on the device of ``H``.
+            linear_solver (LinearSolver, optional): ``solver(model, damping) -> d``, see
+                :data:`piazzi.LinearSolver`. Default: ``None``, the model's own choice.
+
+        Returns:
+            Tensor: the step, of shape ``(n,)``.
+        """
+        solver = linear_solver if linear_solver is not None else _default_solver(self.is_sparse)
+        missing = frozenset(getattr(solver, "requires", ())) - self.capabilities
+        if missing:
+            raise ValueError(
+                f"the linear solver needs {sorted(missing)}, which this model does not provide "
+                f"(it provides {sorted(self.capabilities)})"
+            )
+        with torch.no_grad():
+            return solver(self, damping)
+
+
+@cache
+def _default_solver(sparse: bool) -> LinearSolver:
+    return cg_solver() if sparse else dense_solver
 
 
 def system_loss(out: Any) -> torch.Tensor:
     """The loss of what a ``system`` returned (a model, or a tuple whose first element is the loss)."""
     return out.loss if isinstance(out, LocalQuadraticModel) else out[0]
-
-
-def is_sparse(H: torch.Tensor) -> bool:
-    return H.layout != torch.strided
-
-
-def diagonal(H: torch.Tensor) -> torch.Tensor:
-    """Diagonal of a dense or sparse (COO/CSR) square matrix."""
-    if not is_sparse(H):
-        return H.diagonal()
-    coo = (H if H.layout == torch.sparse_coo else H.to_sparse_coo()).coalesce()
-    rows, cols = coo.indices()
-    on_diag = rows == cols
-    out = torch.zeros(H.shape[0], dtype=H.dtype, device=H.device)
-    return out.index_add_(0, rows[on_diag], coo.values()[on_diag])
-
-
-def matvec(H: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    """``H @ v`` for a dense or sparse ``H`` and a vector ``v``."""
-    return (H @ v[:, None])[:, 0] if is_sparse(H) else H @ v

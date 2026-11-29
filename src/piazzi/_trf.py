@@ -33,9 +33,10 @@ from ._common import (
     unmoved,
 )
 from ._dogleg import _Subspace
-from ._linear_solvers import LinearSolver, default_solver
-from ._local_quadratic_model import LocalQuadraticModel, all_finite, diagonal, is_sparse, matvec, system_loss
+from ._linear_solvers import LinearSolver
+from ._local_quadratic_model import LocalQuadraticModel, system_loss
 from ._progress import with_progress
+from ._sparse import all_finite, diagonal, is_sparse, matvec
 
 __all__ = ["trf"]
 
@@ -384,19 +385,12 @@ def trf(
     def below_noise(pred, f_new, f_val):
         return pred <= noise(f_val) and math.isfinite(f_new) and f_new <= f_val + noise(f_val)
 
-    solvers = {}
+    def solve(mc, ridge):
+        return mc.solve(ridge, linear_solver)
 
-    def solve(Hc, gc, ridge):
-        # The model of the current point, on the solve device: f is the loss there.
-        model = LocalQuadraticModel(f, gc, Hc)
-        solver = linear_solver
-        if solver is None:
-            key = model.is_sparse
-            if key not in solvers:
-                solvers[key] = default_solver(model)
-            solver = solvers[key]
-        with torch.no_grad():
-            return solver(model, ridge)
+    def host_model(g_, H_):
+        """The model of the current point on the solve device, in the solve dtype: f is the loss there."""
+        return LocalQuadraticModel(f, host(g_), host(H_))
 
     def result(n_iter, converged, message):
         return OptimizeResult(
@@ -422,7 +416,8 @@ def trf(
     class Model:
         """One linearisation in the scaled ("hat") variables, shared by every trial from it."""
 
-        def __init__(self, Hc, gc, x_h, radius):
+        def __init__(self, mc, x_h, radius):
+            Hc, gc = mc.H, mc.g
             n = gc.numel()
             self.H, self.g = Hc, gc
             v, dv = _cl_scaling(x_h, gc, lb_h, ub_h)
@@ -459,7 +454,7 @@ def trf(
                 # not a descent direction: retry with a ridge that grows from 1e-10 of the curvature.
                 for extra in (0.0, *(unit * 10.0**k for k in range(-10, 1, 2))):
                     try:
-                        gn = solve(Hc, gc, (self.diag_h + reg + extra) / self.d**2)
+                        gn = solve(mc, (self.diag_h + reg + extra) / self.d**2)
                     except LINALG_ERROR:
                         continue
                     if all_finite(gn) and torch.dot(gc, gn).item() < 0:
@@ -558,7 +553,8 @@ def trf(
         return result(0, False, "objective is not finite at x0")
     if g.numel() == 0:
         return result(0, True, "no free parameters")
-    gc, Hc = host(g), host(H)
+    mc = host_model(g, H)
+    gc, Hc = mc.g, mc.H
     if tr_solver == "exact" and is_sparse(H):  # the layout is only known once the system has been evaluated
         raise ValueError("tr_solver='exact' needs a dense H; use tr_solver='subspace' for a sparse one")
     radius = initial_radius if initial_radius is not None else _default_radius(host(x), gc, Hc, lb_h, ub_h, damping)
@@ -573,7 +569,7 @@ def trf(
         if new_model:
             if not (all_finite(gc) and all_finite(Hc)):
                 return result(it, False, "gradient or curvature is not finite")
-            model, gn_unmoved, new_model = Model(Hc, gc, host(x), radius), None, False
+            model, gn_unmoved, new_model = Model(mc, host(x), radius), None, False
             if model.g_norm == 0:
                 return result(it, True, "gradient is zero")
             if gradient_small(gtol, model.g_norm):
@@ -624,7 +620,8 @@ def trf(
             )
             ftol_hit = function_change_small(ftol, f_val, fn)
             x, f, aux = x_new, f_new, aux_new
-            gc, Hc = host(g_new), host(H_new)
+            mc = host_model(g_new, H_new)
+            gc, Hc = mc.g, mc.H
             new_model, rejections = True, 0
             stop = notify(it, f_start, True)
             if converged:

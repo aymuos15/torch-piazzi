@@ -20,10 +20,11 @@ from ._common import (
     transfer,
     unmoved,
 )
-from ._linear_solvers import LinearSolver, default_solver
-from ._local_quadratic_model import LocalQuadraticModel, all_finite, diagonal, matvec, system_loss
+from ._linear_solvers import LinearSolver
+from ._local_quadratic_model import LocalQuadraticModel, system_loss
 from ._manifolds import Manifold
 from ._progress import with_progress
+from ._sparse import all_finite, diagonal, matvec
 
 __all__ = ["gauss_newton", "levenberg_marquardt"]
 
@@ -271,8 +272,6 @@ def gauss_newton(
         # of a minimiser (accepting it made the run repeat the same search until max_iter).
         return math.isfinite(fn) and (fn <= f_val + c1 * t * gtd or at_noise_floor(fn, f_val, d.abs().max().item()))
 
-    solvers = {}
-
     curvature_seen: list[torch.Tensor | None] = [None]  # largest diag(H) seen so far (marquardt)
 
     def damping_vector(Hc, lam, current=False):
@@ -304,30 +303,23 @@ def gauss_newton(
         """``d`` if it is a descent direction, else None: no estimate of the distance."""
         return d if torch.dot(gc, d).item() < 0 else None
 
-    def gauss_newton_step(Hc, gc):
+    def gauss_newton_step(mc):
         """The lightly ridged Gauss-Newton step, or None if it is not a descent direction."""
-        return descent_or_none(
-            gc,
-            solve(Hc, gc, check_ridge * (diagonal(Hc).mean().item() if damping == "identity" else 1.0), current=True),
-        )
+        ridge = check_ridge * (diagonal(mc.H).mean().item() if damping == "identity" else 1.0)
+        return descent_or_none(mc.g, solve(mc, ridge, current=True))
 
-    def gauss_newton_unmoved(Hc, gc, x):
+    def gauss_newton_unmoved(mc, x):
         """Whether the Gauss-Newton step from ``x`` leaves it unmoved."""
-        d = gauss_newton_step(Hc, gc)
+        d = gauss_newton_step(mc)
         return d is not None and unmoved(manifold, x, retract(manifold, x, transfer(d, x.device, x.dtype)))
 
-    def solve(Hc, gc, lam, current=False):
-        # The model of the current point, on the solve device: f is the loss there.
-        model = LocalQuadraticModel(f, gc, Hc)
-        solver = linear_solver
-        if solver is None:
-            key = model.is_sparse
-            if key not in solvers:
-                solvers[key] = default_solver(model)
-            solver = solvers[key]
-        with torch.no_grad():  # the step is never differentiated; keep custom solvers from recording a graph
-            d = solver(model, damping_vector(Hc, lam, current))
+    def solve(mc, lam, current=False):
+        d = mc.solve(damping_vector(mc.H, lam, current), linear_solver)
         return d * min(1.0, max_step / max(d.abs().max().item(), 1e-12))
+
+    def host_model(g_, H_):
+        """The model of the current point on the solve device, in the solve dtype: f is the loss there."""
+        return LocalQuadraticModel(f, host(g_), host(H_))
 
     def result(n_iter, converged, message):
         return OptimizeResult(
@@ -352,7 +344,8 @@ def gauss_newton(
         return result(0, False, "objective is not finite at x0")
     if g.numel() == 0:  # a manifold with no degrees of freedom (e.g. Subset with every entry fixed)
         return result(0, True, "no free parameters")
-    gc, Hc = host(g), host(H)
+    mc = host_model(g, H)
+    gc, Hc = mc.g, mc.H
     lam = tau * (diagonal(Hc).max().item() if damping == "identity" else 1.0)
     nu, rejections, have_sys = 2.0, 0, True
     # Levenberg-Marquardt state carried across rejected trials. It is set whenever rejections == 0,
@@ -369,7 +362,7 @@ def gauss_newton(
         if gradient_small(gtol, g_max):
             return result(it, True, "gradient below gtol")
         if method == "gn":
-            d = solve(Hc, gc, gn_ridge * (diagonal(Hc).mean().item() if damping == "identity" else 1.0))
+            d = solve(mc, gn_ridge * (diagonal(Hc).mean().item() if damping == "identity" else 1.0))
             gtd = torch.dot(gc, d).item()
             newton = gtd < 0
             if not newton:  # an indefinite H or an inexact custom solver: fall back to steepest descent
@@ -409,11 +402,12 @@ def gauss_newton(
             # large gn_ridge damps the step itself: then the lightly ridged one is judged instead.
             step_vec = d
             if short(d, x) and newton and not gn_step_is_distance:
-                step_vec = gauss_newton_step(Hc, gc)
+                step_vec = gauss_newton_step(mc)
             small_step = step_vec is not None and short(step_vec, x)
             ftol_hit = function_change_small(ftol, f_val, f_new.item())
             x, f, aux = x_new, f_new, aux_new
-            gc, Hc = host(g_new), host(H_new)
+            mc = host_model(g_new, H_new)
+            gc, Hc = mc.g, mc.H
             stop = notify(it, f_start, True)
             if small_step:
                 return result(it + 1, True, "step below step_tol")
@@ -423,7 +417,7 @@ def gauss_newton(
                 return result(it + 1, False, "stopped by callback")
             continue
         # Levenberg-Marquardt.
-        d = solve(Hc, gc, lam)
+        d = solve(mc, lam)
         # With light damping (at most 1e-3 of the curvature on every coordinate), the damped step
         # is already the Gauss-Newton step to within 0.1 %: no separate Gauss-Newton solve needed.
         lightly_damped = bool((damping_vector(Hc, lam) <= 1e-3 * diagonal(Hc).abs()).all())
@@ -465,11 +459,12 @@ def gauss_newton(
                 # Gauss-Newton step from the same point (one extra solve, no evaluation, unless
                 # the damping is light) is what estimates the distance to the minimiser. Without
                 # a Gauss-Newton descent step there is no such estimate, and no convergence.
-                d_gn = descent_or_none(gc, d) if lightly_damped else gauss_newton_step(Hc, gc)
+                d_gn = descent_or_none(gc, d) if lightly_damped else gauss_newton_step(mc)
                 converged = d_gn is not None and short(d_gn, x)
             ftol_hit = function_change_small(ftol, f_val, fn)
             x, f, aux = x_new, f_new, aux_new
-            gc, Hc = host(g_new), host(H_new)
+            mc = host_model(g_new, H_new)
+            gc, Hc = mc.g, mc.H
             stop = notify(it, f_start, True)
             if converged:
                 return result(it + 1, True, "step below step_tol")
@@ -484,14 +479,14 @@ def gauss_newton(
             stop = notify(it, f_start, False)
             if first_unmoved and math.isfinite(fn):
                 if gn_checked is None:
-                    gn_checked = gauss_newton_unmoved(Hc, gc, x)
+                    gn_checked = gauss_newton_unmoved(mc, x)
                 if gn_checked:
                     return result(it + 1, True, "step below the resolution of x")
             if below_noise(pred_first, fn, f_val):
                 # The damped first trial's prediction may be small only because lam is large:
                 # the undamped Gauss-Newton step's prediction must be below the noise too.
                 if gn_pred is None:  # without a Gauss-Newton descent step, no evidence (inf)
-                    d_gn = gauss_newton_step(Hc, gc)
+                    d_gn = gauss_newton_step(mc)
                     gn_pred = math.inf if d_gn is None else predicted_decrease(Hc, gc, d_gn)
                 if below_noise(gn_pred, fn, f_val):
                     return result(it + 1, True, "predicted decrease below rounding noise")

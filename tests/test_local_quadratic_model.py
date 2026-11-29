@@ -73,3 +73,55 @@ def test_to_changes_dtype():
     m = piazzi.LocalQuadraticModel.from_normal(torch.tensor(0.0), torch.ones(2), torch.eye(2))
     m64 = m.to("cpu", torch.float64)
     assert m64.g.dtype == m64.H.dtype == torch.float64
+
+
+def test_solve_matches_the_dense_solution_and_the_default_solver():
+    H = torch.tensor([[4.0, 1.0], [1.0, 3.0]], dtype=torch.float64)
+    g = torch.tensor([1.0, -2.0], dtype=torch.float64)
+    damping = torch.tensor([0.5, 0.25], dtype=torch.float64)
+    m = piazzi.LocalQuadraticModel.from_normal(torch.tensor(0.0, dtype=torch.float64), g, H)
+    expected = torch.linalg.solve(H + torch.diag(damping), -g)
+    assert torch.allclose(m.solve(damping), expected)
+    assert torch.allclose(m.solve(damping, piazzi.dense_solver), expected)
+
+
+def test_solve_uses_the_prescribed_solver_and_never_records_a_graph():
+    seen = []
+
+    def solver(model, damping):
+        seen.append((model, torch.is_grad_enabled()))
+        return -model.g
+
+    m = piazzi.LocalQuadraticModel.from_normal(torch.tensor(0.0), torch.ones(2), torch.eye(2))
+    with torch.enable_grad():
+        d = m.solve(torch.zeros(2), solver)
+    assert torch.equal(d, -torch.ones(2))
+    assert seen == [(m, False)]
+
+
+def test_solve_checks_what_the_solver_requires():
+    def needs_jacobian(model, damping):
+        raise AssertionError("must not run")
+
+    needs_jacobian.requires = {"J"}  # type: ignore[attr-defined]
+    m = piazzi.LocalQuadraticModel.from_normal(torch.tensor(0.0), torch.ones(2), torch.eye(2))
+    assert m.capabilities == {"H"}
+    with pytest.raises(ValueError, match=r"needs.*J"):
+        m.solve(torch.zeros(2), needs_jacobian)
+
+    def needs_h(model, damping):
+        return -model.g
+
+    needs_h.requires = {"H"}  # type: ignore[attr-defined]
+    assert torch.equal(m.solve(torch.zeros(2), needs_h), -torch.ones(2))
+
+
+def test_a_solver_that_requires_something_missing_stops_the_run_before_any_step():
+    def needs_jacobian(model, damping):
+        raise AssertionError("must not run")
+
+    needs_jacobian.requires = {"J"}  # type: ignore[attr-defined]
+    with pytest.raises(ValueError, match=r"needs.*J"):
+        piazzi.gauss_newton(
+            quadratic_system, torch.tensor([3.0, 3.0], dtype=torch.float64), linear_solver=needs_jacobian
+        )

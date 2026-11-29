@@ -3,19 +3,24 @@
 ``H`` is a dense tensor or a sparse COO/CSR tensor and ``damping`` a vector (n,) added to
 its diagonal (``lam`` everywhere for identity damping, ``lam * diag(H)`` for Marquardt
 damping). A solver is any callable ``solver(model, damping) -> d`` on a
-:class:`~piazzi.LocalQuadraticModel`; :func:`gauss_newton` picks :func:`dense_solver` for a
-dense ``H`` and :func:`cg_solver` for a sparse one, unless ``linear_solver`` says otherwise.
+:class:`~piazzi.LocalQuadraticModel`, whose :meth:`~piazzi.LocalQuadraticModel.solve` picks
+:func:`dense_solver` for a dense ``H`` and :func:`cg_solver` for a sparse one, unless
+``linear_solver`` says otherwise. A solver may set a ``requires`` attribute, a set of the
+:attr:`~piazzi.LocalQuadraticModel.capabilities` it needs, which ``solve`` checks.
 """
 
 from __future__ import annotations
 
 import warnings
 from collections.abc import Callable
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 
-from ._local_quadratic_model import LocalQuadraticModel, diagonal, is_sparse, matvec
+from ._sparse import diagonal, is_sparse, matvec
+
+if TYPE_CHECKING:
+    from ._local_quadratic_model import LocalQuadraticModel
 
 __all__ = ["LinearSolver", "cg_solver", "dense_solver"]
 
@@ -23,12 +28,7 @@ __all__ = ["LinearSolver", "cg_solver", "dense_solver"]
 #: solves ``(H + diag(damping)) d = -g`` for the :class:`~piazzi.LocalQuadraticModel` ``model``
 #: (``model.H`` of shape ``(n, n)``, dense or sparse COO or CSR, and ``model.g`` of shape
 #: ``(n,)``), with ``damping`` and ``d`` of shape ``(n,)``.
-LinearSolver = Callable[[LocalQuadraticModel, torch.Tensor], torch.Tensor]
-
-
-def default_solver(model: LocalQuadraticModel) -> LinearSolver:
-    """The solver :func:`gauss_newton` and its siblings use for ``model``: CG for a sparse ``H``, else dense."""
-    return cg_solver() if is_sparse(model.H) else dense_solver
+LinearSolver = Callable[["LocalQuadraticModel", torch.Tensor], torch.Tensor]
 
 
 def dense_solver(model: LocalQuadraticModel, damping: torch.Tensor) -> torch.Tensor:

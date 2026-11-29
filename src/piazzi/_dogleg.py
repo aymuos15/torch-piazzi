@@ -26,10 +26,11 @@ from ._common import (
     transfer,
     unmoved,
 )
-from ._linear_solvers import LinearSolver, default_solver
-from ._local_quadratic_model import LocalQuadraticModel, all_finite, diagonal, matvec, system_loss
+from ._linear_solvers import LinearSolver
+from ._local_quadratic_model import LocalQuadraticModel, system_loss
 from ._manifolds import Manifold
 from ._progress import with_progress
+from ._sparse import all_finite, diagonal, matvec
 
 __all__ = ["dogleg"]
 
@@ -347,19 +348,12 @@ def dogleg(
     def predicted_decrease(Hc, gc, d):
         return -(torch.dot(gc, d) + 0.5 * torch.dot(d, matvec(Hc, d))).item()
 
-    solvers = {}
+    def solve(mc, ridge):
+        return mc.solve(ridge, linear_solver)
 
-    def solve(Hc, gc, ridge):
-        # The model of the current point, on the solve device: f is the loss there.
-        model = LocalQuadraticModel(f, gc, Hc)
-        solver = linear_solver
-        if solver is None:
-            key = model.is_sparse
-            if key not in solvers:
-                solvers[key] = default_solver(model)
-            solver = solvers[key]
-        with torch.no_grad():
-            return solver(model, ridge)
+    def host_model(g_, H_):
+        """The model of the current point on the solve device, in the solve dtype: f is the loss there."""
+        return LocalQuadraticModel(f, host(g_), host(H_))
 
     def result(n_iter, converged, message):
         return OptimizeResult(
@@ -384,7 +378,8 @@ def dogleg(
     class Model:
         """What one linearisation gives, reused by every trial of the iteration."""
 
-        def __init__(self, Hc, gc):
+        def __init__(self, mc):
+            Hc, gc = mc.H, mc.g
             self.H, self.g = Hc, gc
             diag = diagonal(Hc)
             if damping == "identity":
@@ -401,7 +396,7 @@ def dogleg(
             self.gn = self.gn_pred = self.gns = None
             self.mu_used = math.inf
             while mu_state[0] < MAX_MU:
-                d = solve(Hc, gc, mu_state[0] * ridge_unit)
+                d = solve(mc, mu_state[0] * ridge_unit)
                 if all_finite(d) and torch.dot(gc, d).item() < 0:
                     self.gn, self.mu_used = d, mu_state[0]
                     self.gns = d * self.scale
@@ -436,7 +431,8 @@ def dogleg(
         return result(0, False, "objective is not finite at x0")
     if g.numel() == 0:
         return result(0, True, "no free parameters")
-    gc, Hc = host(g), host(H)
+    mc = host_model(g, H)
+    gc, Hc = mc.g, mc.H
     radius = min(initial_radius, max_radius)
     new_model, rejections = True, 0
     model: Model | None = None
@@ -454,7 +450,7 @@ def dogleg(
                 return result(it, True, "gradient is zero")
             if gradient_small(gtol, g_max):
                 return result(it, True, "gradient below gtol")
-            model, gn_unmoved, new_model = Model(Hc, gc), None, False
+            model, gn_unmoved, new_model = Model(mc), None, False
         assert model is not None
         s, step_norm = model.step(radius)
         pred = predicted_decrease(Hc, gc, s)
@@ -494,7 +490,8 @@ def dogleg(
             )
             ftol_hit = function_change_small(ftol, f_val, fn)
             x, f, aux = x_new, f_new, aux_new
-            gc, Hc = host(g_new), host(H_new)
+            mc = host_model(g_new, H_new)
+            gc, Hc = mc.g, mc.H
             new_model, rejections = True, 0
             stop = notify(it, f_start, True)
             if converged:
