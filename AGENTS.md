@@ -27,6 +27,7 @@ uv run ruff format --check .   # also formats notebooks and README code blocks
 uv run pyright                 # type-checks src/ (standard mode)
 uv run pytest -q               # tests and docstring examples; warnings are errors (filterwarnings = ["error"])
 uv run python scripts/execute_notebooks.py   # when the library or a notebook changed
+uv run pytest -m slow tests/test_nist_benchmark.py   # when a change could alter solver behaviour, or a solver is added (about a minute)
 uv run --group docs sphinx-build -W --keep-going docs docs/_build/html   # when docs, docstrings or notebooks changed
 ```
 
@@ -64,6 +65,7 @@ The docs build is nitpicky with warnings as errors, so a reference or type name 
 - Test float32 with float32-appropriate tolerances, not just float64. Tolerances must be reachable in the dtype: no `step_tol=1e-10` in float32.
 - `tests/test_devices.py` parametrises over the CPU, CUDA and MPS (skipping what is unavailable). CI is CPU-only, so after touching device or dtype handling run `uv run pytest tests/test_devices.py` on a Mac (MPS) or a CUDA machine and say so in the PR.
 - Tests of optional extras skip when the extra is missing (`pytest.importorskip`, or a `skipif` marker such as `needs_scipy` / `NEEDS_CG`).
+- **The NIST benchmark is a slow regression test.** `tests/test_nist_benchmark.py` runs every piazzi solver (least-squares and generic, not SciPy's) on the 27 NIST StRD problems from both starts and compares each run with `tests/nist_baseline.json`: a solved run must stay solved (within one digit of before), use at most 25 % more evaluations, and a wrong answer must not newly be reported as `converged=True`. The problems, the scoring and the solver settings come from the cells of `notebooks/nist_strd.ipynb` tagged `nist-*`, so the notebook and the test cannot drift apart. It is excluded from the default run (`-m "not slow"`) and from CI. Run `uv run pytest -m slow tests/test_nist_benchmark.py` after any change that could alter how a solver behaves (iteration logic, damping, trust regions, line searches, linear solvers, tolerances, stopping rules, the Jacobian code) and say so in the PR. When you add a solver or a method, add it to `SOLVERS` or `GENERIC` in the notebook's solver cell, regenerate the baseline with `uv run python scripts/nist_baseline.py`, review the printed changes (improvements are fine, every `BROKEN` line needs an explanation in the commit message) and commit it with the notebook.
 - Compare with a reference where one exists: SciPy for least squares and minimisation, Ceres for manifolds, upstream `torch.optim` for the adapter. Port reference test suites with attribution rather than inventing weaker tests.
 
 ## Notebooks

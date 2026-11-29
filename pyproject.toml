@@ -99,7 +99,9 @@ only-include = [
 [tool.pytest.ini_options]
 # src/ is collected for the examples in docstrings (doctests).
 testpaths = ["tests", "src"]
-addopts = "--doctest-modules"
+# Tests marked slow (the NIST benchmark) are not run by default: uv run pytest -m slow
+addopts = "--doctest-modules -m 'not slow'"
+markers = ["slow: slow regression benchmarks, run on demand with -m slow (see AGENTS.md)"]
 filterwarnings = ["error"]
 
 [tool.ruff]
