@@ -75,7 +75,8 @@ def least_squares(
             iteration and an integer ``k`` every ``k``-th one. It takes the place of SciPy's
             own ``verbose``, and like ``callback`` needs SciPy 1.16 or later. Default: ``False``
         **kwargs: other keyword arguments of :func:`scipy.optimize.least_squares`
-            (``method``, ``ftol``, ``xtol``, ``gtol``, ``max_nfev``, ``x_scale``, ...).
+            (``method``, ``ftol``, ``xtol``, ``gtol``, ``max_nfev``, ``x_scale``, ...). Unlike the native
+            solvers' ``ftol``, ``xtol`` and ``gtol``, which are off by default, SciPy's are on at ``1e-8``.
             Tensors given as ``x_scale`` or ``diff_step`` are converted like ``bounds``.
             As in SciPy, ``args=(...)`` and ``kwargs={...}`` hold extra positional and
             keyword arguments for ``fun`` and a callable ``jac`` (not options for SciPy);

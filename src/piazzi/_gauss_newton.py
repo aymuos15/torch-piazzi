@@ -141,9 +141,10 @@ def gauss_newton(
             tangent coordinates on a manifold) is at most ``gtol``, checked at every point
             including ``x0``. A gradient that is exactly zero always stops the run. Default: ``0.0``
         xtol (float, optional): like ``step_tol`` but relative: a step also counts as below
-            tolerance when its 2-norm is at most ``xtol * (xtol + |x|)`` (as in SciPy and Ceres),
-            with ``|x|`` the norm of ``x``, or of the manifold's entry scales on a manifold. The same
-            safeguards apply as for ``step_tol``. Default: ``0.0``
+            tolerance when the 2-norm of the change of ``x`` is at most ``xtol * (xtol + |x|)`` (as in
+            SciPy and Ceres). The norms are those of the stored point: on a manifold, of the change of
+            its entries, not of the tangent step. The same safeguards apply as for ``step_tol``.
+            Default: ``0.0``
         c1 (float, optional): Armijo sufficient-decrease constant (``method="gn"``).
             Default: ``1e-4``
         max_backtracks (int, optional): maximum number of step halvings in one line search
@@ -238,7 +239,11 @@ def gauss_newton(
 
     def short(step_vec, x_at):
         """Whether a step is below ``step_tol`` (max-norm) or ``xtol`` (relative, 2-norm) from ``x_at``."""
-        return step_vec.abs().max().item() < step_tol or relative_step_small(xtol, manifold, x_at, step_vec)
+        if step_vec.abs().max().item() < step_tol:
+            return True
+        return xtol > 0 and relative_step_small(
+            xtol, x_at, retract(manifold, x_at, transfer(step_vec, x_at.device, x_at.dtype))
+        )
 
     def at_noise_floor(f_new, f_val, step):
         # A step below step_tol whose value went up by no more than rounding noise: we are at a

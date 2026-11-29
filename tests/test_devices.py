@@ -69,6 +69,19 @@ def rosen(x):
 
 @device_dtype
 @placement
+@pytest.mark.parametrize("method", ["lm", "dogleg"])
+@pytest.mark.parametrize(
+    ("kwargs", "message"), [({"xtol": 1e-3}, "step below step_tol"), ({"gtol": 1e6}, "gradient below gtol")]
+)
+def test_tolerances(device, dtype, placement, method, kwargs, message):
+    fun, x0 = exp_problem(device, dtype)
+    res = piazzi.least_squares(fun, x0, method=method, **kwargs, **solve_options(placement, device, dtype))
+    assert res.converged and res.message == message, res.message
+    assert res.x.device.type == x0.device.type and res.x.dtype == dtype
+
+
+@device_dtype
+@placement
 @pytest.mark.parametrize("damping", ["identity", "marquardt"])
 def test_dogleg_subspace(device, dtype, placement, damping):
     """A small initial radius keeps the Gauss-Newton step outside it, so the 2-D boundary problem runs."""

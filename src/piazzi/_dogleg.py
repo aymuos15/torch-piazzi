@@ -258,8 +258,9 @@ def dogleg(
             coordinates on a manifold) is at most ``gtol``, checked at every point including ``x0``.
             A gradient that is exactly zero always stops the run. Default: ``0.0``
         xtol (float, optional): like ``step_tol`` but relative: the Gauss-Newton step also counts as
-            below tolerance when its 2-norm is at most ``xtol * (xtol + |x|)``, with ``|x|`` the norm of
-            ``x`` (of the manifold's entry scales on a manifold). Default: ``0.0``
+            below tolerance when the 2-norm of the change of ``x`` along it is at most
+            ``xtol * (xtol + |x|)``. The norms are those of the stored point: on a manifold, of the
+            change of its entries, not of the tangent step. Default: ``0.0``
         initial_radius (float, optional): initial trust-region radius, in the units of ``x``
             (of ``D s`` with ``damping="marquardt"``). Default: ``1.0``
         max_radius (float, optional): largest trust-region radius. Default: ``1e16``
@@ -491,7 +492,8 @@ def dogleg(
             # The Gauss-Newton step from the old point estimates the distance to the minimiser.
             d_gn = model.distance_step()
             converged = d_gn is not None and (
-                d_gn.abs().max().item() < step_tol or relative_step_small(xtol, manifold, x, d_gn)
+                d_gn.abs().max().item() < step_tol
+                or (xtol > 0 and relative_step_small(xtol, x, retract(manifold, x, transfer(d_gn, x.device, x.dtype))))
             )
             ftol_hit = function_change_small(ftol, f_val, fn)
             x, f, aux = x_new, f_new, aux_new

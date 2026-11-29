@@ -55,7 +55,7 @@ Public functions and classes use PyTorch-style docstrings: Google sections, whic
 - Link a high-level interface and the method-specific solver it runs both ways with a `See Also:` section, one `- :func:` bullet per entry (without bullets, Sphinx runs the entries together).
 - Add an `Example::` with `>>>` lines to entry points and to anything whose use isn't obvious. Examples run as doctests (`pytest` collects `src/` with `--doctest-modules`; `torch` and `piazzi` are already imported), so their output must match exactly: print rounded values or use `torch.allclose`, and seed any randomness with a local `torch.Generator`.
 
-The docs build is nitpicky with warnings as errors, so a reference or type name that doesn't resolve fails CI.
+The docs build is nitpicky with warnings as errors, so a reference or type name that doesn't resolve fails CI. The build does not catch a broken Markdown table (a stray `|`, even inside a code span, splits a cell), so `tests/test_docs_markdown.py` checks that every row has as many cells as its header: write `abs(x)` or `\|` in a cell, not `|x|`.
 
 ## Tests
 

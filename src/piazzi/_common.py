@@ -179,16 +179,16 @@ def gradient_small(gtol: float, g_max: float) -> bool:
     return gtol > 0 and g_max <= gtol
 
 
-def relative_step_small(xtol: float, manifold, x: torch.Tensor, step: torch.Tensor) -> bool:
-    """Whether ``|step| <= xtol * (xtol + |x|)`` in the 2-norm; never for ``xtol = 0``.
+def relative_step_small(xtol: float, x: torch.Tensor, x_new: torch.Tensor) -> bool:
+    """Whether ``|x_new - x| <= xtol * (xtol + |x|)`` in the 2-norm; never for ``xtol = 0``.
 
-    ``|x|`` is the norm of the entry scales (:func:`entry_scales`): ``|x|`` itself, or on a
-    manifold the manifold's own scale of each entry, since a pose matrix has no meaningful norm.
+    As in Ceres Solver, the norms are those of the stored point: for a point on a manifold the
+    change of its entries (the matrix of a pose, say), not of the tangent step, whose units
+    (radians next to lengths) have no common scale to compare with ``|x|``.
     """
     if not xtol > 0:
         return False
-    x_norm = torch.linalg.vector_norm(entry_scales(manifold, x)).item()
-    return torch.linalg.vector_norm(step).item() <= xtol * (xtol + x_norm)
+    return torch.linalg.vector_norm(x_new - x).item() <= xtol * (xtol + torch.linalg.vector_norm(x).item())
 
 
 def retract(manifold, x: torch.Tensor, d: torch.Tensor) -> torch.Tensor:

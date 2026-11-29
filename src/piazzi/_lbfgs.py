@@ -170,15 +170,16 @@ def lbfgs(
             as at a float32 noise floor.
             Default: ``1e-5``
         ftol (float, optional): stop, as converged, after an accepted step that changes the loss by
-            at most ``ftol * max(|f_old|, |f_new|)`` (Ceres's ``function_tolerance``). It is your
-            own criterion, applied to every accepted step. Default: ``0.0``, which is off.
+            at most ``ftol * max(|f_old|, |f_new|)`` (Ceres's ``function_tolerance``). Only a step
+            from the L-BFGS memory counts, not the unscaled steepest-descent step that starts a run
+            or follows a failed line search. It is your own criterion. Default: ``0.0``, which is off.
         gtol (float, optional): stop, as converged, once the max-norm of the gradient (in tangent
             coordinates on a manifold) is at most ``gtol``, checked at every point including ``x0``.
             A gradient that is exactly zero always stops the run. Default: ``0.0``
         xtol (float, optional): like ``step_tol`` but relative: a step also counts as below
-            tolerance when its 2-norm is at most ``xtol * (xtol + |x|)``, with ``|x|`` the norm of
-            ``x`` (of the manifold's entry scales on a manifold). The same conditions apply as for
-            ``step_tol``. Default: ``0.0``
+            tolerance when the 2-norm of the change of ``x`` is at most ``xtol * (xtol + |x|)``. The
+            norms are those of the stored point: on a manifold, of the change of its entries, not of
+            the tangent step. The same conditions apply as for ``step_tol``. Default: ``0.0``
         callback (Callable, optional): called with an :class:`piazzi.IterationInfo` after
             every iteration, accepted or not; returning ``True`` stops the run.
             Default: ``None``
@@ -322,7 +323,7 @@ def lbfgs(
         t = min(t, max_step / max(d.abs().max().item(), 1e-12))
         used_memory = bool(S)
         pred, step0 = -t * gtd, t * d.abs().max().item()
-        step0_small = step0 < step_tol or relative_step_small(xtol, manifold, x, t * d)
+        step0_small = step0 < step_tol or (xtol > 0 and relative_step_small(xtol, x, retract(manifold, x, t * d)))
 
         # ---- line search ----
         if line_search == "armijo":
@@ -459,10 +460,12 @@ def lbfgs(
         step = s_vec.abs().max().item()
         no_progress = f_start.item() - f.item() <= 8 * torch.finfo(f.dtype).eps * abs(f_start.item())
         full_near = within(manifold, x_prev, x_first, NEAR_ULPS * torch.finfo(x.dtype).eps)
-        step_small = step < step_tol or relative_step_small(xtol, manifold, x_prev, s_vec)
+        step_small = step < step_tol or relative_step_small(xtol, x_prev, x)
         if used_memory and step_small and (step0_small or full_near or no_progress):
             return mk_result(it + 1, True, "step below step_tol")
-        if function_change_small(ftol, f_start.item(), f.item()):
+        # Like step_tol, only a step from the L-BFGS memory counts: the unscaled steepest-descent step of
+        # the first iteration is tiny wherever the gradient is large, and says nothing about convergence.
+        if used_memory and function_change_small(ftol, f_start.item(), f.item()):
             return mk_result(it + 1, True, "function change below ftol")
         if stop:
             return mk_result(it + 1, False, "stopped by callback")
