@@ -65,8 +65,9 @@ def minimize(
     A non-finite value or gradient is treated as an uphill step: the line search of
     :class:`torch.optim.LBFGS` shrinks the step instead of failing, a run that ends on such a point
     stops with ``"non-finite value"`` at the best point, and one whose line search gives up without
-    moving reports ``converged=False``. An exception raised by the optimiser itself also ends the run
-    at the best point, with ``converged=False`` and a message; one raised by ``fun`` propagates.
+    moving, or creeps along the edge of the undefined region, reports ``converged=False``. An exception
+    raised by the optimiser after it met a non-finite point also ends the run at the best point, with
+    ``converged=False`` and a message; any other exception, and every one raised by ``fun``, propagates.
 
     :class:`torch.optim.LBFGS` runs one L-BFGS iteration per step, with ``max_iter``,
     ``max_eval`` (default ``max_iter * 5 // 4``) and its ``tolerance_grad`` and

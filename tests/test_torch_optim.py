@@ -328,25 +328,46 @@ def test_first_order_optimisers_step_onto_a_non_finite_point(kind):
 
 
 class Failing(torch.optim.Optimizer):
-    """Takes one real step, then raises, like an optimiser with a bug of its own."""
+    """Takes one real step, then raises on the second, like an optimiser with a bug of its own.
 
-    def __init__(self, params):
+    With ``bad_point`` set, the failing step first evaluates the objective at a point where it is NaN.
+    """
+
+    def __init__(self, params, bad_point=None):
         super().__init__(params, {})
         self.n = 0
+        self.bad_point = bad_point
 
     def step(self, closure=None):
         closure()
         self.n += 1
+        param = self.param_groups[0]["params"][0]
         if self.n == 2:
+            if self.bad_point is not None:
+                with torch.no_grad():
+                    param.fill_(self.bad_point)
+                closure()
             raise RuntimeError("boom")
         with torch.no_grad():
-            self.param_groups[0]["params"][0].mul_(0.5)
+            param.mul_(0.5)
 
 
-def test_an_exception_from_the_optimiser_ends_the_run_at_the_best_point():
-    res = piazzi.minimize(lambda x: (x**2).sum(), torch.tensor([4.0], dtype=F64), Failing)
+def nan_below_one(x):
+    return (x**2).sum() * (1.0 if x.min() >= 1.0 else math.nan)
+
+
+def test_an_exception_from_the_optimiser_after_a_non_finite_point_ends_the_run_at_the_best_point():
+    res = piazzi.minimize(
+        nan_below_one, torch.tensor([4.0], dtype=F64), Failing, options={"bad_point": 0.5, "max_iter": 10}
+    )
     assert not res.converged and res.message == "optimiser raised RuntimeError: boom"
     assert res.x.item() == 2.0 and res.fun.item() == 4.0  # the best point evaluated, after one halving
+
+
+def test_an_exception_from_the_optimiser_with_no_non_finite_point_propagates():
+    # A bug or a wrong option of the optimiser is the caller's to see, not a result at x0.
+    with pytest.raises(RuntimeError, match="boom"):
+        piazzi.minimize(lambda x: (x**2).sum(), torch.tensor([4.0], dtype=F64), Failing)
 
 
 def test_an_exception_from_fun_propagates():
@@ -357,3 +378,60 @@ def test_an_exception_from_fun_propagates():
 
     with pytest.raises(ValueError, match="bad point"):
         piazzi.minimize(fun, torch.tensor([4.0], dtype=F64), Failing)
+
+
+def test_fun_is_never_called_at_a_non_finite_point_and_the_budget_is_kept():
+    seen = []
+
+    def fun(x):
+        seen.append(x.detach().clone())
+        return undefined_far_away("nan")(x)
+
+    res = piazzi.minimize(
+        fun, torch.tensor([1.0], dtype=F64), torch.optim.LBFGS, options={"line_search_fn": "strong_wolfe", "lr": 10.0}
+    )
+    assert all(torch.isfinite(x).all() for x in seen)
+    assert res.n_fun_grad == len(seen) and res.n_fun_grad < 30  # torch's own budget is 125 here
+
+
+def test_a_tiny_step_after_non_finite_trials_is_not_convergence():
+    # The objective is undefined from 5e-9 to the left of x0: the line search shrinks until the trial is finite
+    # again and accepts a step of 4e-9, below tolerance_change (1e-6 here), at a point whose gradient is 1.6.
+    x0 = 1.0
+
+    def fun(x):
+        v = ((x - 0.1) ** 2).sum()
+        return v * math.nan if x.item() < x0 - 5e-9 else v
+
+    res = piazzi.minimize(
+        fun,
+        torch.tensor([x0], dtype=F64),
+        torch.optim.LBFGS,
+        options={"line_search_fn": "strong_wolfe", "tolerance_change": 1e-6},
+    )
+    assert not res.converged and res.message == "line search failed: non-finite value"
+    assert 0 < x0 - res.x.item() < 5e-9
+
+
+def test_nan_gradient_point_reports_its_true_value_to_the_callback():
+    values = []
+    piazzi.minimize(
+        undefined_far_away("nan_gradient"),
+        torch.tensor([1.0], dtype=F64),
+        torch.optim.SGD,
+        options={"lr": 5.0},
+        callback=lambda info: values.append(info.fun.item()),
+    )
+    assert all(math.isfinite(v) for v in values)  # the point with a NaN gradient is never an iterate reported
+
+
+def test_penalty_does_not_overflow_in_float32():
+    # Near the top of the float32 range 10 * (abs(f) + 1) would be inf, which torch turns into a NaN step.
+    def fun(x):
+        v = ((x - 0.1) ** 2).sum() * 1e38
+        return v * math.nan if x.min() < -0.5 else v
+
+    res = piazzi.minimize(
+        fun, torch.tensor([1.0]), torch.optim.LBFGS, options={"line_search_fn": "strong_wolfe", "lr": 10.0}
+    )
+    assert torch.isfinite(res.x).all() and torch.isfinite(res.fun)

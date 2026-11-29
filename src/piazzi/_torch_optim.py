@@ -45,8 +45,9 @@ def torch_optimizer(
     line search raises an ``IndexError`` on NaN, and loses its step on ``inf``). If the run ends on such a
     point, or an optimiser without a line search steps onto one, it stops with ``"non-finite value"`` at the
     best point; if the line search gives up without moving, with ``"line search failed: non-finite value"``.
-    An exception raised by the optimiser itself ends the run with ``converged=False`` and a message, also at
-    the best point; an exception raised by ``fun`` propagates.
+    An exception raised by the optimiser after it met a non-finite point (torch's search can fail on one)
+    ends the run with ``converged=False`` and a message, also at the best point; any other exception, and
+    every exception raised by ``fun``, propagates.
     """
     x, shape = check_x0(x0)
     lbfgs = issubclass(optimizer, torch.optim.LBFGS)
@@ -63,12 +64,17 @@ def torch_optimizer(
     best: list[tuple[torch.Tensor, torch.Tensor, object]] = []  # [(x, value, aux)] of the best finite point
     user_errors: list[Exception] = []  # exceptions raised by fun, which must reach the caller
 
+    def usable(value, grad):
+        """Whether a point can be stepped from: a finite value and a finite gradient."""
+        return math.isfinite(value.item()) and bool(torch.isfinite(grad).all())
+
     def evaluate():
         """``(x, value, gradient, aux)`` at the current point, from the cache if possible."""
         xv = param.detach()
         if not bool(torch.isfinite(xv).all()):
             # The optimiser computed a non-finite step (torch's line searches do, from an infinite value):
-            # fun is not called there, and nothing is counted.
+            # fun is not called there, and no evaluation is counted.
+            counts["bad"] += 1
             return (xv.clone(), torch.full((), math.nan, dtype=xv.dtype, device=xv.device), torch.zeros_like(xv), None)
         for entry in cache:
             if torch.equal(entry[0], xv):
@@ -81,29 +87,28 @@ def torch_optimizer(
                 loss, aux = split_aux(fun(xg), has_aux)
                 (grad,) = torch.autograd.grad(loss, xg)
         except Exception as e:
-            user_errors.append(e)  # raised by the user's function: never swallowed, see below
+            user_errors[:] = [e]  # raised by the user's function: never swallowed, see below
             raise
         loss, grad = loss.detach(), grad.detach()
-        if math.isfinite(loss.item()) and not bool(torch.isfinite(grad).all()):
-            loss = torch.full_like(loss, math.inf)  # a point whose gradient is unusable counts as non-finite
-        counts["bad"] += not math.isfinite(loss.item())
+        counts["bad"] += not usable(loss, grad)
         entry = (xv.clone(), loss, grad, detach_tree(aux))
         cache.append(entry)
         counts["fg"] += 1
         # The best point evaluated, ties going to the later one; costs no evaluation.
-        if math.isfinite(entry[1].item()) and (not best or entry[1].item() <= best[0][1].item()):
+        if usable(entry[1], entry[2]) and (not best or entry[1].item() <= best[0][1].item()):
             best[:] = [(entry[0], entry[1], entry[3])]
         return entry
 
     def closure():
         _, loss, grad, _ = evaluate()
-        if not math.isfinite(loss.item()):
+        if not usable(loss, grad):
             # A non-finite value (or gradient) is an uphill step to the optimiser. Returned as it is, NaN
             # compares false everywhere and leaves torch's strong Wolfe bracket empty, which raises an
             # IndexError (torch/optim/lbfgs.py, _strong_wolfe), and +inf makes its cubic interpolation return
             # a NaN step. A large finite value above the current one, with a zero gradient, makes it shrink.
             param.grad = torch.zeros_like(param)
-            return f + 10 * (f.abs() + 1)
+            # (Clamped, so that it cannot overflow to inf in float32.)
+            return (f + 10 * (f.abs() + 1)).clamp(max=torch.finfo(f.dtype).max)
         param.grad = grad.clone()  # the optimiser may modify it in place
         return loss
 
@@ -136,7 +141,7 @@ def torch_optimizer(
         )
 
     f, g, aux = current()
-    if not math.isfinite(f.item()):
+    if not usable(f, g):
         return result(0, False, "objective is not finite at x0")
     group = opt.param_groups[0]
     if lbfgs and g.abs().max().item() <= group["tolerance_grad"]:
@@ -152,14 +157,17 @@ def torch_optimizer(
             # torch's stubs type the closure as returning a float; optimisers accept a tensor loss.
             opt.step(cast(Any, closure))
         except Exception as e:
-            if any(e is u for u in user_errors):
-                raise  # the user's function failed: that is theirs to see, not a result
-            # The optimiser itself failed (an upstream bug): end the run with the best point, not an exception.
+            if any(e is u for u in user_errors) or counts["bad"] == bad_before:
+                # The user's function failed, or the optimiser failed with no non-finite point involved (a wrong
+                # option, say): that is theirs to see, not a result.
+                raise
+            # The optimiser failed after meeting a non-finite point (torch's strong Wolfe search raises an
+            # IndexError on NaN): end the run with the best point, not an exception.
             with torch.no_grad():
                 param.copy_(x_old)
             return result(it, False, f"optimiser raised {type(e).__name__}: {e}")
         f, g, aux = current()
-        if not math.isfinite(f.item()):
+        if not usable(f, g):
             with torch.no_grad():
                 param.copy_(x_old)  # keeps the optimiser in ``raw`` at a finite point; the result is the best one
             if callback is not None:
@@ -174,15 +182,17 @@ def torch_optimizer(
             it, param.detach().clone(), f, f_old, aux, True, n_fun_grad=counts["fg"], best_fun=best[0][1].clone()
         )
         stop = callback is not None and bool(callback(info))
-        if lbfgs and counts["bad"] > bad_before and step == 0.0:
-            # The line search met a non-finite point and gave up without moving: not a minimiser. (Left
-            # alone it would pass the zero-step test below as "step below tolerance_change".)
-            return result(it + 1, False, "line search failed: non-finite value")
         if lbfgs:
             # Upstream's tests; a zero step means the directional derivative was above
             # -tolerance_change, and LBFGS stopped without moving.
             if g.abs().max().item() <= group["tolerance_grad"]:
                 return result(it + 1, True, "gradient below tolerance_grad")
+            if counts["bad"] > bad_before and (
+                step <= group["tolerance_change"] or abs(f.item() - f_old.item()) < group["tolerance_change"]
+            ):
+                # The line search met a non-finite point and gave up, or crept along its edge: a tiny step or
+                # change there is no sign of a minimiser (left alone it would pass the tests below).
+                return result(it + 1, False, "line search failed: non-finite value")
             if step <= group["tolerance_change"]:
                 return result(it + 1, True, "step below tolerance_change", group["tolerance_change"])
             if abs(f.item() - f_old.item()) < group["tolerance_change"]:
