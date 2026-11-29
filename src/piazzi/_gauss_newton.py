@@ -71,7 +71,10 @@ def gauss_newton(
     - ``method="gn"`` (Gauss-Newton): step ``-(H + ridge D)^{-1} g``, then Armijo
       backtracking (halving) with value-only evaluations. If ``H`` is indefinite, or a
       custom ``linear_solver`` returns an uphill step, the iteration falls back to
-      steepest descent.
+      steepest descent. A gradient step is no estimate of the distance to the minimiser, so
+      such an iteration never ends the run as converged on the size of its step (or on a
+      predicted decrease below the rounding noise): the run goes on, and ends on a zero
+      gradient, ``gtol``, ``ftol`` or ``max_iter``.
 
     ``D`` is the identity, or with ``damping="marquardt"`` ``diag(H)``: for ``method="lm"`` the largest
     seen so far during the run, as in MINPACK's ``lmder`` (``x_scale="jac"`` in SciPy), and for
@@ -402,7 +405,9 @@ def gauss_newton(
                 notify(it, f_start, False)
                 if full_unmoved:
                     return result(it + 1, True, "step below the resolution of x")
-                if below_noise(-gtd, f_new.item(), f_val):
+                # Only a Gauss-Newton step says, by a predicted decrease below the noise, that the minimiser is
+                # reached: the gradient step of the fallback does not (a small gradient is not a small distance).
+                if newton and below_noise(-gtd, f_new.item(), f_val):
                     return result(it + 1, True, "predicted decrease below rounding noise")
                 return result(it + 1, False, "line search failed")
             if mc_new is None:
@@ -413,7 +418,10 @@ def gauss_newton(
             step_vec = d
             if short(d, x) and newton and not gn_step_is_distance:
                 step_vec = gauss_newton_step(mc)
-            small_step = step_vec is not None and short(step_vec, x)
+            # A gradient step (the fallback of an indefinite H or a failed solve) is no estimate of the distance
+            # to the minimiser, only of the size of the gradient: it never ends the run as converged. The run goes
+            # on (the next solve may succeed) and ends on a zero gradient, `gtol`, `ftol` or `max_iter`.
+            small_step = newton and step_vec is not None and short(step_vec, x)
             ftol_hit = function_change_small(ftol, f_val, f_new.item())
             x, f, aux = x_new, f_new, aux_new
             mc = mc_new
