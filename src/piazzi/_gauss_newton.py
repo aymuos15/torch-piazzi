@@ -46,7 +46,7 @@ def gauss_newton(
     max_backtracks: int = 10,
     gn_ridge: float = 1e-6,
     tau: float = 1e-3,
-    max_rejections: int = 6,
+    max_rejections: int = 20,
     damping: str = "identity",
     solve_dtype: torch.dtype = torch.float64,
     solve_device: str | torch.device = "cpu",
@@ -72,7 +72,9 @@ def gauss_newton(
       custom ``linear_solver`` returns an uphill step, the iteration falls back to
       steepest descent.
 
-    ``D`` is the identity, or ``diag(H)`` with ``damping="marquardt"``.
+    ``D`` is the identity, or with ``damping="marquardt"`` ``diag(H)``: for ``method="lm"`` the largest
+    seen so far during the run, as in MINPACK's ``lmder`` (``x_scale="jac"`` in SciPy), and for
+    ``method="gn"`` the current one.
 
     Three optional tolerances (all off by default) add stopping rules, each with its own ``message``
     and ``converged=True``: ``gtol`` on the gradient (``gradient below gtol``), ``ftol`` on the change
@@ -152,14 +154,20 @@ def gauss_newton(
         gn_ridge (float, optional): ridge added to ``H`` for ``method="gn"``, relative to
             ``mean(diag H)`` (or to ``D`` with ``damping="marquardt"``). Default: ``1e-6``
         tau (float, optional): initial Levenberg-Marquardt damping, relative to
-            ``max(diag H)`` (or to ``D`` with ``damping="marquardt"``). Default: ``1e-3``
+            ``max(diag H)`` (or to ``D`` with ``damping="marquardt"``). A tiny value such as ``1e-14``
+            starts from an almost undamped Gauss-Newton trial and raises the damping, through rejected
+            trials, until one is accepted: the first step is then a long one that still decreases the
+            loss, which gets some far starts out of a valley that the default ends in (NIST's MGH10),
+            at the price of several rejected, value-only trials in the first iteration (and of up to
+            twice the evaluations on easy problems). The path depends on ``tau`` abruptly on such
+            problems. Default: ``1e-3``
         max_rejections (int, optional): stop after this many rejected Levenberg-Marquardt
-            steps in a row. Default: ``6``
+            steps in a row. Default: ``20``
         damping (str, optional): ``"identity"`` (``D = I``) or ``"marquardt"``
-            (``D = diag(H)``, floored at ``1e-12 * max(diag H)``, as in Ceres Solver). The
-            Marquardt damping scales with each parameter's curvature, which helps when
-            parameters have very different units; it plays the role of
-            ``x_scale="jac"`` in :func:`scipy.optimize.least_squares`.
+            (``D = diag(H)``, floored at ``1e-12 * max(diag H)``; for ``method="lm"`` the largest
+            one seen so far during the run, as in MINPACK). The Marquardt damping scales with each
+            parameter's curvature, which helps when parameters have very different units; it
+            plays the role of ``x_scale="jac"`` in :func:`scipy.optimize.least_squares`.
             Default: ``"identity"``
         solve_dtype (torch.dtype, optional): dtype of the linear solve.
             Default: ``torch.float64``
@@ -176,6 +184,13 @@ def gauss_newton(
         verbose (bool or int, optional): print a table of the run's progress with
             :func:`piazzi.print_progress` before calling ``callback``: ``True`` prints every
             iteration and an integer ``k`` every ``k``-th one. Default: ``False``
+
+    Note:
+        From a far start, ``method="lm"`` can end in a valley and creep until ``max_iter`` (``converged=False``,
+        a loss that hardly decreases). Try a much smaller initial damping, ``tau=1e-14``, which makes the first
+        trial an almost undamped Gauss-Newton step: the damping then rises until a trial is accepted. Try a few
+        values (``1e-8``, ``1e-14``, ``1e-20``), since the path depends abruptly on ``tau``, and check ``converged``
+        and the final loss. It costs rejected first trials, so it is not the default; see the solvers guide.
 
     Returns:
         OptimizeResult: the solution ``x`` (shaped like ``x0``), the final loss ``fun`` and
@@ -264,10 +279,21 @@ def gauss_newton(
 
     solvers = {}
 
-    def damping_vector(Hc, lam):
+    curvature_seen: list[torch.Tensor | None] = [None]  # largest diag(H) seen so far (marquardt)
+
+    def damping_vector(Hc, lam, current=False):
         diag = diagonal(Hc)
         if damping == "identity":
             return torch.full_like(diag, lam)
+        if method == "lm" and not current:
+            # MINPACK's scaling: the largest curvature seen so far, so that a coordinate whose curvature
+            # collapses (an exponential saturating, say) is not damped less and less. The ridge of
+            # Gauss-Newton keeps the current curvature: the line search has no damping to adapt. So do
+            # the lightly ridged steps that judge the distance to the minimiser (current=True): a ridge
+            # scaled by a curvature that has since collapsed would shorten them and look like convergence.
+            seen = curvature_seen[0]
+            diag = diag if seen is None or seen.shape != diag.shape else torch.maximum(seen, diag)
+            curvature_seen[0] = diag
         return lam * diag.clamp(min=1e-12 * diag.max().item())
 
     def predicted_decrease(Hc, gc, d):
@@ -287,7 +313,8 @@ def gauss_newton(
     def gauss_newton_step(Hc, gc):
         """The lightly ridged Gauss-Newton step, or None if it is not a descent direction."""
         return descent_or_none(
-            gc, solve(Hc, gc, check_ridge * (diagonal(Hc).mean().item() if damping == "identity" else 1.0))
+            gc,
+            solve(Hc, gc, check_ridge * (diagonal(Hc).mean().item() if damping == "identity" else 1.0), current=True),
         )
 
     def gauss_newton_unmoved(Hc, gc, x):
@@ -295,7 +322,7 @@ def gauss_newton(
         d = gauss_newton_step(Hc, gc)
         return d is not None and unmoved(manifold, x, retract(manifold, x, transfer(d, x.device, x.dtype)))
 
-    def solve(Hc, gc, lam):
+    def solve(Hc, gc, lam, current=False):
         if linear_solver is not None:
             solver = linear_solver
         else:
@@ -304,7 +331,7 @@ def gauss_newton(
                 solvers[key] = cg_solver() if key else dense_solver
             solver = solvers[key]
         with torch.no_grad():  # the step is never differentiated; keep custom solvers from recording a graph
-            d = solver(Hc, gc, damping_vector(Hc, lam))
+            d = solver(Hc, gc, damping_vector(Hc, lam, current))
         return d * min(1.0, max_step / max(d.abs().max().item(), 1e-12))
 
     def result(n_iter, converged, message):

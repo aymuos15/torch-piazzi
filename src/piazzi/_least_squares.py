@@ -200,6 +200,10 @@ def least_squares(
             ``dogleg_type`` to :func:`piazzi.dogleg`, and ``tr_solver`` to :func:`piazzi.trf`. A keyword
             the chosen method does not have raises a :class:`TypeError`.
 
+    Note:
+        From a far start, ``method="lm"`` can end in a valley and creep until ``max_iter``. Try ``tau=1e-14``, a
+        much smaller initial damping than the default ``1e-3``, as described in :func:`piazzi.gauss_newton`.
+
     Returns:
         OptimizeResult: as for :func:`piazzi.gauss_newton`. ``result.fun`` is the cost, not
         the residuals.
