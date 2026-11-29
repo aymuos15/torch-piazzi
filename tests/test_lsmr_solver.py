@@ -11,7 +11,7 @@ from piazzi._local_quadratic_model import LocalQuadraticModel
 from piazzi._sparse import column_sq_norms, diagonal, entries
 
 F64 = torch.float64
-CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse CSR tensor support is in beta:UserWarning")
+CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse (CSR|CSC|BSR|BSC) tensor support is in beta:UserWarning")
 NEEDS_LSMR = pytest.mark.skipif(
     importlib.util.find_spec("torchsparsegradutils") is None, reason='lsmr_solver needs the "sparse" extra'
 )

@@ -5,7 +5,7 @@ import torch
 
 import piazzi
 
-CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse CSR tensor support is in beta:UserWarning")
+CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse (CSR|CSC|BSR|BSC) tensor support is in beta:UserWarning")
 
 
 def quadratic_system(x):

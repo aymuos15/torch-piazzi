@@ -14,7 +14,7 @@ def model(H, g):
     return piazzi.LocalQuadraticModel(torch.tensor(0.0, dtype=D), g, H)
 
 
-CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse CSR tensor support is in beta:UserWarning")
+CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse (CSR|CSC|BSR|BSC) tensor support is in beta:UserWarning")
 # cg_solver, the default solver for a sparse H, needs the optional "sparse" extra.
 NEEDS_CG = pytest.mark.skipif(
     importlib.util.find_spec("torchsparsegradutils") is None, reason="needs torchsparsegradutils (piazzi[sparse])"
@@ -202,6 +202,7 @@ def test_all_finite_looks_at_the_stored_values_of_an_uncoalesced_coo():
         assert not H.is_coalesced()  # and nothing was sorted or copied to find out
 
 
+@CSR_BETA
 @pytest.mark.parametrize("layout", ["bsr", "bsc"])
 def test_diagonal_falls_back_to_the_conversion_for_block_layouts(layout):
     H = spd(8)

@@ -7,6 +7,7 @@ import piazzi
 from piazzi._local_quadratic_model import LocalQuadraticModel
 
 F64 = torch.float64
+CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse (CSR|CSC|BSR|BSC) tensor support is in beta:UserWarning")
 
 
 def random_problem(m, n, seed=0):
@@ -37,6 +38,16 @@ def test_from_jacobian_gives_the_gradient_and_forms_h_only_when_asked():
     assert torch.allclose(model.diag(), H.diagonal())
 
 
+def test_the_diagonal_of_a_jacobian_model_is_computed_once():
+    """It is a pass over J (read several times per iteration), so the model keeps it, and H is not formed for it."""
+    J, r = random_problem(30, 4)
+    model = jacobian_model(J, r)
+    first = model.diag()
+    assert model.diag() is first and model._H is None
+    assert torch.allclose(first, (J * J).sum(dim=0))
+
+
+@CSR_BETA
 def test_from_jacobian_rejects_a_block_layout():
     J, r = random_problem(6, 3)
     with pytest.raises(ValueError, match="dense, COO, CSR or CSC"):

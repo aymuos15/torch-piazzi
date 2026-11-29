@@ -230,9 +230,11 @@ def dogleg(
     ``H`` may be a sparse COO or CSR tensor, as for :func:`piazzi.gauss_newton`.
 
     Args:
-        system (Callable): ``system(x) -> (loss, g, H)``, or ``(loss, g, H, aux)`` with
-            ``has_aux=True``, as for :func:`piazzi.gauss_newton`. ``H`` should be positive
-            semi-definite for the trust-region guarantees; an indefinite ``H`` is tolerated.
+        system (Callable): ``system(x) -> model``, a :class:`piazzi.LocalQuadraticModel`, or the
+            tuple ``(loss, g, H)`` (``(loss, g, H, aux)`` with ``has_aux=True``), as for
+            :func:`piazzi.gauss_newton`. A Jacobian model is turned into its normal equations at
+            once, since dog-leg works on ``H``. ``H`` should be positive semi-definite for the
+            trust-region guarantees; an indefinite ``H`` is tolerated.
         x0 (Tensor): starting point, of any shape. ``n`` is its number of elements, or the
             tangent size of ``manifold``.
 

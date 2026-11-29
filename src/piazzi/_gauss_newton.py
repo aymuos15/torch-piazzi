@@ -104,11 +104,15 @@ def gauss_newton(
     diagonal and matrix-vector products.
 
     Args:
-        system (Callable): ``system(x) -> (loss, g, H)``, or ``(loss, g, H, aux)`` with
-            ``has_aux=True``. ``loss`` is a scalar tensor, ``g`` its gradient of shape
-            ``(n,)`` and ``H`` a positive semi-definite curvature model of shape ``(n, n)``,
-            dense or sparse. ``x`` has the shape of ``x0``. Called without gradient
-            tracking. :func:`piazzi.residual_model` builds one from residuals.
+        system (Callable): ``system(x) -> model``, a :class:`piazzi.LocalQuadraticModel`, or the
+            tuple ``(loss, g, H)`` (``(loss, g, H, aux)`` with ``has_aux=True``). ``loss`` is a
+            scalar tensor, ``g`` its gradient of shape ``(n,)`` and ``H`` a positive semi-definite
+            curvature model of shape ``(n, n)``, dense or sparse. A model made with
+            :meth:`~piazzi.LocalQuadraticModel.from_jacobian` gives the (weighted) residuals and the
+            Jacobian instead, which ``linear_solver="qr"`` and ``"lsmr"`` need; a model is kept as it
+            is (so a system that creates new tensors at every call saves a copy of ``H``), a tuple is
+            copied. ``x`` has the shape of ``x0``. Called without gradient tracking.
+            :func:`piazzi.residual_model` builds one from residuals.
         x0 (Tensor): starting point, of any shape. ``n`` is its number of elements, or the
             tangent size of ``manifold``.
 

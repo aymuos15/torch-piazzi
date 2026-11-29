@@ -8,11 +8,11 @@ from typing import Any
 import torch
 import torch.utils._pytree as pytree
 
-from ._common import OptimizeResult, quiet_jvp_warnings
+from ._common import OptimizeResult, detach_tree, quiet_jvp_warnings
 from ._dogleg import dogleg
 from ._gauss_newton import gauss_newton
 from ._local_quadratic_model import LocalQuadraticModel
-from ._losses import Loss, check_loss, robust_cost, robust_weights
+from ._losses import Loss, check_loss, robust_cost, robust_terms
 from ._manifolds import Manifold, Scaled, XScale, scaled_manifold
 from ._sparse import scale_rows
 from ._trf import trf
@@ -151,12 +151,18 @@ def residual_model(
         return weighted_model(r, J, aux)
 
     def weighted_model(r, J, aux):
-        if robust:
-            loss_val, r, scale = robust_weights(r, loss, f_scale, curvature)
-            J = scale_rows(J, scale)
-        else:
-            loss_val = 0.5 * torch.dot(r, r)
-        return LocalQuadraticModel.from_jacobian(loss_val, r, J, aux)
+        if not robust:
+            return LocalQuadraticModel.from_jacobian(0.5 * torch.dot(r, r), r, J, aux)
+        loss_val, d1, w = robust_terms(r, loss, f_scale, curvature)
+        if bool((w >= 0).all()):  # the usual case: a weighted least-squares problem
+            sqrt_w = w.sqrt()
+            return LocalQuadraticModel.from_jacobian(
+                loss_val, sqrt_w * r if curvature == "irls" else d1 * r / sqrt_w, scale_rows(J, sqrt_w), aux
+            )
+        # A loss with a negative derivative and the irls weights: no weighted pair has J_w^T J_w = J^T diag(w) J, so
+        # the (indefinite) normal equations are formed as they are, and a solver that needs J cannot be used.
+        H = _transposed_product(J, scale_rows(J, w))
+        return LocalQuadraticModel(loss_val, torch.adjoint(J).matmul(d1 * r), H, detach_tree(aux))
 
     def _model_from_jac(x):
         assert jac is not None
@@ -172,6 +178,15 @@ def residual_model(
         return weighted_model(r, J, out[1] if has_aux else None)
 
     return system
+
+
+def _transposed_product(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+    """``A^T @ B`` for two dense or sparse matrices (sparse ones through COO, where the product is implemented)."""
+    if A.layout == torch.strided:
+        return A.T @ B
+    A = A if A.layout == torch.sparse_coo else A.to_sparse_coo()
+    B = B if B.layout == torch.sparse_coo else B.to_sparse_coo()
+    return A.T @ B
 
 
 def _scale_system(system: Callable, manifold: Scaled, has_aux: bool) -> Callable:

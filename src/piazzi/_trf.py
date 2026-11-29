@@ -264,8 +264,9 @@ def trf(
     stops the run at once.
 
     Args:
-        system (Callable): ``system(x) -> (loss, g, H)``, or ``(loss, g, H, aux)`` with ``has_aux=True``,
-            as for :func:`piazzi.gauss_newton`.
+        system (Callable): ``system(x) -> model``, a :class:`piazzi.LocalQuadraticModel`, or the tuple
+            ``(loss, g, H)`` (``(loss, g, H, aux)`` with ``has_aux=True``), as for :func:`piazzi.gauss_newton`.
+            A Jacobian model is turned into its normal equations at once, since this method works on ``H``.
         x0 (Tensor): starting point, of any shape. With ``bounds`` it must lie within them; entries on a
             bound are moved to the interior.
 

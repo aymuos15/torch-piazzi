@@ -193,7 +193,10 @@ class LocalQuadraticModel:
         """
         if self._H is None:
             assert self.J is not None
-            return column_sq_norms(self.J)
+            # A pass over J, read several times per iteration: kept with the model.
+            if "diag" not in self._cache:
+                self._cache["diag"] = column_sq_norms(self.J)
+            return self._cache["diag"]
         return diagonal(self._H)
 
     def matvec(self, v: torch.Tensor) -> torch.Tensor:

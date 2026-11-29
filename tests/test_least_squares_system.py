@@ -8,7 +8,7 @@ from piazzi._local_quadratic_model import LocalQuadraticModel
 
 F64 = torch.float64
 METHODS = ["lm", "gn", "dogleg", "trf"]
-CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse CSR tensor support is in beta:UserWarning")
+CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse (CSR|CSC|BSR|BSC) tensor support is in beta:UserWarning")
 
 
 def exp_problem():
@@ -293,3 +293,47 @@ def test_robust_weights_validate_their_arguments():
         piazzi.robust_weights(r, loss="nope")
     with pytest.raises(ValueError, match="f_scale"):
         piazzi.robust_weights(r, loss="huber", f_scale=0.0)
+
+
+def redescending(z):
+    """A loss whose derivative is 1 up to z = 1 and -0.5 after it (not a robust loss: it checks the negative case)."""
+    return torch.where(z <= 1, z, 2 - 0.5 * z)
+
+
+def linear_problem():
+    gen = torch.Generator().manual_seed(1)
+    J = torch.randn(20, 3, generator=gen, dtype=F64)
+    b = torch.randn(20, generator=gen, dtype=F64) * 2
+    x = torch.randn(3, generator=gen, dtype=F64)
+    return J, b, x
+
+
+def test_a_loss_with_a_negative_derivative_keeps_its_indefinite_normal_equations():
+    """With the irls weights no weighted pair exists, so the model has g and H as before and no Jacobian."""
+    J, b, x = linear_problem()
+    r = J @ x - b
+    z = (r / 0.5) ** 2
+    d1 = torch.where(z <= 1, torch.ones_like(z), torch.full_like(z, -0.5))
+    assert (d1 < 0).any()
+    model = piazzi.residual_model(lambda x: J @ x - b, loss=redescending, f_scale=0.5)(x)
+    assert torch.isfinite(model.g).all() and torch.isfinite(model.H).all()
+    torch.testing.assert_close(model.g, J.T @ (d1 * r))
+    torch.testing.assert_close(model.H, J.T @ (d1[:, None] * J))
+    assert model.capabilities == {"H"}  # a solver that needs J (QR, LSMR) is refused
+    with pytest.raises(ValueError, match=r"needs.*J"):
+        piazzi.least_squares(lambda x: J @ x - b, x, loss=redescending, f_scale=0.5, linear_solver="qr")
+    res = piazzi.least_squares(lambda x: J @ x - b, x, loss=redescending, f_scale=0.5)
+    assert res.message != "gradient or curvature is not finite"
+
+
+def test_robust_weights_refuse_a_negative_derivative_with_the_irls_weights_only():
+    J, b, x = linear_problem()
+    r = J @ x - b
+    with pytest.raises(ValueError, match="rho'"):
+        piazzi.robust_weights(r, loss=redescending, f_scale=0.5, curvature="irls")
+    # With SciPy's curvature the weights are clamped and the gradient keeps its sign: a weighted pair exists.
+    _, r_w, scale = piazzi.robust_weights(r, loss=redescending, f_scale=0.5, curvature="scipy")
+    z = (r / 0.5) ** 2
+    d1 = torch.where(z <= 1, torch.ones_like(z), torch.full_like(z, -0.5))
+    torch.testing.assert_close(J.T @ (scale * r_w), J.T @ (d1 * r))
+    assert torch.isfinite(r_w).all() and (scale > 0).all()

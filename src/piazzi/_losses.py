@@ -149,6 +149,11 @@ def robust_weights(
         ``(m,)`` and the row weights ``sqrt(w)`` of shape ``(m,)``. For ``loss="linear"`` they are ``0.5 * ||r||^2``,
         ``r`` and ones.
 
+    Raises:
+        ValueError: with ``curvature="irls"`` for a loss whose derivative ``rho'`` is negative somewhere, since a
+            weighted least-squares problem has non-negative weights (``curvature="scipy"`` clamps its weights, and
+            :func:`piazzi.residual_model` forms the normal equations directly in that case).
+
     Example::
 
         >>> r = torch.tensor([0.1, -0.2, 3.0])
@@ -156,17 +161,38 @@ def robust_weights(
         >>> round(cost.item(), 4), [round(v, 3) for v in J_scale.tolist()]
         (1.4, [1.0, 1.0, 0.408])
     """
+    r = r.reshape(-1)
+    if loss == "linear":
+        check_loss(loss, f_scale)
+        if curvature not in ("irls", "scipy"):
+            raise ValueError(f"curvature must be 'irls' or 'scipy', got {curvature!r}")
+        return 0.5 * torch.dot(r, r), r, torch.ones_like(r)
+    cost, d1, w = robust_terms(r, loss, f_scale, curvature)
+    if curvature == "irls" and bool((w < 0).any()):
+        raise ValueError(
+            "robust_weights needs rho'(z) >= 0 with curvature='irls' (a weighted least-squares problem has "
+            "non-negative weights), but this loss has a negative derivative; use curvature='scipy', or give the "
+            "gradient J^T (rho' * r) and the curvature J^T diag(w) J yourself"
+        )
+    sqrt_w = w.sqrt()
+    # J_w^T J_w = J^T diag(w) J and J_w^T r_w = J^T (rho' * r). With the irls weights (w = rho') r_w = sqrt(w) * r;
+    # otherwise w is at least eps, so the division is safe (and rho' may be negative: the gradient keeps its sign).
+    return cost, (sqrt_w * r if curvature == "irls" else d1 * r / sqrt_w), sqrt_w
+
+
+def robust_terms(
+    r: torch.Tensor, loss: Loss, f_scale: float, curvature: str
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The cost, ``rho'(z)`` and the curvature weights ``w`` of a robust loss for residuals ``r`` of shape ``(m,)``.
+
+    ``rho'`` weights the gradient ``J^T (rho' * r)`` and ``w`` the curvature ``J^T diag(w) J``, as in
+    :func:`robust_weights`, which builds the weighted pair from them.
+    """
     check_loss(loss, f_scale)
     if curvature not in ("irls", "scipy"):
         raise ValueError(f"curvature must be 'irls' or 'scipy', got {curvature!r}")
-    r = r.reshape(-1)
-    if loss == "linear":
-        return 0.5 * torch.dot(r, r), r, torch.ones_like(r)
     z = (r / f_scale) ** 2
     rho, d1, d2 = rho_and_derivatives(z, loss)
     cost = 0.5 * f_scale**2 * rho.sum()
     w = d1 if curvature == "irls" else (d1 + 2 * d2 * z).clamp(min=torch.finfo(r.dtype).eps)
-    # J_w^T J_w = J^T diag(w) J and J_w^T r_w = J^T (rho' * r). With the irls weights (w = rho') r_w = sqrt(w) * r;
-    # otherwise w is at least eps, so the division is safe.
-    sqrt_w = w.sqrt()
-    return cost, (sqrt_w * r if curvature == "irls" else d1 * r / sqrt_w), sqrt_w
+    return cost, d1, w

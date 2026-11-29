@@ -49,7 +49,7 @@ def diagonal(H: torch.Tensor) -> torch.Tensor:
 def column_sq_norms(A: torch.Tensor) -> torch.Tensor:
     """The squared 2-norm of every column of a dense or sparse (COO, CSR or CSC) matrix, shape ``(n,)``."""
     if not is_sparse(A):
-        return (A * A).sum(dim=0)
+        return torch.einsum("ij,ij->j", A, A)  # a sum of squares without the (m, n) temporary of (A * A).sum(dim=0)
     if A.layout == torch.sparse_coo and not A.is_coalesced():
         A = A.coalesce()  # the square of a sum is not the sum of the squares of duplicates
     _, cols, values = entries(A)

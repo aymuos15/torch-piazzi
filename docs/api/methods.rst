@@ -22,4 +22,4 @@ example a sparse ``J^T J``), use :func:`least_squares_system`.
 The solvers take a ``system`` that returns a :class:`LocalQuadraticModel` (or the equivalent tuple):
 
 .. autoclass:: LocalQuadraticModel
-   :members: from_normal, diag, matvec, capabilities
+   :members: from_normal, from_jacobian, diag, matvec, capabilities
