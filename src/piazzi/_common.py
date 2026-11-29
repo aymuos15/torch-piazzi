@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import sys
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -159,6 +160,35 @@ def unmoved(manifold, x: torch.Tensor, x_new: torch.Tensor) -> bool:
     where the step lives in tangent coordinates.
     """
     return within(manifold, x, x_new, RESOLUTION_ULPS * torch.finfo(x.dtype).eps)
+
+
+def check_tolerances(ftol: float, gtol: float, xtol: float) -> None:
+    """Raise ``ValueError`` unless ``ftol``, ``gtol`` and ``xtol`` are non-negative numbers."""
+    for name, value in (("ftol", ftol), ("gtol", gtol), ("xtol", xtol)):
+        if not value >= 0:
+            raise ValueError(f"{name} must be non-negative, got {value!r}")
+
+
+def function_change_small(ftol: float, f_old: float, f_new: float) -> bool:
+    """Whether ``|f_old - f_new| <= ftol * max(|f_old|, |f_new|, tiny)``; never for ``ftol = 0``."""
+    return ftol > 0 and abs(f_old - f_new) <= ftol * max(abs(f_old), abs(f_new), sys.float_info.min)
+
+
+def gradient_small(gtol: float, g_max: float) -> bool:
+    """Whether the max-norm of the gradient is at most ``gtol``; never for ``gtol = 0``."""
+    return gtol > 0 and g_max <= gtol
+
+
+def relative_step_small(xtol: float, x: torch.Tensor, x_new: torch.Tensor) -> bool:
+    """Whether ``|x_new - x| <= xtol * (xtol + |x|)`` in the 2-norm; never for ``xtol = 0``.
+
+    As in Ceres Solver, the norms are those of the stored point: for a point on a manifold the
+    change of its entries (the matrix of a pose, say), not of the tangent step, whose units
+    (radians next to lengths) have no common scale to compare with ``|x|``.
+    """
+    if not xtol > 0:
+        return False
+    return torch.linalg.vector_norm(x_new - x).item() <= xtol * (xtol + torch.linalg.vector_norm(x).item())
 
 
 def retract(manifold, x: torch.Tensor, d: torch.Tensor) -> torch.Tensor:

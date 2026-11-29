@@ -173,7 +173,8 @@ def least_squares(
             :class:`piazzi.Manifold`). Default: ``None``
         **kwargs: other keyword arguments of :func:`piazzi.gauss_newton`, or of
             :func:`piazzi.dogleg` with ``method="dogleg"``. ``max_iter``, ``step_tol``,
-            ``damping``, ``linear_solver``, ``callback`` and ``verbose`` are common to both;
+            ``ftol``, ``gtol``, ``xtol``, ``damping``, ``linear_solver``, ``callback`` and ``verbose`` are
+            common to both;
             ``max_step``, ``tau``, ``gn_ridge`` and the line-search settings belong to
             :func:`piazzi.gauss_newton`, and ``initial_radius`` and ``dogleg_type`` to
             :func:`piazzi.dogleg`. A keyword the chosen method does not have raises a
