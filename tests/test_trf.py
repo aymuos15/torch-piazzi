@@ -314,3 +314,26 @@ def test_default_radius_follows_the_marquardt_scaling():
     assert _default_radius(x, g, H, *inf, "identity") == pytest.approx(math.sqrt(5.0))
     assert _default_radius(x, g, H, *inf, "marquardt") == pytest.approx(math.sqrt(1e6 + 16.0))
     assert _default_radius(t(0.0, 0.0), g, H, *inf, "marquardt") == 1.0
+
+
+def test_a_singular_h_in_the_subspace_solver_does_not_crash():
+    """Ceres's Gulf problem from a scaled start made the linear solve of the subspace solver singular, which raised
+    LinAlgError instead of falling back to a ridged solve or the Cauchy step."""
+    from problems_mgh import MGH
+
+    gulf = next(p for p in MGH if p.number == 11)
+    bounds = (torch.tensor(gulf.lb, dtype=F64), torch.tensor(gulf.ub, dtype=F64))
+    for trial in (1, 2):
+        x0 = torch.minimum(torch.maximum(torch.tensor(gulf.x0, dtype=F64) * 10.0**trial, bounds[0]), bounds[1])
+        res = run(gulf.fun, x0, bounds, tr_solver="subspace", step_tol=1e-12, max_iter=1000)
+        assert torch.isfinite(res.fun), res.message
+
+
+def test_other_linear_solver_errors_are_not_swallowed():
+    """Only a singular solve is retried: any other RuntimeError from a custom linear_solver propagates."""
+
+    def failing(H, g, damping):
+        raise RuntimeError("CUDA out of memory")
+
+    with pytest.raises(RuntimeError, match="out of memory"):
+        run(fun_rosenbrock, t(-1.2, 1.0), tr_solver="subspace", linear_solver=failing)

@@ -36,9 +36,16 @@ def parse_bounds(bounds, x: torch.Tensor, shape: torch.Size) -> tuple[torch.Tens
         pair = tuple(bounds)
     else:
         raise ValueError("bounds must be a (lb, ub) pair, an (n, 2) tensor or an object with lb and ub")
+    if any(isinstance(b, (tuple, list)) for b in pair):
+        # SciPy's per-variable [(min, max), ...] cannot be told apart from a (lb, ub) pair of lists when n = 2, and
+        # would silently pin the variables: refuse every sequence (tensors, arrays and numbers are fine).
+        raise ValueError(
+            "bounds given as lists or tuples are ambiguous (a (lb, ub) pair, or SciPy's per-variable (min, max) "
+            "pairs): pass (lb, ub) as tensors, or an (n, 2) tensor of (min, max) rows"
+        )
     parts = []
-    for b in pair:
-        b = torch.as_tensor(b, dtype=x.dtype, device=x.device)
+    for b, none in zip(pair, (-math.inf, math.inf), strict=True):
+        b = torch.as_tensor(none if b is None else b, dtype=x.dtype, device=x.device)  # None: no bound
         if b.dim() > 0 and b.shape != shape:
             raise ValueError(f"a bound must be a scalar or have the shape of x0, {tuple(shape)}; got {tuple(b.shape)}")
         parts.append(b.expand(shape).reshape(-1).clone())

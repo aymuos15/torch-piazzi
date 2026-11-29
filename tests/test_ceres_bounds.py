@@ -74,7 +74,7 @@ def cases():
         for p in MGH:
             for trial in (0, 1, 2):
                 reason = XFAIL.get((solver, p.number)) or (XFAIL_TRIAL0.get((solver, p.number)) if trial == 0 else None)
-                marks = [pytest.mark.xfail(reason=reason, strict=False)] if reason else []
+                marks = [pytest.mark.xfail(reason=reason, raises=AssertionError, strict=True)] if reason else []
                 yield pytest.param(solver, p, trial, id=f"{solver}-{p.number}-{p.name}-t{trial}", marks=marks)
 
 

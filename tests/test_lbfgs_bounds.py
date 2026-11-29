@@ -204,10 +204,12 @@ def test_gtol_is_judged_on_the_projected_gradient():
 
 @pytest.mark.parametrize("line_search", LINE_SEARCHES)
 def test_matches_scipy_on_bounded_rosenbrock(line_search):
-    pzs = pytest.importorskip("piazzi.scipy")
+    scipy_optimize = pytest.importorskip("scipy.optimize")  # piazzi.scipy raises a plain ImportError without SciPy
+    import piazzi.scipy as pzs
+
     bounds = (t(-2.0, 1.5), t(0.5, 3.0))
     ours = piazzi.lbfgs(rosen, t(-1.2, 1.0), bounds=bounds, line_search=line_search, max_iter=500, step_tol=1e-10)
-    scipy_bounds = pytest.importorskip("scipy.optimize").Bounds(*bounds)  # a (lb, ub) pair is not SciPy's format
+    scipy_bounds = scipy_optimize.Bounds(*bounds)  # a (lb, ub) pair is not SciPy's format
     theirs = pzs.minimize(rosen, t(-1.2, 1.0), method="L-BFGS-B", bounds=scipy_bounds)
     assert ours.converged, ours.message
     assert torch.allclose(ours.x, theirs.x, atol=1e-5)
@@ -258,3 +260,27 @@ def test_a_gradient_of_rounding_size_at_the_minimiser_ends_the_run():
         lambda x: ((x - t(3.0, 4.0, -2.0)) ** 2).sum(), t(0.0, 0.0, 0.0), bounds=(t(-INF, 1.0, -INF), t(INF, 1.0, INF))
     )
     assert res.converged and res.n_iter < 20, (res.message, res.n_iter)
+
+
+@pytest.mark.parametrize("bounds", [[(0.0, 1.0), (0.0, 1.0)], ([0.0, 0.0], [1.0, 1.0]), ((0.0, 1.0), (0.0, 1.0))])
+def test_bounds_as_lists_are_refused_not_misread(bounds):
+    """A SciPy-style [(min, max), ...] is indistinguishable from a (lb, ub) pair of lists when n = 2, and was read as
+    lb = (0, 1), ub = (0, 1), pinning both variables: x came back as (0, 1), converged."""
+    with pytest.raises(ValueError, match="ambiguous"):
+        piazzi.minimize(lambda x: ((x - t(5.0, -5.0)) ** 2).sum(), t(0.5, 0.5), bounds=bounds)
+
+
+def test_none_means_no_bound_and_tensors_are_unambiguous_for_two_variables():
+    f = lambda x: ((x - t(5.0, -5.0)) ** 2).sum()  # noqa: E731
+    res = piazzi.minimize(f, t(0.5, 0.5), bounds=(t(0.0, 0.0), t(1.0, 1.0)))
+    assert torch.allclose(res.x, t(1.0, 0.0))
+    res = piazzi.minimize(f, t(0.5, 0.5), bounds=(None, 1.0))  # None: no lower bound
+    assert torch.allclose(res.x, t(1.0, -5.0), atol=1e-6)
+
+
+def test_an_accepted_step_that_leaves_x_unchanged_ends_an_unbounded_run():
+    """f = 1e-20 x^2 at x = 1e-10: the gradient (2e-30) is not zero, but the step is far below the spacing of x
+    (1e-26), so the Armijo search accepts a zero move, which every later iteration would repeat."""
+    res = piazzi.lbfgs(lambda x: (1e-20 * x**2).sum(), t(1e-10), max_iter=100)
+    assert res.converged and res.message == "predicted decrease below rounding noise", (res.message, res.n_iter)
+    assert res.n_iter < 5

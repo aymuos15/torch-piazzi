@@ -89,6 +89,11 @@ def lbfgs(
     projected gradient ``P(x - g) - x``, which vanishes at a constrained minimiser. A solution on a
     bound is reached exactly, unlike with :func:`piazzi.trf`, whose iterates stay strictly inside.
 
+    An accepted step that leaves ``x`` unchanged would be repeated by every later iteration, so it ends the run: as
+    converged, with the message ``predicted decrease below rounding noise``, when the model predicted no more than
+    the rounding noise of the loss (a gradient of rounding size, not exactly zero, at a minimiser); otherwise as not
+    converged, with ``step does not change x``.
+
     The optional tolerances ``gtol``, ``ftol`` and ``xtol`` (all off by default) add stopping rules with
     their own messages: ``gradient below gtol``, ``function change below ftol``, and for ``xtol``, a
     relative version of ``step_tol`` that is judged on the same step (``step below step_tol``).

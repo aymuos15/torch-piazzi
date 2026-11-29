@@ -39,6 +39,9 @@ from ._progress import with_progress
 
 __all__ = ["trf"]
 
+# torch.linalg.LinAlgError is not seen as exported by pyright; it is what a singular solve raises.
+LINALG_ERROR: type[Exception] = getattr(torch.linalg, "LinAlgError", RuntimeError)
+
 THETA_MIN = 0.995  # how far a step may go towards a bound (SciPy's theta)
 
 
@@ -461,7 +464,7 @@ def trf(
                 for extra in (0.0, *(unit * 10.0**k for k in range(-10, 1, 2))):
                     try:
                         gn = solve(Hc, gc, (self.diag_h + reg + extra) / self.d**2)
-                    except RuntimeError:  # torch.linalg.LinAlgError, which pyright does not see as exported
+                    except LINALG_ERROR:
                         continue
                     if all_finite(gn) and torch.dot(gc, gn).item() < 0:
                         self.gn_h = gn / self.d
