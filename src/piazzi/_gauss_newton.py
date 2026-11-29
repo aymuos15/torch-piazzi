@@ -185,6 +185,13 @@ def gauss_newton(
             :func:`piazzi.print_progress` before calling ``callback``: ``True`` prints every
             iteration and an integer ``k`` every ``k``-th one. Default: ``False``
 
+    Note:
+        From a far start, ``method="lm"`` can end in a valley and creep until ``max_iter`` (``converged=False``,
+        a loss that hardly decreases). Try a much smaller initial damping, ``tau=1e-14``, which makes the first
+        trial an almost undamped Gauss-Newton step: the damping then rises until a trial is accepted. Try a few
+        values (``1e-8``, ``1e-14``, ``1e-20``), since the path depends abruptly on ``tau``, and check ``converged``
+        and the final loss. It costs rejected first trials, so it is not the default; see the solvers guide.
+
     Returns:
         OptimizeResult: the solution ``x`` (shaped like ``x0``), the final loss ``fun`` and
         ``aux``, ``n_iter``, the counts ``n_system`` (full system evaluations) and ``n_fun``

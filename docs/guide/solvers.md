@@ -55,7 +55,11 @@ On the Rosenbrock function from `(-1.2, 1)`, strong Wolfe needs fewer iterations
 
 `damping="marquardt"` scales the Levenberg-Marquardt damping by the largest `diag(H)` seen so far during the run, as MINPACK does (`trf` scales its variables the same way), the Gauss-Newton ridge by the current `diag(H)`, and the dog-leg trust region by the current `sqrt(diag(H))`, as Ceres does. Use it when parameters have very different units; it plays the role of SciPy's `x_scale="jac"`.
 
-From a far start, a tiny initial damping (`tau=1e-14` for `method="lm"`, default `1e-3`) starts from an almost undamped trial and raises the damping until a trial is accepted. The first step is then a long one that still decreases the loss, which gets the NIST problem MGH10 out of a valley that the default ends in, at the cost of a few rejected trials in the first iteration and up to about twice the evaluations on easy problems.
+:::{tip}
+**Far starts.** If `method="lm"` creeps far from the minimum and ends with `converged=False` (`max_iter reached`) and a loss that hardly decreases, try a much smaller initial damping, `tau=1e-14` (the default is `1e-3`). The first trial is then an almost undamped Gauss-Newton step, which is rejected, and the damping rises until a trial is accepted: the first step is the longest that decreases the loss, which can lead out of a valley that the default ends in. The NIST problem MGH10 is solved from its first starting point only this way ({doc}`../examples/nist_strd`).
+
+The price is several rejected, value-only trials in the first iteration and up to about twice the evaluations on easy problems, which is why the default stays. The path depends abruptly on `tau`, so try a few values (`1e-8`, `1e-14`, `1e-20`), and check `converged` and the final loss: a lucky first step can also land on a plateau. On that benchmark `method="trf"` is the most robust of piazzi's methods from far starts.
+:::
 
 Steps of Gauss-Newton and Levenberg-Marquardt are capped so that no coordinate moves more than `max_step` (default 1); the dog-leg trust region plays that role for `method="dogleg"`. Set it for the units of your problem: a large translation in millimetres needs a larger cap.
 
