@@ -21,6 +21,7 @@ First alpha pre-release on PyPI:
 - Float32 runs that reach a minimiser near a zero residual report convergence (`step below the resolution of x`), judged entry by entry at each point's scale (`Manifold.entry_scale`).
 - `step_tol` is judged on a step that estimates the distance to the minimiser, so heavy Levenberg-Marquardt damping or a long backtracking line search no longer ends a run as converged far from a minimiser.
 - `trf` (`least_squares(method="trf", bounds=(lb, ub))`): Trust Region Reflective with bound constraints, after SciPy and Branch, Coleman and Li; exact (More) and subspace trust-region solvers, dense or sparse `H`. Bounds do not combine with `manifold=` yet.
+- `minimize(..., bounds=...)` / `lbfgs(..., bounds=...)`: L-BFGS-B (generalised Cauchy point, subspace minimisation, projected line search), with the Armijo, strong Wolfe and Hager-Zhang searches; `bounds` takes a `(lb, ub)` pair, an `(n, 2)` tensor or a `scipy.optimize.Bounds`.
 - Optional `ftol`, `gtol` and `xtol` stopping criteria (off by default) for `gauss_newton`, `dogleg` and `lbfgs`, hence `least_squares` and `minimize`; each ends the run as converged with its own `message`.
 - Notebooks: robust regression, Rosenbrock, bundle adjustment.
 - This documentation site.

@@ -38,6 +38,7 @@ def minimize(
     *,
     has_aux: bool = False,
     manifold: Manifold | None = None,
+    bounds: Any = None,
     callback: Callback | None = None,
     verbose: bool | int = False,
     options: dict[str, Any] | None = None,
@@ -79,6 +80,11 @@ def minimize(
         manifold (Manifold, optional): keeps ``x`` on a manifold such as
             :class:`piazzi.SE3`; see :func:`piazzi.lbfgs`. Not supported with
             :class:`torch.optim.Optimizer` methods. Default: ``None``
+        bounds (tuple or Tensor, optional): as in :func:`piazzi.lbfgs`: ``(lb, ub)``, an ``(n, 2)`` tensor or a
+            :class:`scipy.optimize.Bounds`, to
+            minimise subject to ``lb <= x <= ub``. Only ``method="lbfgs"`` supports it (L-BFGS-B, see
+            :func:`piazzi.lbfgs`); other methods and the ``torch.optim`` optimisers raise a
+            :class:`ValueError`. Default: ``None``
         callback (Callable, optional): called with an :class:`piazzi.IterationInfo` after
             every iteration; returning ``True`` stops the run. Default: ``None``
         verbose (bool or int, optional): print a table of the run's progress with
@@ -109,6 +115,8 @@ def minimize(
     if isinstance(method, type) and issubclass(method, torch.optim.Optimizer):
         if manifold is not None:
             raise ValueError("manifold= is not supported with torch.optim optimisers; use method='lbfgs'")
+        if bounds is not None:
+            raise ValueError("bounds= is not supported with torch.optim optimisers; use method='lbfgs'")
         return torch_optimizer(fun, x0, method, has_aux=has_aux, callback=callback, **(options or {}))
     if not isinstance(method, str):
         raise TypeError(
@@ -122,5 +130,9 @@ def minimize(
                 importlib.import_module(module)  # registers its methods; raises if the backend is missing
     if key not in MINIMIZE_METHODS:
         raise ValueError(f"method must be one of {sorted(MINIMIZE_METHODS)}, got {method!r}")
-    extra = {} if manifold is None else {"manifold": manifold}  # registered methods need not know manifolds
+    extra: dict[str, Any] = {} if manifold is None else {"manifold": manifold}  # methods need not know manifolds
+    if bounds is not None:
+        if key != "lbfgs":
+            raise ValueError(f"bounds= is only supported with method='lbfgs', got {method!r}")
+        extra["bounds"] = bounds
     return MINIMIZE_METHODS[key](fun, x0, has_aux=has_aux, callback=callback, **extra, **(options or {}))
