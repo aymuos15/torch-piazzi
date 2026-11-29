@@ -1,4 +1,4 @@
-"""Operations on a curvature matrix ``H`` that is dense or sparse (COO or CSR)."""
+"""Operations on a curvature matrix ``H`` that is dense or sparse (COO, CSR or CSC)."""
 
 from __future__ import annotations
 
@@ -12,23 +12,27 @@ def is_sparse(H: torch.Tensor) -> bool:
 
 
 def diagonal(H: torch.Tensor) -> torch.Tensor:
-    """Diagonal of a dense or sparse (COO or CSR) square matrix.
+    """Diagonal of a dense or sparse (COO, CSR or CSC) square matrix.
 
-    The entries are read as stored: a COO tensor is not coalesced (a sort and a copy) and a CSR tensor is not
-    converted to COO, only its row indices are uncompressed. ``index_add_`` sums the duplicates of an
-    uncoalesced COO tensor, as ``H @ v`` does.
+    The entries are read as stored: a COO tensor is not coalesced (a sort and a copy) and a compressed one is
+    not converted to COO, only its compressed indices (the rows of CSR, the columns of CSC) are expanded.
+    ``index_add_`` sums the duplicates of an uncoalesced COO tensor, as ``H @ v`` does.
     """
     if not is_sparse(H):
         return H.diagonal()
     if H.layout == torch.sparse_coo:
         rows, cols = H._indices()  # as stored, without coalescing
         values = H._values()
-    elif H.layout == torch.sparse_csr:
-        cols, values = H.col_indices(), H.values()
-        crow = H.crow_indices()
-        rows = torch.repeat_interleave(torch.arange(H.shape[0], device=H.device), crow[1:] - crow[:-1])
+    elif H.layout in (torch.sparse_csr, torch.sparse_csc):
+        if H.layout == torch.sparse_csr:
+            ptr, stored = H.crow_indices(), H.col_indices()
+        else:
+            ptr, stored = H.ccol_indices(), H.row_indices()
+        values = H.values()
+        expanded = torch.repeat_interleave(torch.arange(H.shape[0], device=H.device), ptr[1:] - ptr[:-1])
+        rows, cols = (expanded, stored) if H.layout == torch.sparse_csr else (stored, expanded)
     else:
-        raise ValueError(f"unsupported sparse layout {H.layout}: use COO or CSR")
+        raise ValueError(f"unsupported sparse layout {H.layout}: use COO, CSR or CSC")
     on_diag = rows == cols
     out = torch.zeros(H.shape[0], dtype=H.dtype, device=H.device)
     return out.index_add_(0, rows[on_diag], values[on_diag])

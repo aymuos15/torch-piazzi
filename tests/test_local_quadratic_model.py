@@ -56,7 +56,7 @@ def test_from_normal_copies_and_flattens():
 def test_is_finite_and_diag_and_matvec_dense_and_sparse():
     H = torch.tensor([[2.0, 1.0], [1.0, 3.0]])
     v = torch.tensor([1.0, 2.0])
-    for mat in (H, H.to_sparse_coo(), H.to_sparse_csr()):
+    for mat in (H, H.to_sparse_coo(), H.to_sparse_csr(), H.to_sparse_csc()):
         m = piazzi.LocalQuadraticModel.from_normal(torch.tensor(0.0), torch.ones(2), mat)
         assert m._is_finite()
         assert torch.allclose(m.diag(), torch.tensor([2.0, 3.0]))
