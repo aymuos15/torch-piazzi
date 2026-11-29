@@ -14,3 +14,4 @@ notebooks/*.bz2
 docs/examples/*.ipynb
 docs/_build/
 docs/jupyter_execute/
+notebooks/nist/

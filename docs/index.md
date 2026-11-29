@@ -38,7 +38,7 @@ Solvers, robust losses, manifolds, sparse problems, devices and backends.
 :::{grid-item-card} Examples
 :link: examples/index
 :link-type: doc
-Executed notebooks: robust regression, Rosenbrock, bundle adjustment.
+Executed notebooks: robust regression, Rosenbrock, NIST regression, bundle adjustment.
 :::
 
 :::{grid-item-card} API reference
