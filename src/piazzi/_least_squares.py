@@ -12,7 +12,7 @@ from ._common import OptimizeResult, quiet_jvp_warnings
 from ._dogleg import dogleg
 from ._gauss_newton import gauss_newton
 from ._losses import Loss, check_loss, rho_and_derivatives, robust_cost
-from ._manifolds import Manifold
+from ._manifolds import Manifold, XScale, scaled_manifold
 from ._trf import trf
 
 __all__ = ["least_squares", "least_squares_system"]
@@ -157,6 +157,7 @@ def least_squares(
     has_aux: bool = False,
     curvature: str = "irls",
     manifold: Manifold | None = None,
+    x_scale: XScale | None = None,
     bounds: tuple | None = None,
     **kwargs,
 ) -> OptimizeResult:
@@ -189,6 +190,17 @@ def least_squares(
             :func:`piazzi.least_squares_system`. Default: ``"irls"``
         manifold (Manifold, optional): keeps ``x`` on a manifold (see
             :class:`piazzi.Manifold`); not supported by ``method="trf"``. Default: ``None``
+        x_scale (float or Tensor, optional): the characteristic size of each variable, as in
+            :func:`scipy.optimize.least_squares`: the solver works in ``y = x / x_scale``, that is, ``x`` changes by
+            ``x_scale * y``. It balances what is measured in the variables' own coordinates: the identity damping
+            of Levenberg-Marquardt and the trust region of the dog-leg (``damping="identity"``), ``max_step``, and
+            the step of :func:`piazzi.finite_difference` (give it the same ``x_scale``). A float, or a tensor with one
+            entry per variable (per tangent coordinate with a ``manifold``, for example 6 for
+            :class:`piazzi.SE3`: three translations and three rotations in radians; for a :class:`piazzi.Product`,
+            one entry per tangent coordinate of all the blocks, in order), positive and finite. ``fun`` and the
+            result see ``x`` itself, but the stopping tests on the gradient and the step (``gtol``, ``step_tol``) and
+            ``max_step`` are measured in the scaled coordinates. Not supported by ``method="trf"``, which scales its
+            variables by itself (see ``damping``). Default: ``None``
         bounds (tuple, optional): ``(lb, ub)``, each a float or a tensor of the shape of ``x0``
             (``-inf`` / ``inf`` for none), for ``method="trf"``; see :func:`piazzi.trf`. Other methods
             raise a :class:`ValueError`. Default: ``None``
@@ -227,6 +239,9 @@ def least_squares(
         >>> res.x
         tensor([2.5026, 1.3005])
     """
+    if x_scale is not None and method == "trf":
+        raise ValueError("x_scale is not supported by method='trf'; it scales its variables itself (see damping)")
+    manifold = scaled_manifold(manifold, x_scale)
     system = least_squares_system(fun, has_aux, loss=loss, f_scale=f_scale, curvature=curvature, manifold=manifold)
 
     def value_fun(x):

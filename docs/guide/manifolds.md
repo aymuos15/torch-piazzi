@@ -24,6 +24,15 @@ res.x  # a 4 x 4 rigid transform
 
 **Set the pivot for registration.** Put `pivot` at the centre of the object. If the object sits far from the origin, a rotation about the origin also moves it a long way. Rotation and translation are then strongly coupled and Gauss-Newton crawls. In the tests, a point set 140 units from the origin converges in 5 Gauss-Newton iterations with the pivot at its centre, and has not converged after 10 without it.
 
+**Scale the tangent coordinates when they have different units.** The first three tangent coordinates of `SE3` are a translation, in the units of `x`, and the last three a rotation in radians. For an object 100 units from the pivot, a radian moves it 100 times more than a unit of translation, so the cost is badly scaled in these coordinates. Gauss-Newton steps are not affected (they carry the curvature), but L-BFGS starts from an identity Hessian, Levenberg-Marquardt damps with the identity, and `max_step`, `step_tol` and the step of {func}`~piazzi.finite_difference` are all measured in tangent coordinates. Give the solver an `x_scale`, as in SciPy's {func}`scipy.optimize.least_squares`: the size of a unit change of each coordinate, so that the solver works in `y = x / x_scale`:
+
+```python
+scale = torch.tensor([100.0] * 3 + [1.0] * 3)  # a unit of y: 100 units of translation, or 1 radian
+res = piazzi.minimize(cost, torch.eye(4), "lbfgs", manifold=piazzi.SE3(pivot=P.mean(0)), x_scale=scale)
+```
+
+`x_scale` is accepted by {func}`~piazzi.least_squares`, {func}`~piazzi.lbfgs`, {func}`~piazzi.minimize` (with `method="lbfgs"`) and {func}`~piazzi.finite_difference` (give it the same value as the solver), with or without a manifold: on a plain vector it scales the variables. The objective, the callbacks and the result see `x` itself; the solution is the same, only the path to it changes. For a {class}`~piazzi.Product`, give one entry per tangent coordinate of all the blocks, in order (for example 7 for an `SE3` pose and one `Euclidean(1)` factor). In the tests (60 points about 100 units from the pivot, L-BFGS with an Armijo line search) the scale reduces the value-and-gradient evaluations from 37 to 8 in float64 and from 40 to 9 in float32. `max_step`, `step_tol` and `gtol` are then measured in the scaled coordinates (a scale of 100 on a translation of 100 units is a step of 1, and the gradient with respect to `y` is 100 times larger), so values chosen for unscaled coordinates may need adjusting. SciPy's `x_scale="jac"` is `damping="marquardt"` here. A good scale is the ratio of the sensitivities of the cost to a unit of each coordinate (here, the distance of the data from the pivot), which you can estimate from the columns of the Jacobian at the start.
+
 **Set `max_step` for the problem's units.** It caps every tangent component, so it applies to radians and translation units alike. Its default of 1 can slow down a large translation.
 
 ## Design choices
