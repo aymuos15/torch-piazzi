@@ -1,7 +1,7 @@
 [project]
 name = "piazzi"
 dynamic = ["version"]
-description = "Deterministic PyTorch solvers for nonlinear fitting problems: L-BFGS with Armijo line search, Gauss-Newton, Levenberg-Marquardt."
+description = "Deterministic PyTorch solvers for nonlinear fitting problems: L-BFGS with Armijo, strong Wolfe or Hager-Zhang line search, Gauss-Newton, Levenberg-Marquardt."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -27,7 +27,7 @@ keywords = [
     "se3",
 ]
 classifiers = [
-    "Development Status :: 2 - Pre-Alpha",
+    "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
     "Programming Language :: Python :: 3",
     "Topic :: Scientific/Engineering :: Mathematics",
@@ -36,21 +36,27 @@ classifiers = [
 [project.optional-dependencies]
 # Third-party backends, each importable as a piazzi subpackage (e.g. piazzi.scipy).
 scipy = ["scipy>=1.11"]
+torchmin = ["pytorch-minimize>=0.1.0"]
+# Gauss-Newton and Levenberg-Marquardt of PyPose (piazzi.pypose).
+pypose = ["pypose>=0.9"]
 # Iterative sparse solvers (piazzi.cg_solver, the default for a sparse Hessian).
 sparse = ["torchsparsegradutils>=0.2.7"]
 
 [project.urls]
 Documentation = "https://cai4cai.github.io/torch-piazzi/"
+Changelog = "https://cai4cai.github.io/torch-piazzi/changelog.html"
 Repository = "https://github.com/cai4cai/torch-piazzi"
 Issues = "https://github.com/cai4cai/torch-piazzi/issues"
 
 [dependency-groups]
-dev = ["pyright[nodejs]==1.1.414", "pytest>=8", "ruff==0.17.6", "scipy>=1.11", "torchsparsegradutils>=0.2.7"]
+dev = ["pyright[nodejs]==1.1.414", "pypose>=0.9", "pytest>=8", "pytorch-minimize>=0.1.0", "ruff==0.17.6", "scipy>=1.11", "torchsparsegradutils>=0.2.7"]
 notebooks = [
     "jupyterlab>=4",
     "matplotlib>=3.7",
     "nbclient>=0.10",
     "numpy>=1.24",
+    "pytorch-minimize>=0.1.0",
+    "pypose>=0.9",
     "scipy>=1.11",
     "torchsparsegradutils>=0.2.7",
 ]
@@ -58,6 +64,8 @@ docs = [
     "furo>=2024.8.6",
     "myst-nb>=1.1",
     "myst-parser>=3",
+    "pytorch-minimize>=0.1.0",
+    "pypose>=0.9",
     "scipy>=1.11",
     "sphinx>=7.4",
     "sphinx-copybutton>=0.5.2",
@@ -66,14 +74,27 @@ docs = [
 ]
 
 [build-system]
-requires = ["hatchling>=1.26"]
+requires = ["hatchling>=1.26", "hatch-vcs"]
 build-backend = "hatchling.build"
 
 [tool.hatch.version]
-path = "src/piazzi/__init__.py"
+source = "vcs"
+
+[tool.hatch.build.hooks.vcs]
+version-file = "src/piazzi/_version.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/piazzi"]
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "LICENSE",
+    "README.md",
+    "conftest.py",
+    "pyproject.toml",
+    "src",
+    "tests",
+]
 
 [tool.pytest.ini_options]
 # src/ is collected for the examples in docstrings (doctests).

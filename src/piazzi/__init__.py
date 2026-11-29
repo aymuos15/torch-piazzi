@@ -8,7 +8,7 @@ from ._common import IterationInfo, OptimizeResult
 from ._dogleg import dogleg
 from ._finite_difference import finite_difference
 from ._gauss_newton import gauss_newton, levenberg_marquardt
-from ._lbfgs import lbfgs_armijo
+from ._lbfgs import lbfgs
 from ._least_squares import least_squares, least_squares_system
 from ._linear_solvers import LinearSolver, cg_solver, dense_solver
 from ._losses import LOSSES, robust_cost
@@ -16,7 +16,15 @@ from ._manifolds import SE3, SO3, Euclidean, Manifold, Product, Subset, se3_exp,
 from ._minimize import MINIMIZE_METHODS, minimize
 from ._progress import print_progress
 
-__version__ = "0.1.0.dev0"
+try:
+    from ._version import __version__
+except ImportError:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        __version__ = version("piazzi")
+    except PackageNotFoundError:
+        __version__ = "0.0.0.dev0+unknown"
 
 __all__ = [
     "LOSSES",
@@ -35,7 +43,7 @@ __all__ = [
     "dogleg",
     "finite_difference",
     "gauss_newton",
-    "lbfgs_armijo",
+    "lbfgs",
     "least_squares",
     "least_squares_system",
     "levenberg_marquardt",

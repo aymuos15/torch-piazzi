@@ -3,8 +3,8 @@ API reference
 
 .. currentmodule:: piazzi
 
-Everything below is importable from ``piazzi``, except the optional SciPy backend in
-``piazzi.scipy``. Start with the high-level interfaces; the method-specific solvers are the
+Everything below is importable from ``piazzi``, except the optional backends in
+``piazzi.scipy``, ``piazzi.pypose`` and ``piazzi.torchmin``. Start with the high-level interfaces; the method-specific solvers are the
 algorithms they run, for when you need a method's full control.
 
 :doc:`High-level interfaces <interfaces>`
@@ -34,7 +34,7 @@ build the normal equations yourself.
    gauss_newton
    levenberg_marquardt
    dogleg
-   lbfgs_armijo
+   lbfgs
    least_squares_system
 
 :doc:`Results and callbacks <results>`
@@ -101,6 +101,30 @@ Requires the ``piazzi[scipy]`` extra.
    t2n
    n2t
 
+:doc:`PyPose backend <pypose>`
+------------------------------
+
+Requires the ``piazzi[pypose]`` extra.
+
+.. currentmodule:: piazzi.pypose
+
+.. autosummary::
+   :nosignatures:
+
+   least_squares
+
+:doc:`pytorch-minimize backend <torchmin>`
+------------------------------------------
+
+Requires the ``piazzi[torchmin]`` extra.
+
+.. currentmodule:: piazzi.torchmin
+
+.. autosummary::
+   :nosignatures:
+
+   minimize
+
 .. toctree::
    :hidden:
 
@@ -111,3 +135,5 @@ Requires the ``piazzi[scipy]`` extra.
    manifolds
    linear-solvers
    scipy
+   pypose
+   torchmin
