@@ -50,7 +50,7 @@ def test_minimize_aux_and_callback(x0):
 
 def test_minimize_unknown_method(x0):
     with pytest.raises(ValueError, match="lbfgs"):
-        piazzi.minimize(rosenbrock, x0, method="BFGS")
+        piazzi.minimize(rosenbrock, x0, method="newton")
 
 
 # piazzi.scipy.minimize

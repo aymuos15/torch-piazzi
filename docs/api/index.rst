@@ -36,6 +36,7 @@ build the normal equations yourself.
    dogleg
    trf
    lbfgs
+   bfgs
    least_squares_system
 
 :doc:`Separable problems <separable>`

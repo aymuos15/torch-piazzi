@@ -9,14 +9,14 @@ from typing import Any
 import torch
 
 from ._common import Callback, OptimizeResult
-from ._lbfgs import lbfgs
+from ._lbfgs import bfgs, lbfgs
 from ._manifolds import Manifold, XScale
 from ._progress import with_progress
 from ._torch_optim import torch_optimizer
 
 __all__ = ["MINIMIZE_METHODS", "minimize"]
 
-#: Scalar minimisers available to :func:`piazzi.minimize` by name: ``"lbfgs"``, and
+#: Scalar minimisers available to :func:`piazzi.minimize` by name: ``"lbfgs"``, ``"bfgs"``, and
 #: ``"torchmin-<method>"`` once :mod:`piazzi.torchmin` is imported (``piazzi.minimize`` does so
 #: when it meets such a name). To add one, register a callable
 #: ``method(fun, x0, *, has_aux, callback, **options)`` under a lower-case name.
@@ -24,6 +24,7 @@ __all__ = ["MINIMIZE_METHODS", "minimize"]
 #: doesn't support manifolds need not accept it.
 MINIMIZE_METHODS: dict[str, Callable[..., OptimizeResult]] = {
     "lbfgs": lbfgs,
+    "bfgs": bfgs,
 }
 
 # Optional backends register their methods, under a prefix, when their module is imported;
@@ -81,7 +82,7 @@ def minimize(
             the shape of ``x0``.
         x0 (Tensor): starting point, of any shape, or a point on ``manifold``.
         method (str or type, optional): a name from :data:`piazzi.MINIMIZE_METHODS` (case
-            insensitive; ``"lbfgs"``, that is :func:`piazzi.lbfgs`, or
+            insensitive; ``"lbfgs"``, that is :func:`piazzi.lbfgs`, ``"bfgs"``, that is :func:`piazzi.bfgs`, or
             ``"torchmin-bfgs"``, ``"torchmin-trust-exact"``, ... for the methods of
             :func:`piazzi.torchmin.minimize`, which needs pytorch-minimize), or a
             :class:`torch.optim.Optimizer` subclass (the class, not an instance). Default: ``"lbfgs"``
@@ -94,9 +95,10 @@ def minimize(
             :class:`piazzi.SE3`; see :func:`piazzi.lbfgs`. Not supported with
             :class:`torch.optim.Optimizer` methods. Default: ``None``
         x_scale (float or Tensor, optional): the characteristic size of each variable, as in
-            :func:`scipy.optimize.least_squares`; see :func:`piazzi.lbfgs`. Only ``method="lbfgs"`` supports it, and
-            it does not combine with ``bounds``; other methods and the ``torch.optim`` optimisers raise a
-            :class:`ValueError` (scale the variables in ``fun`` instead). Default: ``None``
+            :func:`scipy.optimize.least_squares`; see :func:`piazzi.lbfgs`.
+            Only ``method="lbfgs"`` and ``"bfgs"`` support it, and it does not combine with ``bounds``; other
+            methods and the ``torch.optim`` optimisers raise a :class:`ValueError` (scale the variables in ``fun``
+            instead). Default: ``None``
         bounds (tuple or Tensor, optional): as in :func:`piazzi.lbfgs`: ``(lb, ub)``, an ``(n, 2)`` tensor or a
             :class:`scipy.optimize.Bounds`, to
             minimise subject to ``lb <= x <= ub``. Only ``method="lbfgs"`` supports it (L-BFGS-B, see
@@ -115,6 +117,7 @@ def minimize(
 
     See Also:
         - :func:`piazzi.lbfgs`: the default method, which documents its ``options``.
+        - :func:`piazzi.bfgs`: BFGS with a dense inverse Hessian, for problems with few variables.
         - :func:`piazzi.scipy.minimize`: the same problem with SciPy's methods.
 
     Example::
@@ -151,8 +154,8 @@ def minimize(
         raise ValueError(f"method must be one of {sorted(MINIMIZE_METHODS)}, got {method!r}")
     extra: dict[str, Any] = {} if manifold is None else {"manifold": manifold}  # methods need not know manifolds
     if x_scale is not None:
-        if key != "lbfgs":
-            raise ValueError(f"x_scale= is only supported with method='lbfgs', got {method!r}")
+        if key not in ("lbfgs", "bfgs"):
+            raise ValueError(f"x_scale= is only supported with method='lbfgs' or 'bfgs', got {method!r}")
         extra["x_scale"] = x_scale
     if bounds is not None:
         if key != "lbfgs":

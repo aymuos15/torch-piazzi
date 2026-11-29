@@ -8,7 +8,7 @@ from ._common import IterationInfo, OptimizeResult
 from ._dogleg import dogleg
 from ._finite_difference import finite_difference
 from ._gauss_newton import gauss_newton, levenberg_marquardt
-from ._lbfgs import lbfgs
+from ._lbfgs import bfgs, lbfgs
 from ._least_squares import least_squares, least_squares_system
 from ._linear_solvers import LinearSolver, cg_solver, dense_solver
 from ._losses import LOSSES, robust_cost
@@ -40,6 +40,7 @@ __all__ = [
     "OptimizeResult",
     "Product",
     "Subset",
+    "bfgs",
     "cg_solver",
     "correlation_residual",
     "dense_solver",
