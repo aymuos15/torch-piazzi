@@ -253,6 +253,7 @@ def test_a_float32_objective_with_the_default_float64_solve_calls_the_products_i
     torch.testing.assert_close(res.x.double(), torch.tensor([2.5, 1.3], dtype=D), rtol=0.05, atol=0.05)
 
 
+@NEEDS_CG
 def test_a_callable_diagonal_is_called_once_per_model_during_a_run():
     calls = []
 
