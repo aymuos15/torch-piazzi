@@ -39,6 +39,7 @@ build the normal equations yourself.
    lbfgs
    bfgs
    residual_model
+   ResidualBlocks
    LocalQuadraticModel
 
 :doc:`Separable problems <separable>`
@@ -102,6 +103,8 @@ The built-in losses by name are in :data:`LOSSES`.
    cg_solver
    qr_solver
    lsmr_solver
+   schur_solver
+   iterative_schur_solver
 
 Custom solvers follow the :data:`LinearSolver` signature.
 

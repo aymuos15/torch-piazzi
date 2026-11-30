@@ -10,12 +10,21 @@ from ._finite_difference import finite_difference
 from ._gauss_newton import gauss_newton, levenberg_marquardt
 from ._lbfgs import bfgs, lbfgs
 from ._least_squares import least_squares, least_squares_system, residual_model
-from ._linear_solvers import LinearSolver, cg_solver, dense_solver, lsmr_solver, qr_solver
+from ._linear_solvers import (
+    LinearSolver,
+    cg_solver,
+    dense_solver,
+    iterative_schur_solver,
+    lsmr_solver,
+    qr_solver,
+    schur_solver,
+)
 from ._local_quadratic_model import LocalQuadraticModel
 from ._losses import LOSSES, robust_cost, robust_weights
 from ._manifolds import SE3, SO3, Euclidean, Manifold, Product, Subset, se3_exp, se3_log, so3_exp, so3_hat, so3_log
 from ._minimize import MINIMIZE_METHODS, minimize
 from ._progress import print_progress
+from ._residual_blocks import ResidualBlocks
 from ._separable import correlation_residual, varpro_residual
 from ._trf import trf
 
@@ -41,6 +50,7 @@ __all__ = [
     "Manifold",
     "OptimizeResult",
     "Product",
+    "ResidualBlocks",
     "Subset",
     "bfgs",
     "cg_solver",
@@ -49,6 +59,7 @@ __all__ = [
     "dogleg",
     "finite_difference",
     "gauss_newton",
+    "iterative_schur_solver",
     "lbfgs",
     "least_squares",
     "least_squares_system",
@@ -60,6 +71,7 @@ __all__ = [
     "residual_model",
     "robust_cost",
     "robust_weights",
+    "schur_solver",
     "se3_exp",
     "se3_log",
     "so3_exp",

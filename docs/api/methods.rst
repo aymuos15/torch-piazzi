@@ -19,6 +19,12 @@ example a sparse ``J^T J``), use :func:`least_squares_system`.
 .. autofunction:: bfgs
 .. autofunction:: residual_model
 
+For problems whose residuals each depend on a few small blocks of the parameters (bundle adjustment, pose graphs), :class:`ResidualBlocks` assembles the sparse normal equations from the residual of one observation:
+
+.. autoclass:: ResidualBlocks
+   :members: system, value, manifold
+
+
 The solvers take a ``system`` that returns a :class:`LocalQuadraticModel` (or the equivalent tuple):
 
 .. autoclass:: LocalQuadraticModel
