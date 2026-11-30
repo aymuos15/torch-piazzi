@@ -314,14 +314,15 @@ def gauss_newton(
 
     # The scale of H for identity damping (tau * max diag(H), the ridge of Gauss-Newton). A matrix-free model without
     # a diagonal gets an estimate of the largest eigenvalue from a few products, made once, at the first model.
-    norm_estimate: list[float | None] = [None]
+    estimates: dict[str, float] = {}
 
-    def curvature_scale(mc, reduce):
+    def curvature_scale(mc, kind):
+        """``max(diag(H))`` or ``mean(diag(H))``, estimated once from products for a model without the diagonal."""
         if mc.has_diag:
-            return reduce(mc.diag()).item()
-        if norm_estimate[0] is None:
-            norm_estimate[0] = mc._norm_estimate()
-        return norm_estimate[0]
+            return (mc.diag().max() if kind == "max" else mc.diag().mean()).item()
+        if kind not in estimates:
+            estimates[kind] = mc._norm_estimate() if kind == "max" else mc._mean_diag_estimate()
+        return estimates[kind]
 
     def damping_vector(mc, lam, current=False):
         if damping == "identity":
@@ -358,7 +359,7 @@ def gauss_newton(
 
     def gauss_newton_step(mc):
         """The lightly ridged Gauss-Newton step, or None if it is not a descent direction."""
-        ridge = check_ridge * (curvature_scale(mc, torch.mean) if damping == "identity" else 1.0)
+        ridge = check_ridge * (curvature_scale(mc, "mean") if damping == "identity" else 1.0)
         return descent_or_none(mc.g, solve(mc, ridge, current=True))
 
     def gauss_newton_unmoved(mc, x):
@@ -394,7 +395,7 @@ def gauss_newton(
     if mc.g.numel() == 0:  # a manifold with no degrees of freedom (e.g. Subset with every entry fixed)
         return result(0, True, "no free parameters")
     gc = mc.g
-    lam = tau * (curvature_scale(mc, torch.max) if damping == "identity" else 1.0)
+    lam = tau * (curvature_scale(mc, "max") if damping == "identity" else 1.0)
     nu, rejections = 2.0, 0
     ridge_cap = torch.finfo(solve_dtype).max / 8.0  # the largest ridge that H + ridge * D can hold
     short_fallbacks = 0  # Gauss-Newton: gradient steps below step_tol in a row (see below)
@@ -412,7 +413,7 @@ def gauss_newton(
         if gradient_small(gtol, g_max):
             return result(it, True, "gradient below gtol")
         if method == "gn":
-            d = solve(mc, gn_ridge * (curvature_scale(mc, torch.mean) if damping == "identity" else 1.0))
+            d = solve(mc, gn_ridge * (curvature_scale(mc, "mean") if damping == "identity" else 1.0))
             gtd = torch.dot(gc, d).item()
             newton = gtd < 0
             if not newton:  # an indefinite H or an inexact custom solver: fall back to steepest descent

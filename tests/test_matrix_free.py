@@ -183,8 +183,6 @@ X0 = torch.tensor([1.0, 0.5], dtype=D)
 @pytest.mark.parametrize("build", [operator_system, jacobian_system], ids=["operator", "jacobian"])
 def test_gauss_newton_and_lm_on_a_matrix_free_model_find_the_dense_minimum(method, damping, build):
     solver = piazzi.cg_solver(tol=1e-12, max_iter=100) if build is operator_system else piazzi.lsmr_solver()
-    if build is jacobian_system and method == "gn":
-        pytest.skip("covered by the operator model")
     dense = piazzi.gauss_newton(dense_system, X0, method=method, damping=damping, linear_solver="dense", max_iter=100)
     free = piazzi.gauss_newton(build(), X0, method=method, damping=damping, linear_solver=solver, max_iter=100)
     assert dense.converged and free.converged, (dense.message, free.message)
@@ -253,3 +251,55 @@ def test_a_float32_objective_with_the_default_float64_solve_calls_the_products_i
     assert res.x.dtype == torch.float32
     assert seen == {torch.float32}  # the solve ran in float64, the user's products never saw it
     torch.testing.assert_close(res.x.double(), torch.tensor([2.5, 1.3], dtype=D), rtol=0.05, atol=0.05)
+
+
+def test_a_callable_diagonal_is_called_once_per_model_during_a_run():
+    calls = []
+
+    def system(x):
+        r, J = residual_and_jacobian(x)
+        count = [0]
+        calls.append(count)
+
+        def diag():
+            count[0] += 1
+            return (J * J).sum(0)
+
+        return LocalQuadraticModel.from_operator(0.5 * r @ r, J.T @ r, lambda v: J.T @ (J @ v), diag=diag)
+
+    res = piazzi.gauss_newton(system, X0, method="lm", damping="marquardt", max_iter=50)
+    assert res.converged
+    assert max(c[0] for c in calls) == 1
+
+
+def test_a_diagonal_of_the_wrong_size_is_refused():
+    J, r = random_problem()
+    products = (lambda v: J @ v, lambda u: J.T @ u, tuple(J.shape))
+    with pytest.raises(ValueError, match="diag has 7 entries"):
+        LocalQuadraticModel.from_operator(r @ r / 2, J.T @ r, lambda v: J.T @ (J @ v), diag=torch.ones(7, dtype=D))
+    with pytest.raises(ValueError, match="diag has 7 entries"):
+        LocalQuadraticModel.from_jacobian(r @ r / 2, r, products, diag=torch.ones(7, dtype=D))
+    late = LocalQuadraticModel.from_operator(
+        r @ r / 2, J.T @ r, lambda v: J.T @ (J @ v), diag=lambda: torch.ones(7, dtype=D)
+    )
+    with pytest.raises(ValueError, match="diag has 7 entries"):
+        late.diag()
+    with pytest.raises(ValueError, match="columns"):
+        LocalQuadraticModel.from_jacobian(r @ r / 2, r, (products[0], products[1], (40, 9)))
+
+
+def test_a_diagonal_given_as_a_tensor_is_detached():
+    J, r = random_problem()
+    diag = ((J * J).sum(0)).requires_grad_()
+    model = LocalQuadraticModel.from_operator(r @ r / 2, J.T @ r, lambda v: J.T @ (J @ v), diag=diag * 2)
+    assert not model.diag().requires_grad
+
+
+def test_the_mean_diagonal_estimate_is_on_the_scale_of_the_mean_not_the_largest_eigenvalue():
+    gen = torch.Generator().manual_seed(1)
+    J = torch.randn(400, 200, generator=gen, dtype=D)
+    r = torch.randn(400, generator=gen, dtype=D)
+    model = LocalQuadraticModel.from_operator(r @ r / 2, J.T @ r, lambda v: J.T @ (J @ v))
+    mean = float((J * J).sum(0).mean())
+    assert 0.8 * mean < model._mean_diag_estimate(probes=40) < 1.2 * mean
+    assert model._norm_estimate() > 1.5 * mean  # the largest eigenvalue is much larger than the mean diagonal here

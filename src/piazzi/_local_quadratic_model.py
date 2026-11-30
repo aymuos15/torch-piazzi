@@ -133,7 +133,10 @@ class LocalQuadraticModel:
             if shape[0] != r.numel():
                 raise ValueError(f"J has {shape[0]} rows, r has {r.numel()} entries")
             model = cls(loss.detach(), vjp(r).detach().reshape(-1), None, detach_tree(aux))
-            model.J, model.r, model._diag = op, r, diag
+            if shape[1] != model.g.numel():
+                raise ValueError(f"J has {shape[1]} columns, vjp(r) has {model.g.numel()} entries")
+            model.J, model.r = op, r
+            model._diag = diag if diag is None or callable(diag) else _checked_diag(diag, shape[1])
             return model
         if is_sparse(J) and J.layout not in (torch.sparse_coo, torch.sparse_csr, torch.sparse_csc):
             raise ValueError(f"from_jacobian needs a dense, COO, CSR or CSC J, got {J.layout}")
@@ -177,7 +180,7 @@ class LocalQuadraticModel:
         g = g.detach().reshape(-1)
         model = cls(loss.detach(), g, None, detach_tree(aux))
         model._op = Operator(matvec, None, (g.numel(), g.numel()), g.dtype, g.device)
-        model._diag = diag
+        model._diag = diag if diag is None or callable(diag) else _checked_diag(diag, g.numel())
         return model
 
     @classmethod
@@ -301,6 +304,22 @@ class LocalQuadraticModel:
             v = w / estimate
         return estimate if estimate > 0 else 1.0
 
+    def _mean_diag_estimate(self, probes: int = 10) -> float:
+        """An estimate of ``mean(diag(H))``, by Hutchinson's method with ``probes`` fixed random sign vectors.
+
+        For a matrix-free model without a diagonal, whose Gauss-Newton ridge is a fraction of the mean curvature:
+        the largest eigenvalue would make it up to ``n`` times larger. ``z^T H z`` is non-negative for a positive
+        semi-definite ``H``, so the estimate is. The probes are the same on every call (a fixed seed).
+        """
+        n = self.g.numel()
+        gen = torch.Generator().manual_seed(0)
+        total = 0.0
+        for _ in range(probes):
+            z = (torch.randint(0, 2, (n,), generator=gen) * 2 - 1).to(device=self.g.device, dtype=self.g.dtype)
+            total += float(z @ self.matvec(z))
+        estimate = total / (probes * n)
+        return estimate if estimate > 0 else self._norm_estimate()
+
     def _require_h(self, who: str) -> None:
         """Raise a :class:`ValueError` unless ``H`` is available (for a solver that reads it, not only products)."""
         if self._matrix_free:
@@ -315,7 +334,7 @@ class LocalQuadraticModel:
         The products of a matrix-free model cannot be inspected: only ``g`` (and the diagonal, if given) is.
         """
         if self._matrix_free:
-            return all_finite(self.g) and (self._diag is None or all_finite(_diag_of(self._diag)))
+            return all_finite(self.g) and (self._diag is None or all_finite(self.diag()))  # diag(): called once
         curvature = self._H if self._H is not None else self.J
         assert curvature is not None and not isinstance(curvature, Operator)
         return all_finite(self.g) and all_finite(curvature)
@@ -339,7 +358,7 @@ class LocalQuadraticModel:
                     "(or use damping='identity' with a solver that does not need it)"
                 )
             if not isinstance(self._diag, torch.Tensor):
-                self._diag = _diag_of(self._diag)  # called once
+                self._diag = _checked_diag(self._diag(), self.g.numel())  # the function is called once
             return self._diag
         if self._H is None:
             assert self.J is not None and not isinstance(self.J, Operator)
@@ -439,6 +458,14 @@ def _default_solver(kind: str) -> LinearSolver:
 
 def _diag_of(diag: torch.Tensor | Callable[[], torch.Tensor]) -> torch.Tensor:
     return diag if isinstance(diag, torch.Tensor) else diag().detach().reshape(-1)
+
+
+def _checked_diag(diag: torch.Tensor, n: int) -> torch.Tensor:
+    """The diagonal as a detached tensor of shape ``(n,)``, or a :class:`ValueError` if it has another size."""
+    diag = diag.detach().reshape(-1)
+    if diag.numel() != n:
+        raise ValueError(f"diag has {diag.numel()} entries, the model has {n} variables")
+    return diag
 
 
 def system_loss(out: Any) -> torch.Tensor:

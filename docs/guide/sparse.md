@@ -34,7 +34,7 @@ The diagonal of `H` is the one thing that costs `n` products for an operator, so
 | `diag=` | `damping="marquardt"` | `damping="identity"` | CG preconditioner |
 |---|---|---|---|
 | given (a vector, or a function called once; a kernel can often accumulate the squared column norms of `J` for free) | works | works | Jacobi |
-| not given | raises a `ValueError` that says why | works: the scale of `H` that sets the initial damping and the ridge is estimated once, with 10 power-iteration products at the first point | none |
+| not given | raises a `ValueError` that says why | works: the scale of `H` that sets the initial damping and the ridge is estimated once, at the first point: the largest eigenvalue (initial damping) from 10 power-iteration products, and the mean diagonal (the ridge of Gauss-Newton) from 10 Hutchinson probes | none |
 
 The estimate and the products of CG and LSMR are not counted in the result (`n_system` and `n_fun` count evaluations of your `system`, not products; a counter for them is #77).
 
