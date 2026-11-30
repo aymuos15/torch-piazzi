@@ -79,9 +79,10 @@ def test_without_value_fun_every_trial_costs_a_system_evaluation():
     assert with_value.n_fun > 0 and len(calls) == with_value.n_system  # the trials cost the loss alone
     calls.clear()
     without = piazzi.least_squares_system(system, x0, max_step=1e3)
-    # The same run, counted the same way, but every value-only trial calls the whole system.
-    assert (without.n_system, without.n_fun) == (with_value.n_system, with_value.n_fun)
-    assert len(calls) == without.n_system + without.n_fun
+    # The same run, but every trial that is only compared is a full evaluation of the system, counted in n_system
+    # (and kept if the trial is accepted: see tests/test_trial_reuse.py).
+    assert without.n_fun == 0 and len(calls) == without.n_system
+    assert with_value.n_system <= without.n_system <= with_value.n_system + with_value.n_fun
     torch.testing.assert_close(without.x, with_value.x)
 
 
