@@ -6,6 +6,9 @@ import torch
 import piazzi
 from piazzi._local_quadratic_model import LocalQuadraticModel
 
+# What every model with a stored H gives a linear solver.
+BASIC = frozenset({"H", "matvec", "diag"})
+
 F64 = torch.float64
 METHODS = ["lm", "gn", "dogleg", "trf"]
 CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse (CSR|CSC|BSR|BSC) tensor support is in beta:UserWarning")
@@ -320,7 +323,7 @@ def test_a_loss_with_a_negative_derivative_keeps_its_indefinite_normal_equations
     assert torch.isfinite(model.g).all() and torch.isfinite(model.H).all()
     torch.testing.assert_close(model.g, J.T @ (d1 * r))
     torch.testing.assert_close(model.H, J.T @ (d1[:, None] * J))
-    assert model.capabilities == {"H"}  # a solver that needs J (QR, LSMR) is refused
+    assert model.capabilities == BASIC  # a solver that needs J (QR, LSMR) is refused
     with pytest.raises(ValueError, match=r"needs.*J"):
         piazzi.least_squares(lambda x: J @ x - b, x, loss=redescending, f_scale=0.5, linear_solver="qr")
     res = piazzi.least_squares(lambda x: J @ x - b, x, loss=redescending, f_scale=0.5)

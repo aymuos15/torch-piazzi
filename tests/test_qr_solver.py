@@ -6,6 +6,9 @@ import torch
 import piazzi
 from piazzi._local_quadratic_model import LocalQuadraticModel
 
+# What every model with a stored H gives a linear solver.
+BASIC = frozenset({"H", "matvec", "diag"})
+
 F64 = torch.float64
 CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse (CSR|CSC|BSR|BSC) tensor support is in beta:UserWarning")
 
@@ -24,7 +27,7 @@ def jacobian_model(J, r):
 def test_from_jacobian_gives_the_gradient_and_forms_h_only_when_asked():
     J, r = random_problem(30, 4)
     model = jacobian_model(J, r)
-    assert model.capabilities == {"H", "J", "J_dense"}
+    assert model.capabilities == BASIC | {"J", "J_dense"}
     assert torch.allclose(model.g, J.T @ r)
     # diag, matvec and the finiteness check do not form H = J^T J ...
     v = torch.arange(4, dtype=F64)
@@ -57,7 +60,7 @@ def test_from_jacobian_rejects_a_block_layout():
 def test_as_normal_forms_h_and_lets_go_of_the_jacobian():
     J, r = random_problem(30, 4)
     normal = jacobian_model(J, r)._as_normal()
-    assert normal.J is None and normal.r is None and normal.capabilities == {"H"}
+    assert normal.J is None and normal.r is None and normal.capabilities == BASIC
     assert torch.allclose(normal.H, J.T @ J)
     assert normal._as_normal() is normal
 
@@ -105,7 +108,7 @@ def test_qr_needs_a_dense_jacobian(layout):
     J, r = random_problem(8, 3)
     sparse = {"coo": J.to_sparse_coo, "csr": J.to_sparse_csr, "csc": J.to_sparse_csc}[layout]()
     model = jacobian_model(sparse, r)
-    assert model.capabilities == {"H", "J"}
+    assert model.capabilities == BASIC | {"J"}
     with pytest.raises(ValueError, match=r"needs.*J_dense"):
         model._solve(torch.zeros(3, dtype=F64), piazzi.qr_solver())
 

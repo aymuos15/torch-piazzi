@@ -13,11 +13,11 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Callable
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
-from ._sparse import diagonal, entries, is_sparse, matvec
+from ._sparse import Operator, diagonal, entries, is_sparse
 
 if TYPE_CHECKING:
     from ._local_quadratic_model import LocalQuadraticModel
@@ -49,6 +49,9 @@ def dense_solver(model: LocalQuadraticModel, damping: torch.Tensor) -> torch.Ten
     return torch.linalg.solve(H + torch.diag(damping), -model.g)
 
 
+cast(Any, dense_solver).requires = frozenset({"H"})  # a matrix-free model has none
+
+
 def qr_solver() -> LinearSolver:
     """Make a solver that works on the Jacobian by QR, without forming ``J^T J``.
 
@@ -78,7 +81,8 @@ class _QRSolver:
 
     def __call__(self, model: LocalQuadraticModel, damping: torch.Tensor) -> torch.Tensor:
         J, r = model.J, model.r
-        assert J is not None and r is not None  # the model has the "J" capability: `requires` says so
+        # the model has the "J" and "J_dense" capabilities: `requires` says so, and only a tensor is dense
+        assert isinstance(J, torch.Tensor) and r is not None
         factor = model._cache.get("qr")
         if factor is None:
             m, n = J.shape
@@ -141,10 +145,10 @@ def cg_solver(
         ) from err
 
     def solve(model, damping):
-        H, g = model.H, model.g
+        g = model.g
         precond: Callable | None
         if preconditioner == "jacobi":
-            inv_diag = 1.0 / (diagonal(H) + damping).clamp(min=torch.finfo(H.dtype).tiny)
+            inv_diag = 1.0 / (model.diag() + damping).clamp(min=torch.finfo(g.dtype).tiny)
 
             def jacobi(v):
                 return v * (inv_diag if v.dim() == 1 else inv_diag[:, None])
@@ -153,10 +157,14 @@ def cg_solver(
         elif preconditioner is None:
             precond = None
         else:
-            precond = preconditioner(H, damping)
+            precond = preconditioner(model.H, damping)
 
         def matmul(v):
-            return (H @ v if v.dim() == 2 else matvec(H, v)) + (damping * v if v.dim() == 1 else damping[:, None] * v)
+            if v.dim() == 1:
+                return model.matvec(v) + damping * v
+            # (n, k): one product for each column (k is 1 for CG), or one matrix product with an explicit H
+            hv = model.H @ v if not model._matrix_free else torch.stack([model.matvec(c) for c in v.unbind(1)], 1)
+            return hv + damping[:, None] * v
 
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", "CG terminated", UserWarning)
@@ -179,6 +187,9 @@ def cg_solver(
                 d = -(precond(g) if precond is not None else g)
                 return d if torch.isfinite(d).all() else -g
 
+    # What the model must give: products always, its diagonal for Jacobi, H itself for a callable preconditioner.
+    needs = {"matvec", "diag"} if preconditioner == "jacobi" else {"matvec"} if preconditioner is None else {"H"}
+    cast(Any, solve).requires = frozenset(needs)
     return solve
 
 
@@ -249,15 +260,19 @@ class _LSMRSolver:
         J, r = model.J, model.r
         assert J is not None and r is not None  # the model has the "J" capability: `requires` says so
         n = J.shape[1]
+        if isinstance(J, Operator):  # a Jacobian given as products
+            jv, jtu = J.forward, J.adjoint
+        else:
+            Jt = torch.adjoint(J)  # what lsmr itself does for a tensor: it also works for a CSR matrix
+            jv, jtu = J.matmul, Jt.matmul
         if bool((damping == damping[0]).all()):  # uniform damping: LSMR's own `damp`, and it takes J as it is
             scale = None
             damp = float(damping[0].sqrt())
-            A, Armat = J, None
+            A, Armat = (jv, jtu) if isinstance(J, Operator) else (J, None)
         else:  # d = y / scale makes the damping of y uniform; J is not copied, only its products are scaled
             scale = damping.clamp(min=torch.finfo(damping.dtype).tiny).sqrt()
             damp = 1.0
-            Jt = torch.adjoint(J)  # what lsmr itself does for a tensor: it also works for a CSR matrix
-            A, Armat = (lambda v: J.matmul(v / scale)), (lambda u: Jt.matmul(u) / scale)
+            A, Armat = (lambda v: jv(v / scale)), (lambda u: jtu(u) / scale)
         y, _ = self.lsmr(
             A,
             -r,
