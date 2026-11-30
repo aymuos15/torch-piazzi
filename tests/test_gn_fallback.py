@@ -100,3 +100,22 @@ def test_the_noise_floor_exit_is_not_taken_on_a_fallback_step():
     res = piazzi.gauss_newton(noisy, X0, method="gn")
     assert not res.converged, (res.x, res.message)
     assert res.message == "line search failed"
+
+
+@pytest.mark.parametrize("damping", ["identity", "marquardt"])
+def test_lm_float32_solve_many_rejections_does_not_overflow(damping):
+    """Regression (#74): lam grew by 2^210 over max_rejections rejections and overflowed float32."""
+    t = torch.linspace(0, 1, 40, dtype=torch.float64)
+    V = torch.stack([t**k for k in range(10)], dim=1).float()
+    y = V @ torch.ones(10)
+    res = piazzi.least_squares(
+        lambda c: V @ c - y,
+        torch.zeros(10),
+        method="lm",
+        damping=damping,
+        solve_dtype=torch.float32,
+        max_iter=200,
+        step_tol=1e-9,
+    )
+    assert torch.isfinite(res.x).all()
+    assert res.message

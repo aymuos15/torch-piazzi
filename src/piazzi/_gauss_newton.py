@@ -365,6 +365,7 @@ def gauss_newton(
     gc = mc.g
     lam = tau * (mc.diag().max().item() if damping == "identity" else 1.0)
     nu, rejections, have_sys = 2.0, 0, True
+    lam_cap = math.sqrt(torch.finfo(solve_dtype).max)  # 1.8e19 in float32, 1.3e154 in float64
     short_fallbacks = 0  # Gauss-Newton: gradient steps below step_tol in a row (see below)
     # Levenberg-Marquardt state carried across rejected trials. It is set whenever rejections == 0,
     # which holds at the first iteration and after every accepted step, before it is read.
@@ -503,7 +504,10 @@ def gauss_newton(
             if stop:
                 return result(it + 1, False, "stopped by callback")
         else:
-            lam *= nu
+            # Capped so that lam (and lam * diag) stays finite in solve_dtype: over max_rejections
+            # rejections lam grows by 2^210, which overflows float32 (the run then ends below as
+            # "too many rejected steps in a row" instead of raising in the solve).
+            lam = min(lam * nu, lam_cap)
             nu *= 2.0
             rejections += 1
             stop = notify(it, f_start, False)
