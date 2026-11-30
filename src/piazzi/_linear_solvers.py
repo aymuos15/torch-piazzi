@@ -356,7 +356,8 @@ class _SchurSolver:
 
     def _blocks(self, model: LocalQuadraticModel):
         """``(U, W, W^T, V)`` of ``H`` before damping, read once per model and kept with it."""
-        cached = model._cache.get("schur")
+        key = f"schur:{self.n_eliminate}:{self.block_size}"  # another split of the same model has other blocks
+        cached = model._cache.get(key)
         if cached is not None:
             return cached
         rows, cols, values, n_r, V = _read_arrow(model.H, self.n_eliminate, self.block_size)
@@ -371,7 +372,7 @@ class _SchurSolver:
         W = torch.sparse_coo_tensor(
             torch.stack([rows[m], cols[m] - n_r]), values[m], (n_r, self.n_eliminate), check_invariants=False
         ).coalesce()
-        blocks = model._cache["schur"] = (U, W, W.t().to_dense(), V)
+        blocks = model._cache[key] = (U, W, W.t().to_dense(), V)
         return blocks
 
     def __call__(self, model: LocalQuadraticModel, damping: torch.Tensor) -> torch.Tensor:
@@ -428,7 +429,9 @@ def iterative_schur_solver(
         - :func:`piazzi.schur_solver`
         - :func:`piazzi.cg_solver`
 
-    Example (skipped when the doctests run without the optional torchsparsegradutils)::
+    The example is skipped when the doctests run without the optional torchsparsegradutils.
+
+    Example::
 
         >>> gen = torch.Generator().manual_seed(0)
         >>> J = torch.zeros(30, 6, dtype=torch.float64)  # 2 camera variables, then 2 points of 2 variables each
@@ -474,7 +477,8 @@ class _IterativeSchurSolver:
 
     def _blocks(self, model: LocalQuadraticModel):
         """``(U, W, W^T, V, pairs)`` of ``H`` before damping, all sparse or small, kept with the model."""
-        cached = model._cache.get("iterative_schur")
+        key = f"iterative_schur:{self.n_eliminate}:{self.block_size}"
+        cached = model._cache.get(key)
         if cached is not None:
             return cached
         b = self.block_size
@@ -491,12 +495,12 @@ class _IterativeSchurSolver:
         Wt = W.t().coalesce()
         # For the diagonal of W V^-1 W^T: each (row, point block) pair holds a row of W restricted to that block.
         wr, wc = W.indices()
-        key = wr * V.shape[0] + wc // b
-        unique, inverse = torch.unique(key, return_inverse=True)
+        pair_key = wr * V.shape[0] + wc // b
+        unique, inverse = torch.unique(pair_key, return_inverse=True)
         pair_values = torch.zeros(unique.numel(), b, dtype=V.dtype, device=V.device)
         pair_values[inverse, wc % b] = W.values()
         pairs = (pair_values, unique % V.shape[0], unique // V.shape[0])
-        blocks = model._cache["iterative_schur"] = (U, W, Wt, V, pairs)
+        blocks = model._cache[key] = (U, W, Wt, V, pairs)
         return blocks
 
     def __call__(self, model: LocalQuadraticModel, damping: torch.Tensor) -> torch.Tensor:
@@ -525,8 +529,11 @@ class _IterativeSchurSolver:
         diag_U = diagonal(U)
         if self.preconditioner == "jacobi":
             wvw = torch.einsum("pk,pkl,pl->p", pair_values, V_inv[pair_block], pair_values)
-            diag_S = (diag_U + d_c_damp).index_add(0, pair_row, -wvw)
-            inv_diag = 1.0 / diag_S.clamp(min=torch.finfo(diag_S.dtype).tiny)
+            base = (diag_U + d_c_damp).clamp(min=torch.finfo(wvw.dtype).tiny)
+            diag_S = base.index_add(0, pair_row, -wvw)
+            # S is positive definite, but its diagonal is a difference: where rounding leaves it at (or below) the
+            # noise of the terms, use the diagonal of U + damping, the scale of what was subtracted.
+            inv_diag = 1.0 / torch.where(diag_S > torch.finfo(wvw.dtype).eps * base, diag_S, base)
 
             def jacobi(v):
                 return v * (inv_diag if v.dim() == 1 else inv_diag[:, None])
@@ -550,8 +557,11 @@ class _IterativeSchurSolver:
             except RuntimeError as err:
                 if "breakdown" not in str(err):
                     raise
-                diag_H = torch.cat([diag_U, torch.diagonal(V0, dim1=1, dim2=2).reshape(-1)]) + damping
-                return -model.g / diag_H.clamp(min=torch.finfo(diag_H.dtype).tiny)
+                d_c = None
+        if d_c is None or not torch.isfinite(d_c).all():
+            # CG broke down or gave a non-finite step: the Jacobi-scaled gradient step, a descent direction.
+            diag_H = torch.cat([diag_U, torch.diagonal(V0, dim1=1, dim2=2).reshape(-1)]) + damping
+            return -model.g / diag_H.clamp(min=torch.finfo(diag_H.dtype).tiny)
         d_p = -v_inv(g_p + mm(Wt, d_c))
         return torch.cat([d_c, d_p])
 

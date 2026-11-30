@@ -98,10 +98,11 @@ def test_the_blocks_of_h_are_read_once_per_model():
     model = model_of((J.T @ J).to_sparse_coo(), J, r)
     step = solver()
     step(model, damping_of("uniform"))
-    cached = model._cache["schur"]
+    key = f"schur:{N_E}:{PT_DOF}"
+    cached = model._cache[key]
     for value in (1.0, 10.0):  # a rejected trial raises the damping
         d = step(model, torch.full((N_R + N_E,), value, dtype=torch.float64))
-        assert model._cache["schur"] is cached
+        assert model._cache[key] is cached
         expected = torch.linalg.solve(J.T @ J + value * torch.eye(N_R + N_E, dtype=torch.float64), -(J.T @ r))
         torch.testing.assert_close(d, expected, rtol=1e-9, atol=1e-11)
 
@@ -234,9 +235,30 @@ def test_the_iterative_solver_reads_h_once_per_model():
     model = model_of((J.T @ J).to_sparse_coo(), J, r)
     it = iterative()
     it(model, damping_of("uniform"))
-    cached = model._cache["iterative_schur"]
+    key = f"iterative_schur:{N_E}:{PT_DOF}"
+    cached = model._cache[key]
     it(model, damping_of("per-variable"))
-    assert model._cache["iterative_schur"] is cached
+    assert model._cache[key] is cached
+
+
+@NEEDS_CG
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda n_e: piazzi.schur_solver(n_e, PT_DOF),
+        lambda n_e: piazzi.iterative_schur_solver(n_e, PT_DOF, tol=1e-12),
+    ],
+    ids=["dense", "iterative"],
+)
+def test_the_block_cache_depends_on_the_split(make):
+    """Another split of the same model is read again (and refused here), not served from the first split's blocks."""
+    J, r = arrow_jacobian()
+    model = model_of((J.T @ J).to_sparse_coo(), J, r)
+    damping = damping_of("uniform")
+    make(N_E)(model, damping)
+    # Eliminating one block more takes in a block of variables that is coupled to the points.
+    with pytest.raises(ValueError, match="block diagonal"):
+        make(N_E + PT_DOF)(model, damping)
 
 
 @NEEDS_CG
@@ -294,3 +316,37 @@ def test_the_iterative_solver_checks_the_structure_of_h():
 def test_invalid_iterative_arguments_are_refused(kwargs, match):
     with pytest.raises(ValueError, match=match):
         piazzi.iterative_schur_solver(**kwargs)
+
+
+@NEEDS_CG
+def test_a_non_positive_diagonal_of_the_reduced_matrix_does_not_blow_up_the_preconditioner():
+    """Rounding can leave diag(S) = diag(U) + damping - diag(W V^-1 W^T) at or below zero (here: an H that makes it
+    negative): the Jacobi preconditioner must stay on the scale of diag(U) + damping, not divide by a tiny number."""
+    J, r = arrow_jacobian()
+    H = (J.T @ J).clone()
+    H[0, 0] *= 1e-3  # the first camera variable now has a negative diagonal in S
+    model = model_of(H.to_sparse_coo(), J, r)
+    damping = torch.full((N_R + N_E,), 1e-9, dtype=torch.float64)
+    step = iterative(tol=1e-8)
+    seen = {}
+    real_cg = step.linear_cg
+
+    def spy(matmul, rhs, **kwargs):
+        seen["scale"] = kwargs["preconditioner"](torch.ones(N_R, dtype=torch.float64))
+        return real_cg(matmul, rhs, **kwargs)
+
+    step.linear_cg = spy
+    step(model, damping)
+    assert seen["scale"].max() < 1e12
+
+
+@NEEDS_CG
+def test_a_non_finite_cg_result_gives_the_scaled_gradient_step():
+    J, r = arrow_jacobian()
+    model = model_of((J.T @ J).to_sparse_coo(), J, r)
+    damping = damping_of("uniform")
+    step = iterative()
+    step.linear_cg = lambda matmul, rhs, **kwargs: torch.full_like(rhs, float("nan"))
+    d = step(model, damping)
+    diag_h = torch.diagonal(J.T @ J) + damping
+    torch.testing.assert_close(d, -(J.T @ r) / diag_h)

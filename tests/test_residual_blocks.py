@@ -209,3 +209,10 @@ def test_the_arguments_are_checked():
         build(loss="nope")
     with pytest.raises(ValueError, match="x has 5 entries"):
         build().system(torch.zeros(5, dtype=F64))
+
+
+def test_no_observation_is_refused_with_a_clear_error():
+    with pytest.raises(ValueError, match="at least one observation"):
+        piazzi.ResidualBlocks(lambda p: p, groups=[(piazzi.Euclidean(2), 3)], index=[torch.empty(0, dtype=torch.long)])
+    with pytest.raises(ValueError, match="one tensor per argument"):
+        piazzi.ResidualBlocks(lambda p: p, groups=[(piazzi.Euclidean(2), 3)], index=[], arguments=[])

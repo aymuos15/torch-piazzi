@@ -181,7 +181,11 @@ class ResidualBlocks:
             raise ValueError("without `arguments`, give one index tensor per group")
         if any(not 0 <= a < len(self._groups) for a in args):
             raise ValueError(f"arguments must be positions in groups (0 to {len(self._groups) - 1}), got {args!r}")
+        if not index:
+            raise ValueError("index must have one tensor per argument of residual, got none")
         n_obs = index[0].shape[0]
+        if n_obs < 1:
+            raise ValueError("there must be at least one observation")
         for k, idx in enumerate(index):
             if idx.dim() != 1 or idx.shape[0] != n_obs:
                 raise ValueError(f"index[{k}] must have shape ({n_obs},), got {tuple(idx.shape)}")
@@ -292,7 +296,9 @@ class ResidualBlocks:
     def system(self, x: torch.Tensor) -> LocalQuadraticModel:
         """The loss, gradient and sparse ``H`` at ``x``, as a :class:`piazzi.LocalQuadraticModel`.
 
-        The result owns its tensors (they are new at every call), so the solvers keep them without a copy.
+        ``loss``, ``g`` and the values of ``H`` are new at every call, so the solvers keep them without a copy; the
+        sparse indices of ``H`` are the pattern cached for the indices, shared by every model, and must not be
+        modified in place.
 
         Args:
             x (Tensor): the parameters, of shape ``(sum(count * ambient_size),)``, on any device and in any
