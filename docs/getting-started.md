@@ -21,7 +21,7 @@ Optional extras add third-party backends and solvers:
 | `piazzi[scipy]` | {doc}`guide/backends`: `piazzi.scipy.least_squares` and `piazzi.scipy.minimize` |
 | `piazzi[pypose]` | {doc}`guide/backends`: `piazzi.pypose.least_squares`, PyPose's Gauss-Newton and Levenberg-Marquardt, also on `LieTensor` parameters |
 | `piazzi[torchmin]` | {doc}`guide/backends`: `piazzi.torchmin.minimize`, wrapping pytorch-minimize |
-| `piazzi[sparse]` | {func}`piazzi.cg_solver` (conjugate gradients from torchsparsegradutils), the default linear solver for a sparse Hessian |
+| `piazzi[sparse]` | {func}`piazzi.cg_solver` (conjugate gradients from torchsparsegradutils), the default linear solver for a sparse Hessian, and {func}`piazzi.lsmr_solver` (LSMR on the Jacobian) |
 
 ```bash
 pip install "piazzi[scipy,pypose,torchmin,sparse]"

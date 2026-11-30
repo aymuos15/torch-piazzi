@@ -26,8 +26,9 @@ The methods :func:`minimize` knows by name are in :data:`MINIMIZE_METHODS`.
 :doc:`Method-specific solvers <methods>`
 ----------------------------------------
 
-The algorithms behind the interfaces, with every setting exposed. Use them directly when you
-build the normal equations yourself.
+The algorithms behind the interfaces, with every setting exposed, and the objects that build
+their normal equations. Use them directly for one method's full control; for a system that you
+assemble yourself, :func:`least_squares_system` chooses the method by name.
 
 .. autosummary::
    :nosignatures:
