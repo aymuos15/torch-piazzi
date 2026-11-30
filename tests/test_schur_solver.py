@@ -1,0 +1,179 @@
+"""Tests of :func:`piazzi.schur_solver` on small bundle-adjustment-shaped problems."""
+
+import pytest
+import torch
+
+import piazzi
+from piazzi._local_quadratic_model import LocalQuadraticModel
+
+CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse (CSR|CSC|BSR|BSC) tensor support is in beta:UserWarning")
+N_CAM, CAM_DOF, N_PT, PT_DOF = 3, 4, 8, 3
+N_R, N_E = N_CAM * CAM_DOF, N_PT * PT_DOF
+
+
+def arrow_jacobian(dtype=torch.float64, seed=0):
+    """The rows of an observation (camera c, point p) see the 4 variables of camera c and the 3 of point p only."""
+    gen = torch.Generator().manual_seed(seed)
+    rows = []
+    for p in range(N_PT):
+        for c in range(N_CAM):
+            if (p + c) % 3 == 2:  # a point is not seen by every camera
+                continue
+            block = torch.zeros(3, N_R + N_E, dtype=dtype)  # 3 residuals: the problem has more rows than unknowns
+            block[:, c * CAM_DOF : (c + 1) * CAM_DOF] = torch.randn(3, CAM_DOF, generator=gen, dtype=dtype)
+            block[:, N_R + p * PT_DOF : N_R + (p + 1) * PT_DOF] = torch.randn(3, PT_DOF, generator=gen, dtype=dtype)
+            rows.append(block)
+    J = torch.cat(rows)
+    r = torch.randn(J.shape[0], generator=gen, dtype=dtype)
+    return J, r
+
+
+def model_of(H, J, r):
+    return LocalQuadraticModel.from_normal(0.5 * r @ r, J.T @ r, H)
+
+
+def solver():
+    return piazzi.schur_solver(n_eliminate=N_E, block_size=PT_DOF)
+
+
+def damping_of(kind, dtype=torch.float64):
+    n = N_R + N_E
+    if kind == "uniform":
+        return torch.full((n,), 0.3, dtype=dtype)
+    return torch.linspace(0.05, 2.0, n, dtype=dtype)  # Marquardt-like: one value per variable
+
+
+@CSR_BETA
+@pytest.mark.parametrize("layout", ["dense", "coo", "csr", "csc"])
+@pytest.mark.parametrize("kind", ["uniform", "per-variable"])
+def test_the_schur_step_is_the_dense_step(layout, kind):
+    J, r = arrow_jacobian()
+    H = J.T @ J
+    H = {"dense": H, "coo": H.to_sparse_coo(), "csr": H.to_sparse_csr(), "csc": H.to_sparse_csc()}[layout]
+    damping = damping_of(kind)
+    expected = piazzi.dense_solver(model_of(J.T @ J, J, r), damping)
+    d = solver()(model_of(H, J, r), damping)
+    torch.testing.assert_close(d, expected, rtol=1e-9, atol=1e-11)
+
+
+def test_duplicates_of_an_uncoalesced_coo_matrix_are_summed():
+    J, r = arrow_jacobian()
+    H = (J.T @ J).to_sparse_coo()
+    idx, val = H.indices(), H.values()
+    # every entry stored twice, as half its value each
+    twice = torch.sparse_coo_tensor(
+        torch.cat([idx, idx], dim=1), torch.cat([val / 2, val / 2]), H.shape, check_invariants=True
+    )
+    assert not twice.is_coalesced()
+    damping = damping_of("uniform")
+    expected = piazzi.dense_solver(model_of(J.T @ J, J, r), damping)
+    torch.testing.assert_close(solver()(model_of(twice, J, r), damping), expected, rtol=1e-9, atol=1e-11)
+
+
+def test_float32_gives_a_float32_step_close_to_the_dense_one():
+    J, r = arrow_jacobian(torch.float32)
+    damping = damping_of("uniform", torch.float32)
+    expected = piazzi.dense_solver(model_of(J.T @ J, J, r), damping)
+    d = solver()(model_of((J.T @ J).to_sparse_coo(), J, r), damping)
+    assert d.dtype == torch.float32
+    torch.testing.assert_close(d, expected, rtol=2e-3, atol=2e-4)
+
+
+def test_an_indefinite_reduced_matrix_falls_back_to_lu():
+    """Cholesky fails on S (a float32 rounding in practice, here a matrix that is not positive definite)."""
+    J, r = arrow_jacobian()
+    H = J.T @ J
+    H[:N_R, :N_R] -= 50.0 * torch.eye(N_R, dtype=torch.float64)  # S = U - W V^-1 W^T is then indefinite
+    damping = damping_of("uniform")
+    assert torch.linalg.cholesky_ex(H + torch.diag(damping))[1].item() != 0  # the dense system is indefinite too
+    expected = torch.linalg.solve(H + torch.diag(damping), -(J.T @ r))
+    d = solver()(model_of(H.to_sparse_coo(), J, r), damping)
+    torch.testing.assert_close(d, expected, rtol=1e-8, atol=1e-10)
+
+
+def test_the_blocks_of_h_are_read_once_per_model():
+    J, r = arrow_jacobian()
+    model = model_of((J.T @ J).to_sparse_coo(), J, r)
+    step = solver()
+    step(model, damping_of("uniform"))
+    cached = model._cache["schur"]
+    for value in (1.0, 10.0):  # a rejected trial raises the damping
+        d = step(model, torch.full((N_R + N_E,), value, dtype=torch.float64))
+        assert model._cache["schur"] is cached
+        expected = torch.linalg.solve(J.T @ J + value * torch.eye(N_R + N_E, dtype=torch.float64), -(J.T @ r))
+        torch.testing.assert_close(d, expected, rtol=1e-9, atol=1e-11)
+
+
+def test_an_eliminated_part_that_is_not_block_diagonal_is_refused():
+    J, r = arrow_jacobian()
+    H = J.T @ J
+    H[N_R, N_R + PT_DOF] = H[N_R + PT_DOF, N_R] = 0.5  # couples point 0 and point 1
+    with pytest.raises(ValueError, match="block diagonal"):
+        solver()(model_of(H.to_sparse_coo(), J, r), damping_of("uniform"))
+    # The wrong block size is the same mistake.
+    J, r = arrow_jacobian()
+    with pytest.raises(ValueError, match="block diagonal"):
+        piazzi.schur_solver(n_eliminate=N_E, block_size=1)(
+            model_of((J.T @ J).to_sparse_coo(), J, r), damping_of("uniform")
+        )
+
+
+@pytest.mark.parametrize(
+    ("n_eliminate", "block_size"),
+    [(0, 3), (7, 3), (3, 0), (3, -1), (2, 3)],
+    ids=["zero", "not-a-multiple", "no-block", "negative", "smaller"],
+)
+def test_invalid_arguments_are_refused(n_eliminate, block_size):
+    with pytest.raises(ValueError, match=r"block_size|n_eliminate"):
+        piazzi.schur_solver(n_eliminate=n_eliminate, block_size=block_size)
+
+
+def test_eliminating_every_variable_is_refused_at_the_solve():
+    J, r = arrow_jacobian()
+    model = model_of((J.T @ J).to_sparse_coo(), J, r)
+    with pytest.raises(ValueError, match="no variable to keep"):
+        piazzi.schur_solver(n_eliminate=N_R + N_E, block_size=PT_DOF)(model, damping_of("uniform"))
+
+
+def linear_problem(seed=1):
+    """A least-squares problem with the arrow structure: residuals J x - b, so every solver reaches the same minimum."""
+    J, r = arrow_jacobian(seed=seed)
+    b = -r
+    return J, b
+
+
+@pytest.mark.parametrize("method", ["lm", "gn"])
+@pytest.mark.parametrize("damping", ["identity", "marquardt"])
+def test_gauss_newton_with_the_schur_solver_reaches_the_same_minimum(method, damping):
+    J, b = linear_problem()
+    Hs = (J.T @ J).to_sparse_coo()
+
+    def system(x):
+        r = J @ x - b
+        return LocalQuadraticModel.from_normal(0.5 * r @ r, J.T @ r, Hs)
+
+    x0 = torch.zeros(N_R + N_E, dtype=torch.float64)
+    exact = torch.linalg.lstsq(J, b[:, None]).solution[:, 0]
+    options = {"method": method, "damping": damping, "step_tol": 1e-10, "max_iter": 200, "max_step": 1e3}
+    dense = piazzi.gauss_newton(system, x0, linear_solver="dense", **options)
+    schur = piazzi.gauss_newton(system, x0, linear_solver=solver(), **options)
+    assert dense.converged and schur.converged, (dense.message, schur.message)
+    torch.testing.assert_close(schur.x, exact, rtol=1e-6, atol=1e-8)
+    # An exact step is the same step: the same iterations and evaluations as the dense solve.
+    assert (schur.n_iter, schur.n_system, schur.n_fun) == (dense.n_iter, dense.n_system, dense.n_fun)
+
+
+def test_a_sparse_jacobian_model_gives_the_schur_solver_its_h():
+    """A model made with from_jacobian forms H on demand: the solver reads it like any other model."""
+    J, b = linear_problem()
+    Js = J.to_sparse_coo()
+
+    def system(x):
+        r = J @ x - b
+        return LocalQuadraticModel.from_jacobian(0.5 * r @ r, r, Js)
+
+    x0 = torch.zeros(N_R + N_E, dtype=torch.float64)
+    res = piazzi.gauss_newton(system, x0, linear_solver=solver(), step_tol=1e-10, max_step=1e3)
+    exact = torch.linalg.lstsq(J, b[:, None]).solution[:, 0]
+    assert res.converged
+    torch.testing.assert_close(res.x, exact, rtol=1e-6, atol=1e-8)

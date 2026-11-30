@@ -102,6 +102,7 @@ The built-in losses by name are in :data:`LOSSES`.
    cg_solver
    qr_solver
    lsmr_solver
+   schur_solver
 
 Custom solvers follow the :data:`LinearSolver` signature.
 

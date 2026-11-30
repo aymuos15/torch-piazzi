@@ -42,7 +42,7 @@ print(res.x, res.message)  # tensor([2.5026, 1.3005]) step below step_tol; loss=
 - **[Separable problems](https://cai4cai.github.io/torch-piazzi/guide/separable.html):** variable projection eliminates the parameters a model is linear in, and correlation maximisation an unknown gain and offset, as residuals for `least_squares`.
 - **[Black-box objectives](https://cai4cai.github.io/torch-piazzi/guide/least-squares.html):** `finite_difference` makes a function that autograd cannot see through usable by every solver.
 - **[Manifolds](https://cai4cai.github.io/torch-piazzi/guide/manifolds.html):** keep rotations and poses on SO(3) and SE(3), as Ceres's `Manifold` does, with batched exp/log maps.
-- **[Large sparse problems](https://cai4cai.github.io/torch-piazzi/guide/sparse.html):** sparse normal equations, conjugate gradients, QR or LSMR on the Jacobian and custom linear solvers such as a Schur complement.
+- **[Large sparse problems](https://cai4cai.github.io/torch-piazzi/guide/sparse.html):** sparse normal equations, conjugate gradients, QR or LSMR on the Jacobian, a Schur complement for bundle adjustment, and custom linear solvers.
 - **[Devices and precision](https://cai4cai.github.io/torch-piazzi/guide/devices-precision.html):** run the objective in float32 on CUDA or Apple MPS, and solve the normal equations in float64 on the CPU or on the GPU.
 - **[`torch.optim` optimisers](https://cai4cai.github.io/torch-piazzi/guide/torch-optim.html)** and **[SciPy, PyPose and pytorch-minimize backends](https://cai4cai.github.io/torch-piazzi/guide/backends.html)** behind the same interface, to compare methods on the same problem.
 

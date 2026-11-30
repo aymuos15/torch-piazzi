@@ -17,12 +17,12 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 
-from ._sparse import diagonal, is_sparse, matvec
+from ._sparse import diagonal, entries, is_sparse, matvec
 
 if TYPE_CHECKING:
     from ._local_quadratic_model import LocalQuadraticModel
 
-__all__ = ["LinearSolver", "cg_solver", "dense_solver", "lsmr_solver", "qr_solver"]
+__all__ = ["LinearSolver", "cg_solver", "dense_solver", "lsmr_solver", "qr_solver", "schur_solver"]
 
 #: Signature of a linear solver for :func:`piazzi.gauss_newton`: ``solver(model, damping) -> d``
 #: solves ``(H + diag(damping)) d = -g`` for the :class:`~piazzi.LocalQuadraticModel` ``model``
@@ -270,6 +270,119 @@ class _LSMRSolver:
             maxiter=self.max_iter,
         )
         return y if scale is None else y / scale
+
+
+def schur_solver(n_eliminate: int, block_size: int = 3) -> LinearSolver:
+    """Make a solver that eliminates a block-diagonal part of ``H`` by a Schur complement.
+
+    The normal equations of a bundle adjustment have an arrow shape: ``H = [[U, W], [W^T, V]]``, with ``U`` for the
+    cameras, ``V`` for the points and ``W`` for their coupling, and ``V`` is block diagonal (one small block per
+    point), so that it is cheap to invert. The solver eliminates the trailing ``n_eliminate`` parameters (the
+    points) and solves the dense reduced system for the others (the cameras):
+    ``S d_c = -g_c + W V^{-1} g_p`` with ``S = U - W V^{-1} W^T``, then ``d_p = -V^{-1} (g_p + W^T d_c)``. With
+    ``(H + diag(damping))`` in place of ``H``, this is exactly the damped Gauss-Newton step, and an exact one,
+    where :func:`piazzi.cg_solver` is only approximate; like Ceres Solver's ``SPARSE_SCHUR`` and ``DENSE_SCHUR``,
+    it pays off when there are far fewer cameras than points.
+
+    The variables must be ordered with the ones that are kept first and the eliminated ones last, in blocks of
+    ``block_size``. ``H`` is symmetric, dense or sparse (the upper-right part is read as ``W``); the eliminated part
+    must be block diagonal, which is checked once for each model and raises a :class:`ValueError` otherwise. The
+    reduced matrix ``S`` is dense, ``(n - n_eliminate, n - n_eliminate)``, and so are ``V^{-1} W^T`` and ``W^T``
+    (``(n_eliminate, n - n_eliminate)``): memory is ``O(n_eliminate * (n - n_eliminate))``, which limits it to
+    problems with a moderate number of cameras. ``S`` is factorised by Cholesky, and by LU when rounding makes it
+    numerically indefinite (in float32). The blocks of ``H`` that do not depend on the damping are kept with the
+    model, so a rejected trial that raises the damping does not read ``H`` again.
+
+    Args:
+        n_eliminate (int): the number of trailing variables to eliminate (the points: ``3`` per point in a bundle
+            adjustment). It must be a multiple of ``block_size`` and smaller than the number of variables.
+        block_size (int, optional): the size of the diagonal blocks of the eliminated part (``3`` for a 3D point).
+            Default: ``3``
+
+    Returns:
+        LinearSolver: ``solver(model, damping) -> d``, for the ``linear_solver`` argument of
+        :func:`piazzi.gauss_newton`.
+
+    Example::
+
+        >>> gen = torch.Generator().manual_seed(0)
+        >>> J = torch.zeros(30, 6, dtype=torch.float64)  # 2 camera variables, then 2 points of 2 variables each
+        >>> for k in range(2):  # the 15 residuals of point k see the cameras and that point only
+        ...     J[15 * k : 15 * k + 15, :2] = torch.randn(15, 2, generator=gen, dtype=torch.float64)
+        ...     J[15 * k : 15 * k + 15, 2 + 2 * k : 4 + 2 * k] = torch.randn(15, 2, generator=gen, dtype=torch.float64)
+        >>> r = torch.randn(30, generator=gen, dtype=torch.float64)
+        >>> model = piazzi.LocalQuadraticModel.from_normal(0.5 * r @ r, J.T @ r, (J.T @ J).to_sparse_coo())
+        >>> damping = torch.full((6,), 0.1, dtype=torch.float64)
+        >>> step = piazzi.schur_solver(n_eliminate=4, block_size=2)(model, damping)
+        >>> exact = piazzi.dense_solver(model, damping)
+        >>> torch.allclose(step, exact)
+        True
+    """
+    if block_size < 1:
+        raise ValueError(f"block_size must be at least 1, got {block_size!r}")
+    if n_eliminate < block_size or n_eliminate % block_size:
+        raise ValueError(f"n_eliminate must be a positive multiple of block_size={block_size}, got {n_eliminate!r}")
+    return _SchurSolver(n_eliminate, block_size)
+
+
+class _SchurSolver:
+    """The solver of :func:`schur_solver`: a callable that says in ``requires`` what it needs from the model."""
+
+    requires = frozenset({"H"})
+
+    def __init__(self, n_eliminate: int, block_size: int):
+        self.n_eliminate, self.block_size = n_eliminate, block_size
+
+    def _blocks(self, model: LocalQuadraticModel):
+        """``(U, W, W^T, V)`` of ``H`` before damping, read once per model and kept with it."""
+        cached = model._cache.get("schur")
+        if cached is not None:
+            return cached
+        H = model.H
+        n, b, n_e = H.shape[0], self.block_size, self.n_eliminate
+        n_r = n - n_e
+        if n_r < 1:
+            raise ValueError(f"n_eliminate={n_e} leaves no variable to keep: H has {n}")
+        rows, cols, values = entries(H if is_sparse(H) else H.to_sparse_coo())
+        top, left = rows < n_r, cols < n_r
+        # Duplicates of an uncoalesced COO matrix are summed by the accumulation.
+        m = top & left
+        U = torch.zeros(n_r, n_r, dtype=H.dtype, device=H.device).index_put_(
+            (rows[m], cols[m]), values[m], accumulate=True
+        )
+        m = top & ~left
+        # The indices come from a valid H, so the checks of PyTorch are opted out of (and its warning with them).
+        W = torch.sparse_coo_tensor(
+            torch.stack([rows[m], cols[m] - n_r]), values[m], (n_r, n_e), check_invariants=False
+        ).coalesce()
+        m = ~top & ~left
+        rr, cc = rows[m] - n_r, cols[m] - n_r
+        if not torch.equal(rr // b, cc // b):
+            raise ValueError(
+                f"the eliminated part of H (the last {n_e} variables) must be block diagonal, with blocks of {b}"
+            )
+        V = torch.zeros(n_e // b, b, b, dtype=H.dtype, device=H.device)
+        V.index_put_((rr // b, rr % b, cc % b), values[m], accumulate=True)
+        blocks = model._cache["schur"] = (U, W, W.t().to_dense(), V)
+        return blocks
+
+    def __call__(self, model: LocalQuadraticModel, damping: torch.Tensor) -> torch.Tensor:
+        U0, W, Wt, V0 = self._blocks(model)
+        n_r, n_p, b = U0.shape[0], V0.shape[0], self.block_size
+        g_c, g_p = model.g[:n_r], model.g[n_r:]
+        U = U0 + torch.diag(damping[:n_r])
+        V = V0.clone()
+        diagonal_of_blocks = torch.arange(b, device=V.device)
+        V[:, diagonal_of_blocks, diagonal_of_blocks] += damping[n_r:].reshape(n_p, b)
+        V_inv = torch.linalg.inv(V)  # n_p small blocks at once
+        Z = torch.matmul(V_inv, Wt.reshape(n_p, b, n_r)).reshape(n_p * b, n_r)  # V^-1 W^T
+        S = U - torch.sparse.mm(W, Z)
+        rhs = -g_c + Z.T @ g_p
+        L, info = torch.linalg.cholesky_ex(S)
+        # In float32, rounding can make S numerically indefinite: fall back to LU then.
+        d_c = torch.cholesky_solve(rhs[:, None], L)[:, 0] if info.item() == 0 else torch.linalg.solve(S, rhs)
+        d_p = -(V_inv @ (g_p + torch.sparse.mm(W.t(), d_c[:, None])[:, 0]).reshape(n_p, b, 1)).reshape(-1)
+        return torch.cat([d_c, d_p])
 
 
 def resolve_linear_solver(linear_solver: LinearSolver | str | None) -> LinearSolver | None:

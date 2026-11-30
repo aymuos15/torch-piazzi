@@ -201,6 +201,49 @@ def test_sparse_normal_equations(device, dtype, placement, layout, solver):
     assert_result(res, device, dtype, EXP_SOLUTION)
 
 
+@device_dtype
+@placement
+def test_schur_solver(device, dtype, placement):
+    """The Schur complement of an arrow-shaped system: index_put, batched inverses, sparse @ dense, on every device."""
+    n_cam, cam_dof, n_pt, pt_dof = 3, 4, 8, 3
+    n_r, n = n_cam * cam_dof, n_cam * cam_dof + n_pt * pt_dof
+    gen = torch.Generator().manual_seed(0)
+    J = torch.zeros(48, n, dtype=torch.float64)  # 16 observations of 3 residuals: camera c sees point p
+    row = 0
+    for p in range(n_pt):
+        for c in range(n_cam):
+            if (p + c) % 3 == 2:
+                continue
+            J[row : row + 3, c * cam_dof : (c + 1) * cam_dof] = torch.randn(
+                3, cam_dof, generator=gen, dtype=torch.float64
+            )
+            J[row : row + 3, n_r + p * pt_dof : n_r + (p + 1) * pt_dof] = torch.randn(
+                3, pt_dof, generator=gen, dtype=torch.float64
+            )
+            row += 3
+    b = torch.randn(48, generator=gen, dtype=torch.float64)
+    exact = torch.linalg.lstsq(J, b[:, None]).solution[:, 0]
+    J, b = J.to(dtype).to(device), b.to(dtype).to(device)
+    H = (J.T @ J).to_sparse_coo()
+
+    def system(x):
+        r = J @ x - b
+        return 0.5 * r @ r, J.T @ r, H
+
+    solver = piazzi.schur_solver(n_eliminate=n - n_r, block_size=pt_dof)
+    res = piazzi.gauss_newton(
+        system,
+        torch.zeros(n, dtype=dtype, device=device),
+        linear_solver=solver,
+        max_step=1e3,
+        step_tol=1e-6,
+        **solve_options(placement, device, dtype),
+    )
+    assert res.converged, res.message
+    assert res.x.device.type == device and res.x.dtype == dtype
+    torch.testing.assert_close(res.x.cpu().double(), exact, atol=10 * atol(dtype), rtol=0)
+
+
 @pytest.mark.parametrize("line_search", ["armijo", "strong_wolfe", "hager_zhang"])
 @device_dtype
 def test_lbfgs(device, dtype, line_search):

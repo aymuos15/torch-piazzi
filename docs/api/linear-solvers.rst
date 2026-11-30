@@ -11,6 +11,7 @@ damped system is solved, as a function or by name (``"dense"``, ``"cg"``, ``"qr"
 .. autofunction:: cg_solver
 .. autofunction:: qr_solver
 .. autofunction:: lsmr_solver
+.. autofunction:: schur_solver
 
 .. py:data:: LinearSolver
 
