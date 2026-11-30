@@ -10,7 +10,15 @@ from ._finite_difference import finite_difference
 from ._gauss_newton import gauss_newton, levenberg_marquardt
 from ._lbfgs import bfgs, lbfgs
 from ._least_squares import least_squares, least_squares_system, residual_model
-from ._linear_solvers import LinearSolver, cg_solver, dense_solver, lsmr_solver, qr_solver, schur_solver
+from ._linear_solvers import (
+    LinearSolver,
+    cg_solver,
+    dense_solver,
+    iterative_schur_solver,
+    lsmr_solver,
+    qr_solver,
+    schur_solver,
+)
 from ._local_quadratic_model import LocalQuadraticModel
 from ._losses import LOSSES, robust_cost, robust_weights
 from ._manifolds import SE3, SO3, Euclidean, Manifold, Product, Subset, se3_exp, se3_log, so3_exp, so3_hat, so3_log
@@ -51,6 +59,7 @@ __all__ = [
     "dogleg",
     "finite_difference",
     "gauss_newton",
+    "iterative_schur_solver",
     "lbfgs",
     "least_squares",
     "least_squares_system",

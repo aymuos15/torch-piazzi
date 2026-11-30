@@ -1,5 +1,7 @@
 """Tests of :func:`piazzi.schur_solver` on small bundle-adjustment-shaped problems."""
 
+import importlib.util
+
 import pytest
 import torch
 
@@ -159,8 +161,16 @@ def test_gauss_newton_with_the_schur_solver_reaches_the_same_minimum(method, dam
     schur = piazzi.gauss_newton(system, x0, linear_solver=solver(), **options)
     assert dense.converged and schur.converged, (dense.message, schur.message)
     torch.testing.assert_close(schur.x, exact, rtol=1e-6, atol=1e-8)
-    # An exact step is the same step: the same iterations and evaluations as the dense solve.
-    assert (schur.n_iter, schur.n_system, schur.n_fun) == (dense.n_iter, dense.n_system, dense.n_fun)
+    # An exact step is the same step: the first iterates agree. (The last iterations of a run that starts from an
+    # exact solution only move rounding noise, which differs between platforms, so the counts are not compared.)
+    for n in (1, 2):
+        first = {**options, "max_iter": n}
+        torch.testing.assert_close(
+            piazzi.gauss_newton(system, x0, linear_solver=solver(), **first).x,
+            piazzi.gauss_newton(system, x0, linear_solver="dense", **first).x,
+            rtol=1e-8,
+            atol=1e-10,
+        )
 
 
 def test_a_sparse_jacobian_model_gives_the_schur_solver_its_h():
@@ -177,3 +187,110 @@ def test_a_sparse_jacobian_model_gives_the_schur_solver_its_h():
     exact = torch.linalg.lstsq(J, b[:, None]).solution[:, 0]
     assert res.converged
     torch.testing.assert_close(res.x, exact, rtol=1e-6, atol=1e-8)
+
+
+# The iterative variant: CG on the reduced system.
+NEEDS_CG = pytest.mark.skipif(
+    importlib.util.find_spec("torchsparsegradutils") is None, reason="needs torchsparsegradutils"
+)
+
+
+def iterative(**kwargs):
+    return piazzi.iterative_schur_solver(n_eliminate=N_E, block_size=PT_DOF, **kwargs)
+
+
+@NEEDS_CG
+@CSR_BETA
+@pytest.mark.parametrize("layout", ["dense", "coo", "csr", "csc"])
+@pytest.mark.parametrize("kind", ["uniform", "per-variable"])
+@pytest.mark.parametrize("preconditioner", ["jacobi", None])
+def test_the_iterative_step_is_the_dense_step_to_the_tolerance(layout, kind, preconditioner):
+    J, r = arrow_jacobian()
+    H = J.T @ J
+    H = {"dense": H, "coo": H.to_sparse_coo(), "csr": H.to_sparse_csr(), "csc": H.to_sparse_csc()}[layout]
+    damping = damping_of(kind)
+    expected = piazzi.dense_solver(model_of(J.T @ J, J, r), damping)
+    d = iterative(tol=1e-12, preconditioner=preconditioner)(model_of(H, J, r), damping)
+    torch.testing.assert_close(d, expected, rtol=1e-7, atol=1e-9)
+
+
+@NEEDS_CG
+def test_the_jacobi_preconditioner_uses_the_diagonal_of_the_reduced_matrix():
+    """With few iterations a good preconditioner is closer to the exact step than none."""
+    J, r = arrow_jacobian()
+    model = model_of((J.T @ J).to_sparse_coo(), J, r)
+    damping = damping_of("per-variable")
+    expected = schur_step = solver()(model, damping)
+    errors = {}
+    for p in ("jacobi", None):
+        d = iterative(tol=1e-12, max_iter=3, preconditioner=p)(model, damping)
+        errors[p] = (d - expected).norm() / schur_step.norm()
+    assert errors["jacobi"] < errors[None]
+
+
+@NEEDS_CG
+def test_the_iterative_solver_reads_h_once_per_model():
+    J, r = arrow_jacobian()
+    model = model_of((J.T @ J).to_sparse_coo(), J, r)
+    it = iterative()
+    it(model, damping_of("uniform"))
+    cached = model._cache["iterative_schur"]
+    it(model, damping_of("per-variable"))
+    assert model._cache["iterative_schur"] is cached
+
+
+@NEEDS_CG
+def test_float32():
+    J, r = arrow_jacobian(dtype=torch.float32)
+    H = (J.T @ J).to_sparse_coo()
+    damping = damping_of("uniform", torch.float32)
+    expected = piazzi.dense_solver(model_of(J.T @ J, J, r), damping)
+    d = iterative(tol=1e-6)(model_of(H, J, r), damping)
+    torch.testing.assert_close(d, expected, rtol=1e-3, atol=1e-4)
+
+
+@NEEDS_CG
+@pytest.mark.parametrize("method", ["lm", "gn"])
+def test_levenberg_marquardt_with_the_iterative_solver_reaches_the_minimum(method):
+    J, b = linear_problem()
+    Hs = (J.T @ J).to_sparse_coo()
+
+    def system(x):
+        r = J @ x - b
+        return LocalQuadraticModel.from_normal(0.5 * r @ r, J.T @ r, Hs)
+
+    x0 = torch.zeros(N_R + N_E, dtype=torch.float64)
+    exact = torch.linalg.lstsq(J, b[:, None]).solution[:, 0]
+    res = piazzi.gauss_newton(
+        system, x0, method=method, linear_solver=iterative(tol=1e-10), step_tol=1e-10, max_iter=200, max_step=1e3
+    )
+    assert res.converged, res.message
+    torch.testing.assert_close(res.x, exact, rtol=1e-6, atol=1e-8)
+
+
+@NEEDS_CG
+def test_the_iterative_solver_checks_the_structure_of_h():
+    J, r = arrow_jacobian()
+    H = (J.T @ J).clone()
+    H[N_R, N_R + PT_DOF] = H[N_R + PT_DOF, N_R] = 1.0  # couples two points
+    with pytest.raises(ValueError, match="block diagonal"):
+        iterative()(model_of(H.to_sparse_coo(), J, r), damping_of("uniform"))
+    with pytest.raises(ValueError, match="no variable to keep"):
+        piazzi.iterative_schur_solver(n_eliminate=N_R + N_E, block_size=PT_DOF)(
+            model_of((J.T @ J).to_sparse_coo(), J, r), damping_of("uniform")
+        )
+
+
+@NEEDS_CG
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"n_eliminate": 7}, "n_eliminate"),
+        ({"n_eliminate": 6, "block_size": 0}, "block_size"),
+        ({"n_eliminate": 6, "tol": 0.0}, "tol"),
+        ({"n_eliminate": 6, "preconditioner": "ilu"}, "preconditioner"),
+    ],
+)
+def test_invalid_iterative_arguments_are_refused(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        piazzi.iterative_schur_solver(**kwargs)

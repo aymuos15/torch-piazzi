@@ -141,7 +141,9 @@ class ResidualBlocks:
         >>> model.H.to_dense()[6:, 6:]
         tensor([[3., 0.],
                 [0., 3.]])
-        >>> res = piazzi.least_squares_system(blocks.system, x, manifold=blocks.manifold, value_fun=blocks.value)
+        >>> res = piazzi.least_squares_system(
+        ...     blocks.system, x, manifold=blocks.manifold, value_fun=blocks.value, linear_solver="dense"
+        ... )
         >>> bool(res.fun < 1e-10)  # every residual can be zeroed (the problem is not unique: p and o trade a shift)
         True
     """
