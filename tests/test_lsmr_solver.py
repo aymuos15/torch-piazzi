@@ -10,6 +10,9 @@ import piazzi
 from piazzi._local_quadratic_model import LocalQuadraticModel
 from piazzi._sparse import column_sq_norms, diagonal, entries
 
+# What every model with a stored H gives a linear solver.
+BASIC = frozenset({"H", "matvec", "diag"})
+
 F64 = torch.float64
 CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse (CSR|CSC|BSR|BSC) tensor support is in beta:UserWarning")
 NEEDS_LSMR = pytest.mark.skipif(
@@ -51,7 +54,7 @@ def test_a_jacobian_model_of_any_layout_matches_the_dense_one(layout):
     assert torch.allclose(model.H.to_dense() if model.H.layout != torch.strided else model.H, J.T @ J)
     assert torch.allclose(model.diag(), (J.T @ J).diagonal())  # now from the formed H
     normal = model._as_normal()
-    assert normal.J is None and normal.capabilities == {"H"}
+    assert normal.J is None and normal.capabilities == BASIC
 
 
 @CSR_BETA

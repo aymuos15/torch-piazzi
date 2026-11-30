@@ -264,6 +264,47 @@ def test_schur_solver(device, dtype, placement):
     torch.testing.assert_close(res.x.cpu().double(), exact, atol=10 * atol(dtype), rtol=0)
 
 
+@device_dtype
+@placement
+def test_matrix_free_models(device, dtype, placement):
+    """H and J as products: the products run on the objective's device and dtype, the solve wherever it is placed."""
+    pytest.importorskip("torchsparsegradutils")
+    gen = torch.Generator().manual_seed(0)
+    J = torch.randn(30, 6, generator=gen, dtype=torch.float64)
+    b = torch.randn(30, generator=gen, dtype=torch.float64)
+    exact = torch.linalg.lstsq(J, b[:, None]).solution[:, 0]
+    J, b = J.to(dtype).to(device), b.to(dtype).to(device)
+    seen = set()
+
+    def operator_system(x):
+        r = J @ x - b
+
+        def matvec(v):
+            seen.add((v.device.type, v.dtype))
+            return J.T @ (J @ v)
+
+        return piazzi.LocalQuadraticModel.from_operator(0.5 * r @ r, J.T @ r, matvec, diag=(J * J).sum(0))
+
+    def jacobian_system(x):
+        r = J @ x - b
+        return piazzi.LocalQuadraticModel.from_jacobian(
+            0.5 * r @ r, r, (lambda v: J @ v, lambda u: J.T @ u, tuple(J.shape))
+        )
+
+    for system, solver in ((operator_system, piazzi.cg_solver(tol=1e-8)), (jacobian_system, piazzi.lsmr_solver())):
+        res = piazzi.gauss_newton(
+            system,
+            torch.zeros(6, dtype=dtype, device=device),
+            linear_solver=solver,
+            step_tol=1e-6,
+            **solve_options(placement, device, dtype),
+        )
+        assert res.converged, res.message
+        assert res.x.device.type == device and res.x.dtype == dtype
+        torch.testing.assert_close(res.x.cpu().double(), exact, atol=10 * atol(dtype), rtol=0)
+    assert seen == {(device, dtype)}  # the user's products only ever saw their own device and dtype
+
+
 @pytest.mark.parametrize("line_search", ["armijo", "strong_wolfe", "hager_zhang"])
 @device_dtype
 def test_lbfgs(device, dtype, line_search):

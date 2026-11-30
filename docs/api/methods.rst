@@ -28,4 +28,4 @@ For problems whose residuals each depend on a few small blocks of the parameters
 The solvers take a ``system`` that returns a :class:`LocalQuadraticModel` (or the equivalent tuple):
 
 .. autoclass:: LocalQuadraticModel
-   :members: from_normal, from_jacobian, diag, matvec, capabilities
+   :members: from_normal, from_jacobian, from_operator, diag, matvec, capabilities

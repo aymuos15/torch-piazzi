@@ -19,3 +19,22 @@ For a solver that works on the Jacobian, `system(x)` returns a {class}`~piazzi.L
 {class}`piazzi.ResidualBlocks` assembles such a sparse `JᵀJ` for you. You write the residual of one observation, say which blocks of the parameters each observation uses (`index`) and how each kind of block is parametrised (a manifold per group), and it computes the per-observation Jacobians with `vmap(jacfwd)` through the manifolds' `plus`, accumulates the gradient and the blocks of `H` into a sparse COO matrix (the sparsity pattern is computed once per device), and applies a robust `loss` elementwise. `blocks.system` is the `system` for the solvers and `blocks.manifold` their `manifold`; a fixed parameter is a {class}`piazzi.Subset` manifold.
 
 The {doc}`bundle adjustment notebook <../examples/bundle_adjustment>` uses it for the cameras and points, and compares the CG solver with {func}`piazzi.schur_solver`, on the CPU and on a GPU.
+
+## Matrix-free problems
+
+When even `J` or `H` is too large to hold (a deformable registration with hundreds of thousands of parameters, where a fused kernel computes `v ↦ Jᵀ(J v)` or the products `J v` and `Jᵀ u` but never the matrix), the model can be matrix-free:
+
+- `LocalQuadraticModel.from_operator(loss, g, matvec, diag=None)` gives `H` as the function `v ↦ H v`. The default solver is CG ({func}`piazzi.cg_solver`).
+- `LocalQuadraticModel.from_jacobian(loss, r, (jvp, vjp, shape), diag=None)` gives `J` as the products `v ↦ J v` and `u ↦ Jᵀ u` (`shape` is `(m, n)`), for {func}`piazzi.lsmr_solver` (or CG, through `JᵀJ v`, with the default `linear_solver`).
+
+Neither has an `H`: reading it raises a `ValueError`, and so do the solvers that need it ({func}`piazzi.dense_solver`, {func}`piazzi.schur_solver`, the dog-leg and trust-region methods, and {func}`piazzi.qr_solver`, which needs a dense `J`). {func}`piazzi.least_squares_system` with `method="lm"` or `"gn"`, `x_scale=` and the usual stopping tests work as they do on a stored matrix. The products run on the device and in the dtype of `x`, wherever the solve is placed (`solve_device`, `solve_dtype`): the vectors cross to your function and back.
+
+The diagonal of `H` is the one thing that costs `n` products for an operator, so it is optional:
+
+| `diag=` | `damping="marquardt"` | `damping="identity"` | CG preconditioner |
+|---|---|---|---|
+| given (a vector, or a function called once; a kernel can often accumulate the squared column norms of `J` for free) | works | works | Jacobi |
+| not given | raises a `ValueError` that says why | works: the scale of `H` that sets the initial damping and the ridge is estimated once, with 10 power-iteration products at the first point | none |
+
+The estimate and the products of CG and LSMR are not counted in the result (`n_system` and `n_fun` count evaluations of your `system`, not products; a counter for them is #77).
+

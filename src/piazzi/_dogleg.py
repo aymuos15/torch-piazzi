@@ -332,6 +332,7 @@ def dogleg(
         # _from_system_output copies: a system may write into the same output buffers at every call, and
         # the solver keeps g and H of the current point while it evaluates trial points.
         m = LocalQuadraticModel._from_system_output(out, has_aux)
+        m._require_h("dogleg")
         m = m._as_normal()  # H is formed in the objective's dtype, as the system used to; J is let go
         # On the solve device, in the solve dtype, at once: the copy on the objective's side is not kept
         # (when nothing needs casting, ``to`` shares the tensors, so there is a single copy of H).

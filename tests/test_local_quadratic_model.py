@@ -5,6 +5,9 @@ import torch
 
 import piazzi
 
+# What every model with a stored H gives a linear solver.
+BASIC = frozenset({"H", "matvec", "diag"})
+
 CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse (CSR|CSC|BSR|BSC) tensor support is in beta:UserWarning")
 
 
@@ -105,7 +108,7 @@ def test_solve_checks_what_the_solver_requires():
 
     needs_jacobian.requires = {"J"}  # type: ignore[attr-defined]
     m = piazzi.LocalQuadraticModel.from_normal(torch.tensor(0.0), torch.ones(2), torch.eye(2))
-    assert m.capabilities == {"H"}
+    assert m.capabilities == BASIC
     with pytest.raises(ValueError, match=r"needs.*J"):
         m._solve(torch.zeros(2), needs_jacobian)
 

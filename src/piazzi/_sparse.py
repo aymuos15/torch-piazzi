@@ -4,11 +4,57 @@ from __future__ import annotations
 
 import torch
 
-__all__ = ["all_finite", "column_sq_norms", "diagonal", "entries", "is_sparse", "matvec", "scale_columns", "scale_rows"]
+from ._common import transfer
+
+__all__ = [
+    "Operator",
+    "all_finite",
+    "column_sq_norms",
+    "diagonal",
+    "entries",
+    "is_sparse",
+    "matvec",
+    "scale_columns",
+    "scale_rows",
+]
 
 
 def is_sparse(H: torch.Tensor) -> bool:
     return H.layout != torch.strided
+
+
+class Operator:
+    """A matrix that is only known through its products: ``forward(v) = A v`` and ``adjoint(u) = A^T u``.
+
+    ``v`` has shape ``(n,)``, ``u`` has shape ``(m,)``, both in the dtype and on the device of the operator. A
+    symmetric matrix (the ``H`` of a matrix-free model) needs only ``forward``.
+    """
+
+    def __init__(self, forward, adjoint, shape: tuple[int, int], dtype: torch.dtype, device: torch.device):
+        self.forward, self.adjoint = forward, forward if adjoint is None else adjoint
+        self.shape, self.dtype, self.device = (int(shape[0]), int(shape[1])), dtype, torch.device(device)
+
+    def to(self, device, dtype: torch.dtype) -> Operator:
+        """The operator that takes and gives vectors on ``device`` in ``dtype``, calling this one on its own side.
+
+        The products stay where the user's function runs (the vectors cross to it and back, casting on the side
+        that supports the wider dtype), and nothing is created in a dtype that its device lacks.
+        """
+        device = torch.device(device)
+        if device == self.device and dtype == self.dtype:
+            return self
+        own = (self.device, self.dtype)
+
+        def wrap(fn):
+            return lambda v: transfer(fn(transfer(v, *own)), device, dtype)
+
+        return Operator(wrap(self.forward), wrap(self.adjoint), self.shape, dtype, device)
+
+    def scaled_columns(self, scale: torch.Tensor) -> Operator:
+        """``A diag(scale)``: the products with the scale applied to the vector (or to the result)."""
+        return Operator(
+            lambda v: self.forward(v * scale), lambda u: self.adjoint(u) * scale, self.shape, self.dtype, self.device
+        )
 
 
 def entries(A: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

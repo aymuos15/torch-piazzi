@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import cache
 from typing import Any
 
@@ -9,7 +10,7 @@ import torch
 
 from ._common import detach_tree, transfer
 from ._linear_solvers import LinearSolver, cg_solver, dense_solver
-from ._sparse import all_finite, column_sq_norms, diagonal, is_sparse, matvec, scale_columns, scale_rows
+from ._sparse import Operator, all_finite, column_sq_norms, diagonal, is_sparse, matvec, scale_columns, scale_rows
 
 __all__ = ["LocalQuadraticModel"]
 
@@ -34,6 +35,14 @@ class LocalQuadraticModel:
     linear solver that works on ``J`` (:func:`piazzi.qr_solver`) needs, which avoids squaring the
     condition number.
 
+    When the problem is too large to hold even ``J`` or ``H``, the model can be matrix-free: :meth:`from_operator`
+    gives ``H`` as a function ``v -> H v``, and :meth:`from_jacobian` accepts ``J`` as the products ``(jvp, vjp,
+    shape)``. Such a model has no ``H`` (reading it raises a :class:`ValueError`) and works with the solvers that use
+    products only: :func:`piazzi.cg_solver`, and :func:`piazzi.lsmr_solver` for a Jacobian. The diagonal of ``H`` costs
+    ``n`` products to get, so it is optional (``diag=``): without it :func:`piazzi.gauss_newton` and
+    :func:`piazzi.levenberg_marquardt` need ``damping="identity"`` (they estimate the scale of ``H`` once, from a few
+    products), and :func:`piazzi.dogleg` and :func:`piazzi.trf`, which read ``H``, refuse the model.
+
     The model only holds data: damping, line searches and trust regions belong to the solver. It
     offers what a solver needs from the curvature without caring how it is stored: :meth:`diag` and
     :meth:`matvec`; the solvers also use private helpers that move the model to the solve device and
@@ -44,7 +53,8 @@ class LocalQuadraticModel:
         g (Tensor): the gradient, of shape ``(n,)``.
         H (Tensor): the curvature model, of shape ``(n, n)``, dense or sparse (COO, CSR or CSC). For a
             model made by :meth:`from_jacobian`, ``J^T J``, formed the first time it is read.
-        J (Tensor): the Jacobian, of shape ``(m, n)``, dense or sparse, or ``None`` for a model that has only ``H``.
+        J (Tensor): the Jacobian, of shape ``(m, n)``, dense or sparse, or ``None`` for a model that has only ``H``
+            (for a matrix-free Jacobian, an operator that only has products).
         r (Tensor): the residuals, of shape ``(m,)``, or ``None`` for a model that has only ``H``.
         aux (Any): the auxiliary output at the point (any tree of tensors), or ``None``.
 
@@ -52,18 +62,27 @@ class LocalQuadraticModel:
         - :func:`piazzi.gauss_newton`: the solver that uses it, which documents ``system``.
     """
 
-    __slots__ = ("J", "_H", "_cache", "aux", "g", "loss", "r")
+    __slots__ = ("J", "_H", "_cache", "_diag", "_op", "aux", "g", "loss", "r")
 
     def __init__(self, loss: torch.Tensor, g: torch.Tensor, H: torch.Tensor | None, aux: Any = None):
         self.loss, self.g, self._H, self.aux = loss, g, H, aux
-        self.J: torch.Tensor | None = None
+        self.J: torch.Tensor | Operator | None = None
         self.r: torch.Tensor | None = None
+        self._op: Operator | None = None  # a matrix-free H: its products
+        self._diag: torch.Tensor | Callable[[], torch.Tensor] | None = None  # the diagonal of a matrix-free model
         self._cache: dict[str, Any] = {}  # what a linear solver keeps from one solve of this model to the next
 
     @property
+    def _matrix_free(self) -> bool:
+        """Whether ``H`` cannot be formed: a model made by :meth:`from_operator`, or with ``J`` as products."""
+        return self._H is None and (self.J is None or isinstance(self.J, Operator))
+
+    @property
     def H(self) -> torch.Tensor:
+        if self._matrix_free:
+            raise ValueError("this model is matrix-free: it has no H, only products (use a solver that works on them)")
         if self._H is None:
-            assert self.J is not None  # a model without H has a Jacobian
+            assert self.J is not None and not isinstance(self.J, Operator)  # a model without H has a Jacobian
             if is_sparse(self.J):
                 # sparse @ sparse: COO only (CSR is not implemented on the CPU), and no transpose of a CSR tensor
                 J = self.J if self.J.layout == torch.sparse_coo else self.J.to_sparse_coo()
@@ -74,7 +93,13 @@ class LocalQuadraticModel:
 
     @classmethod
     def from_jacobian(
-        cls, loss: torch.Tensor, r: torch.Tensor, J: torch.Tensor, aux: Any = None
+        cls,
+        loss: torch.Tensor,
+        r: torch.Tensor,
+        J: torch.Tensor | tuple[Callable, Callable, tuple[int, int]],
+        aux: Any = None,
+        *,
+        diag: torch.Tensor | Callable[[], torch.Tensor] | None = None,
     ) -> LocalQuadraticModel:
         """Make the model of a least-squares problem from its residuals and Jacobian.
 
@@ -91,15 +116,68 @@ class LocalQuadraticModel:
                 (:func:`piazzi.lsmr_solver`) never forms it.
             aux (Any, optional): an auxiliary output (any tree of tensors). Default: ``None``
 
+        Keyword Args:
+            diag (Tensor or Callable, optional): for a matrix-free ``J``, the diagonal of ``J^T J`` (the squared
+                column norms of ``J``), of shape ``(n,)``, or a function that returns it, called at most once. A fused
+                kernel can often accumulate it at no extra cost; it is what ``damping="marquardt"`` and the
+                Jacobi preconditioner need. Ignored when ``J`` is a tensor, which has it. Default: ``None``
+
         Returns:
-            LocalQuadraticModel: the model, with capabilities ``"J"`` and ``"H"``.
+            LocalQuadraticModel: the model, with capabilities ``"J"`` and ``"H"`` (a matrix-free ``J`` has ``"J"``
+            only, with ``"diag"`` if ``diag`` is given).
         """
+        r = r.detach().reshape(-1)
+        if isinstance(J, tuple):
+            jvp, vjp, shape = J
+            op = Operator(jvp, vjp, shape, r.dtype, r.device)
+            if shape[0] != r.numel():
+                raise ValueError(f"J has {shape[0]} rows, r has {r.numel()} entries")
+            model = cls(loss.detach(), vjp(r).detach().reshape(-1), None, detach_tree(aux))
+            model.J, model.r, model._diag = op, r, diag
+            return model
         if is_sparse(J) and J.layout not in (torch.sparse_coo, torch.sparse_csr, torch.sparse_csc):
             raise ValueError(f"from_jacobian needs a dense, COO, CSR or CSC J, got {J.layout}")
-        r = r.detach().reshape(-1)
         J = J.detach()
         model = cls(loss.detach(), torch.adjoint(J).matmul(r), None, detach_tree(aux))
         model.J, model.r = J, r
+        return model
+
+    @classmethod
+    def from_operator(
+        cls,
+        loss: torch.Tensor,
+        g: torch.Tensor,
+        matvec: Callable[[torch.Tensor], torch.Tensor],
+        diag: torch.Tensor | Callable[[], torch.Tensor] | None = None,
+        aux: Any = None,
+    ) -> LocalQuadraticModel:
+        """Make a matrix-free model: the curvature ``H`` is only known through the products ``v -> H v``.
+
+        For a problem too large to hold ``H`` or ``J``, where a fused kernel computes ``v -> J^T (J v)``. The model
+        has no ``H`` (reading it raises a :class:`ValueError`), and nothing is copied. It works with
+        :func:`piazzi.cg_solver` (the default for such a model) and a custom solver that uses
+        :meth:`matvec`. ``H`` must be symmetric and positive semi-definite.
+
+        The diagonal of ``H`` is optional. With it, every damping of :func:`piazzi.gauss_newton` works, and so does
+        the Jacobi preconditioner of CG; without it, the solvers need ``damping="identity"`` and CG runs
+        unpreconditioned (:meth:`diag` raises).
+
+        Args:
+            loss (Tensor): the loss, a scalar tensor.
+            g (Tensor): the gradient, of shape ``(n,)`` (or any shape with ``n`` entries).
+            matvec (Callable): ``matvec(v) -> H v`` for ``v`` of shape ``(n,)``, in the dtype and on the device of
+                ``g``, returning a tensor of the same shape. It is called on detached tensors, without a graph.
+            diag (Tensor or Callable, optional): the diagonal of ``H``, of shape ``(n,)``, or a function that returns
+                it, called at most once. Default: ``None``
+            aux (Any, optional): an auxiliary output (any tree of tensors). Default: ``None``
+
+        Returns:
+            LocalQuadraticModel: the model, with capability ``"matvec"`` (and ``"diag"`` if ``diag`` is given).
+        """
+        g = g.detach().reshape(-1)
+        model = cls(loss.detach(), g, None, detach_tree(aux))
+        model._op = Operator(matvec, None, (g.numel(), g.numel()), g.dtype, g.device)
+        model._diag = diag
         return model
 
     @classmethod
@@ -133,7 +211,9 @@ class LocalQuadraticModel:
             # H is not read here: a Jacobian model only forms it if a solver asks for it.
             model = cls(out.loss.detach(), out.g.detach().reshape(-1), None if out._H is None else out._H.detach(), aux)
             if out.J is not None and out.r is not None:
-                model.J, model.r = out.J.detach(), out.r.detach()
+                model.J = out.J if isinstance(out.J, Operator) else out.J.detach()
+                model.r = out.r.detach()
+            model._op, model._diag = out._op, out._diag
             return model
         if has_aux:
             loss, g, H, aux = out
@@ -147,7 +227,8 @@ class LocalQuadraticModel:
         """The model on ``device`` in ``dtype`` (``g`` and ``H``; ``loss`` and ``aux`` stay where they are).
 
         Casts on the side that supports the wider dtype, so that nothing is ever created in float64
-        on a device without it (MPS). Returns a model sharing the tensors that need no change.
+        on a device without it (MPS). Returns a model sharing the tensors that need no change. The products of a
+        matrix-free model keep running where the user's function does, the vectors crossing to it and back.
         """
         model = LocalQuadraticModel(
             self.loss,
@@ -156,7 +237,17 @@ class LocalQuadraticModel:
             self.aux,
         )
         if self.J is not None and self.r is not None:
-            model.J, model.r = transfer(self.J, device, dtype), transfer(self.r, device, dtype)
+            model.J = self.J.to(device, dtype) if isinstance(self.J, Operator) else transfer(self.J, device, dtype)
+            model.r = transfer(self.r, device, dtype)
+        if self._op is not None:
+            model._op = self._op.to(device, dtype)
+        diag = self._diag
+        if diag is not None:
+            model._diag = (
+                transfer(diag, device, dtype)
+                if isinstance(diag, torch.Tensor)
+                else (lambda: transfer(diag(), device, dtype))
+            )
         return model
 
     def _scaled(self, scale: torch.Tensor) -> LocalQuadraticModel:
@@ -166,9 +257,22 @@ class LocalQuadraticModel:
         variable. New tensors are made, nothing is modified.
         """
         g = self.g * scale
+        diag = self._diag
+        scaled_diag = None if diag is None else (lambda: _diag_of(diag) * scale * scale)
         if self.J is not None and self.r is not None:
             model = LocalQuadraticModel(self.loss, g, None, self.aux)
-            model.J, model.r = scale_columns(self.J, scale), self.r
+            if isinstance(self.J, Operator):
+                model.J = self.J.scaled_columns(scale)
+                model._diag = scaled_diag
+            else:
+                model.J = scale_columns(self.J, scale)
+            model.r = self.r
+            return model
+        if self._op is not None:
+            op = self._op
+            model = LocalQuadraticModel(self.loss, g, None, self.aux)
+            model._op = Operator(lambda v: scale * op.forward(scale * v), None, op.shape, op.dtype, op.device)
+            model._diag = scaled_diag
             return model
         return LocalQuadraticModel(self.loss, g, scale_columns(scale_rows(self.H, scale), scale), self.aux)
 
@@ -176,23 +280,69 @@ class LocalQuadraticModel:
         """The same model with only ``g`` and ``H``: ``H`` is formed, ``J`` and ``r`` are let go.
 
         For a solver that only needs the normal equations, so that a large Jacobian does not outlive
-        the assembly of ``H``.
+        the assembly of ``H``. A matrix-free model has no ``H`` to form and stays as it is.
         """
-        return self if self.J is None else LocalQuadraticModel(self.loss, self.g, self.H, self.aux)
+        return self if self.J is None or self._matrix_free else LocalQuadraticModel(self.loss, self.g, self.H, self.aux)
+
+    def _norm_estimate(self, iterations: int = 10) -> float:
+        """An estimate of the largest eigenvalue of ``H``, from power iterations started at the gradient.
+
+        For a matrix-free model without a diagonal, whose scale the solvers need for identity damping. The products
+        are not counted anywhere (see #77): ``iterations`` of them. It is a lower bound that converges from below,
+        which is all a damping scale needs.
+        """
+        v = self.g / self.g.norm().clamp(min=torch.finfo(self.g.dtype).tiny)
+        estimate = 0.0
+        for _ in range(iterations):
+            w = self.matvec(v)
+            estimate = float(w.norm())
+            if not estimate > 0:
+                break
+            v = w / estimate
+        return estimate if estimate > 0 else 1.0
+
+    def _require_h(self, who: str) -> None:
+        """Raise a :class:`ValueError` unless ``H`` is available (for a solver that reads it, not only products)."""
+        if self._matrix_free:
+            raise ValueError(
+                f"{who} reads H, which a matrix-free model (from_operator, or a Jacobian given as products) "
+                "does not have: use method 'lm' or 'gn' with a linear solver that works on products"
+            )
 
     def _is_finite(self) -> bool:
-        """Whether every entry of ``g`` and of ``H`` is finite, or of ``J`` if ``H`` has not been formed."""
+        """Whether every entry of ``g`` and of ``H`` is finite, or of ``J`` if ``H`` has not been formed.
+
+        The products of a matrix-free model cannot be inspected: only ``g`` (and the diagonal, if given) is.
+        """
+        if self._matrix_free:
+            return all_finite(self.g) and (self._diag is None or all_finite(_diag_of(self._diag)))
         curvature = self._H if self._H is not None else self.J
-        assert curvature is not None
+        assert curvature is not None and not isinstance(curvature, Operator)
         return all_finite(self.g) and all_finite(curvature)
+
+    @property
+    def has_diag(self) -> bool:
+        """Whether :meth:`diag` can be computed: always, except for a matrix-free model without ``diag=``."""
+        return not self._matrix_free or self._diag is not None
 
     def diag(self) -> torch.Tensor:
         """The diagonal of ``H``, of shape ``(n,)``.
 
-        For a Jacobian model whose ``H`` is not formed, it is the squared column norms of ``J``.
+        For a Jacobian model whose ``H`` is not formed, it is the squared column norms of ``J``. A matrix-free model
+        has it only if it was given one (``diag=``): otherwise this raises a :class:`ValueError`, since getting it
+        would cost ``n`` products.
         """
+        if self._matrix_free:
+            if self._diag is None:
+                raise ValueError(
+                    "this matrix-free model has no diagonal: pass diag= to from_operator or from_jacobian "
+                    "(or use damping='identity' with a solver that does not need it)"
+                )
+            if not isinstance(self._diag, torch.Tensor):
+                self._diag = _diag_of(self._diag)  # called once
+            return self._diag
         if self._H is None:
-            assert self.J is not None
+            assert self.J is not None and not isinstance(self.J, Operator)
             # A pass over J, read several times per iteration: kept with the model.
             if "diag" not in self._cache:
                 self._cache["diag"] = column_sq_norms(self.J)
@@ -202,8 +352,13 @@ class LocalQuadraticModel:
     def matvec(self, v: torch.Tensor) -> torch.Tensor:
         """``H @ v`` for a vector ``v`` of shape ``(n,)``.
 
-        For a Jacobian model whose ``H`` is not formed, it is ``J^T (J v)``.
+        For a Jacobian model whose ``H`` is not formed, it is ``J^T (J v)``; for a matrix-free model, the user's
+        products.
         """
+        if self._op is not None:
+            return self._op.forward(v)
+        if isinstance(self.J, Operator):
+            return self.J.adjoint(self.J.forward(v))
         if self._H is None:
             assert self.J is not None
             return torch.adjoint(self.J).matmul(self.J.matmul(v))
@@ -215,15 +370,30 @@ class LocalQuadraticModel:
         return self._H is not None and is_sparse(self._H)
 
     @property
+    def _kind(self) -> str:
+        """Which default solver fits: ``"sparse"`` or ``"dense"`` ``H``, or a matrix-free ``"operator"``."""
+        if self._matrix_free:
+            return "operator" if self.has_diag else "operator-no-diag"
+        return "sparse" if self._is_sparse else "dense"
+
+    @property
     def capabilities(self) -> frozenset[str]:
         """What this model gives a linear solver, as a set.
 
-        Always ``"H"`` (the curvature matrix, formed if need be). A Jacobian model also gives ``"J"`` (products with
+        ``"matvec"`` always (products with ``H``). ``"H"`` (the curvature matrix, formed if need be) unless the model is
+        matrix-free. ``"diag"`` when :meth:`diag` is available. A Jacobian model also gives ``"J"`` (products with
         the Jacobian and its transpose), and ``"J_dense"`` when the Jacobian is a dense matrix.
         """
-        if self.J is None:
-            return frozenset({"H"})
-        return frozenset({"H", "J"} if is_sparse(self.J) else {"H", "J", "J_dense"})
+        caps = {"matvec"}
+        if not self._matrix_free:
+            caps.add("H")
+        if self.has_diag:
+            caps.add("diag")
+        if self.J is not None:
+            caps.add("J")
+            if not isinstance(self.J, Operator) and not is_sparse(self.J):
+                caps.add("J_dense")
+        return frozenset(caps)
 
     def _solve(self, damping: torch.Tensor, linear_solver: LinearSolver | None = None) -> torch.Tensor:
         """The step ``d`` that solves ``(H + diag(damping)) d = -g``.
@@ -247,7 +417,7 @@ class LocalQuadraticModel:
         Returns:
             Tensor: the step, of shape ``(n,)``.
         """
-        solver = linear_solver if linear_solver is not None else _default_solver(self._is_sparse)
+        solver = linear_solver if linear_solver is not None else _default_solver(self._kind)
         missing = frozenset(getattr(solver, "requires", ())) - self.capabilities
         if missing:
             raise ValueError(
@@ -259,8 +429,16 @@ class LocalQuadraticModel:
 
 
 @cache
-def _default_solver(sparse: bool) -> LinearSolver:
-    return cg_solver() if sparse else dense_solver
+def _default_solver(kind: str) -> LinearSolver:
+    if kind == "operator":
+        return cg_solver()
+    if kind == "operator-no-diag":
+        return cg_solver(preconditioner=None)
+    return cg_solver() if kind == "sparse" else dense_solver
+
+
+def _diag_of(diag: torch.Tensor | Callable[[], torch.Tensor]) -> torch.Tensor:
+    return diag if isinstance(diag, torch.Tensor) else diag().detach().reshape(-1)
 
 
 def system_loss(out: Any) -> torch.Tensor:
