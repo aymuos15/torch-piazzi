@@ -65,7 +65,9 @@ def gauss_newton(
 
     - ``method="lm"`` (Levenberg-Marquardt): step ``-(H + lam D)^{-1} g``, with ``lam``
       initialised from ``tau`` and updated from the gain ratio (actual / predicted
-      decrease) by Nielsen's rule. After an accepted step the next trial evaluates the
+      decrease) by Nielsen's rule, and raised after each rejection up to the largest ridge that
+      ``solve_dtype`` can hold (a float32 solve that keeps rejecting ends with
+      ``"too many rejected steps in a row"``, it does not overflow). After an accepted step the next trial evaluates the
       full system (it is usually accepted too); after a rejection the trial is
       value-only.
     - ``method="gn"`` (Gauss-Newton): step ``-(H + ridge D)^{-1} g``, then Armijo
@@ -311,6 +313,10 @@ def gauss_newton(
             curvature_seen[0] = diag
         return lam * diag.clamp(min=1e-12 * diag.max().item())
 
+    def curvature_seen_max():
+        seen = curvature_seen[0]
+        return 0.0 if seen is None else seen.max().item()
+
     def predicted_decrease(mc, d):
         """Decrease of the loss that the quadratic model predicts for the step ``d``."""
         return -(torch.dot(mc.g, d) + 0.5 * torch.dot(d, mc.matvec(d))).item()
@@ -365,6 +371,7 @@ def gauss_newton(
     gc = mc.g
     lam = tau * (mc.diag().max().item() if damping == "identity" else 1.0)
     nu, rejections, have_sys = 2.0, 0, True
+    ridge_cap = torch.finfo(solve_dtype).max / 8.0  # the largest ridge that H + ridge * D can hold
     short_fallbacks = 0  # Gauss-Newton: gradient steps below step_tol in a row (see below)
     # Levenberg-Marquardt state carried across rejected trials. It is set whenever rejections == 0,
     # which holds at the first iteration and after every accepted step, before it is read.
@@ -503,7 +510,12 @@ def gauss_newton(
             if stop:
                 return result(it + 1, False, "stopped by callback")
         else:
-            lam *= nu
+            # Over max_rejections rejections lam grows by 2^210, which overflows float32. Cap the ridge
+            # (lam for identity damping, lam * max(D) for marquardt) at what solve_dtype can hold, but
+            # never lower lam: with a large H it may start above the cap. The run then ends below as
+            # "too many rejected steps in a row" instead of raising in the solve.
+            d_max = 1.0 if damping == "identity" else max(mc.diag().max().item(), curvature_seen_max(), 1e-300)
+            lam = max(lam, min(lam * nu, ridge_cap / d_max))
             nu *= 2.0
             rejections += 1
             stop = notify(it, f_start, False)
