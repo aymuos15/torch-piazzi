@@ -246,7 +246,9 @@ def trf(
     0.75 that hit the boundary doubles it, and a trial with a non-finite value sets it to a quarter of the
     step. A trial is accepted if the loss decreased. Evaluations follow :func:`piazzi.dogleg`: the first
     trial from a linearisation evaluates the full system or only the value (``first_trial``), later trials
-    only the value, and an accepted value-only trial is followed by a full evaluation at that point.
+    only the value, and an accepted value-only trial is followed by a full evaluation at that point. That
+    needs a ``value_fun``: without one every trial is a full evaluation (counted in ``n_system``), kept if the
+    trial is accepted.
 
     ``gtol``, ``ftol`` and ``xtol`` (all off by default) add the stopping rules of the same names, with the
     messages ``gradient below gtol``, ``function change below ftol`` and ``step below step_tol``. ``gtol`` is
@@ -643,6 +645,7 @@ def trf(
             if stop:
                 return result(it + 1, False, "stopped by callback")
         else:
+            mc_new = None  # a rejected trial's model is not kept through the next solve
             rejections += 1
             stop = notify(it, f_start, False)
             if stalled:

@@ -194,7 +194,8 @@ def dogleg(
     ``H``). ``first_trial="auto"`` bets on the full system after a first trial that was
     accepted, and on the value after one that was rejected. Every later trial from the same
     linearisation is value-only, and an accepted value-only trial is followed by a full
-    evaluation at that point.
+    evaluation at that point. That needs a ``value_fun``: without one every trial is a full
+    evaluation (counted in ``n_system``), kept if the trial is accepted, so nothing is evaluated twice.
 
     The Gauss-Newton step is solved with a ridge of ``mu * D^2`` (``mu * mean(diag H)`` for
     ``D = I``), starting from ``1e-8``: it is raised by a factor of 10 when the solve fails,
@@ -521,6 +522,7 @@ def dogleg(
         else:
             if moved:
                 rejected = (x_new, f_new)
+            mc_new = None  # a rejected trial's model is not kept through the next solve
             radius *= 0.5
             rejections += 1
             stop = notify(it, f_start, False)
