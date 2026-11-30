@@ -39,6 +39,7 @@ build the normal equations yourself.
    lbfgs
    bfgs
    residual_model
+   ResidualBlocks
    LocalQuadraticModel
 
 :doc:`Separable problems <separable>`

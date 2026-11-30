@@ -202,6 +202,26 @@ def test_sparse_normal_equations(device, dtype, placement, layout, solver):
 
 
 @device_dtype
+def test_residual_blocks(device, dtype):
+    """The batched Jacobians, the scatter into g and H and the sparse pattern, on every device (SE3 cameras, points)."""
+    from test_residual_blocks import ba_problem, blocks_of, reference
+
+    x, cam_idx, pt_idx, uv = ba_problem(torch.float64)
+    expected = reference(x, cam_idx, pt_idx, uv)
+    blocks = blocks_of(cam_idx, pt_idx, uv)
+    model = blocks.system(x.to(dtype).to(device))
+    assert model.g.device.type == device and model.H.device.type == device and model.g.dtype == dtype
+    assert model.H.layout == torch.sparse_coo
+    tol = 5e-3 if dtype == torch.float32 else 1e-8
+    torch.testing.assert_close(model.g.cpu().double(), expected.g, rtol=tol, atol=tol)
+    torch.testing.assert_close(model.H.to_dense().cpu().double(), expected.H, rtol=tol, atol=tol)
+    torch.testing.assert_close(blocks.value(x.to(dtype).to(device)).cpu().double(), expected.loss, rtol=tol, atol=0)
+    # The batched manifold moves the blocks on the device too.
+    y = blocks.manifold.plus(x.to(dtype).to(device), torch.zeros(blocks.tangent_size, dtype=dtype, device=device))
+    torch.testing.assert_close(y.cpu().double(), x, rtol=tol, atol=tol)
+
+
+@device_dtype
 @placement
 def test_schur_solver(device, dtype, placement):
     """The Schur complement of an arrow-shaped system: index_put, batched inverses, sparse @ dense, on every device."""

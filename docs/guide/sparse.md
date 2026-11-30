@@ -15,4 +15,6 @@ For a solver that works on the Jacobian, `system(x)` returns a {class}`~piazzi.L
 
 `damping="marquardt"` (see {doc}`solvers`) is usually needed on these problems, whose parameters have very different scales.
 
-The {doc}`bundle adjustment notebook <../examples/bundle_adjustment>` builds per-observation Jacobians with `vmap(jacfwd)` through the camera poses' manifold, assembles a sparse `JᵀJ`, and compares the CG solver with {func}`piazzi.schur_solver`, on the CPU and on a GPU.
+{class}`piazzi.ResidualBlocks` assembles such a sparse `JᵀJ` for you. You write the residual of one observation, say which blocks of the parameters each observation uses (`index`) and how each kind of block is parametrised (a manifold per group), and it computes the per-observation Jacobians with `vmap(jacfwd)` through the manifolds' `plus`, accumulates the gradient and the blocks of `H` into a sparse COO matrix (the sparsity pattern is computed once per device), and applies a robust `loss` elementwise. `blocks.system` is the `system` for the solvers and `blocks.manifold` their `manifold`; a fixed parameter is a {class}`piazzi.Subset` manifold.
+
+The {doc}`bundle adjustment notebook <../examples/bundle_adjustment>` uses it for the cameras and points, and compares the CG solver with {func}`piazzi.schur_solver`, on the CPU and on a GPU.
