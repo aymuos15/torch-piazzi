@@ -118,4 +118,25 @@ def test_lm_float32_solve_many_rejections_does_not_overflow(damping):
         step_tol=1e-9,
     )
     assert torch.isfinite(res.x).all()
-    assert res.message
+    assert not res.converged
+    assert res.message == "too many rejected steps in a row"
+
+
+@pytest.mark.parametrize("damping", ["identity", "marquardt"])
+@pytest.mark.parametrize("scale", [1e-9, 1e12])
+def test_lm_float32_solve_damping_cap_is_scale_invariant(damping, scale):
+    """The damping cap is relative to H, so an objective multiplied by a constant ends alike."""
+    t = torch.linspace(0, 1, 40, dtype=torch.float64)
+    V = torch.stack([t**k for k in range(10)], dim=1).float()
+    y = V @ torch.ones(10)
+    res = piazzi.least_squares(
+        lambda c: scale * (V @ c - y),
+        torch.zeros(10),
+        method="lm",
+        damping=damping,
+        solve_dtype=torch.float32,
+        max_iter=200,
+        step_tol=1e-9,
+    )
+    assert torch.isfinite(res.x).all()
+    assert res.message == "too many rejected steps in a row"
