@@ -71,7 +71,12 @@ def gauss_newton(
     - ``method="gn"`` (Gauss-Newton): step ``-(H + ridge D)^{-1} g``, then Armijo
       backtracking (halving) with value-only evaluations. If ``H`` is indefinite, or a
       custom ``linear_solver`` returns an uphill step, the iteration falls back to
-      steepest descent.
+      steepest descent. A gradient step is no estimate of the distance to the minimiser, so
+      such an iteration never ends the run as converged on the size of its step, on the change
+      of the loss (``ftol``) or on a predicted decrease below the rounding noise: the run goes
+      on, and ends as converged on a zero gradient or ``gtol``, and as not converged on a failed
+      line search, on ``max_iter``, or after ``max_rejections`` gradient steps below ``step_tol``
+      in a row (``"no descent direction from the curvature model"``).
 
     ``D`` is the identity, or with ``damping="marquardt"`` ``diag(H)``: for ``method="lm"`` the largest
     seen so far during the run, as in MINPACK's ``lmder`` (``x_scale="jac"`` in SciPy), and for
@@ -167,7 +172,9 @@ def gauss_newton(
             twice the evaluations on easy problems). The path depends on ``tau`` abruptly on such
             problems. Default: ``1e-3``
         max_rejections (int, optional): stop after this many rejected Levenberg-Marquardt
-            steps in a row. Default: ``20``
+            steps in a row, or (``method="gn"``) this many gradient steps below ``step_tol`` in a
+            row, which Gauss-Newton takes when the linear solve is not a descent direction.
+            Default: ``20``
         damping (str, optional): ``"identity"`` (``D = I``) or ``"marquardt"``
             (``D = diag(H)``, floored at ``1e-12 * max(diag H)``; for ``method="lm"`` the largest
             one seen so far during the run, as in MINPACK). The Marquardt damping scales with each
@@ -358,6 +365,7 @@ def gauss_newton(
     gc = mc.g
     lam = tau * (mc.diag().max().item() if damping == "identity" else 1.0)
     nu, rejections, have_sys = 2.0, 0, True
+    short_fallbacks = 0  # Gauss-Newton: gradient steps below step_tol in a row (see below)
     # Levenberg-Marquardt state carried across rejected trials. It is set whenever rejections == 0,
     # which holds at the first iteration and after every accepted step, before it is read.
     pred_first, first_unmoved, gn_checked, gn_pred = math.inf, False, None, None
@@ -402,7 +410,9 @@ def gauss_newton(
                 notify(it, f_start, False)
                 if full_unmoved:
                     return result(it + 1, True, "step below the resolution of x")
-                if below_noise(-gtd, f_new.item(), f_val):
+                # Only a Gauss-Newton step says, by a predicted decrease below the noise, that the minimiser is
+                # reached: the gradient step of the fallback does not (a small gradient is not a small distance).
+                if newton and below_noise(-gtd, f_new.item(), f_val):
                     return result(it + 1, True, "predicted decrease below rounding noise")
                 return result(it + 1, False, "line search failed")
             if mc_new is None:
@@ -413,8 +423,13 @@ def gauss_newton(
             step_vec = d
             if short(d, x) and newton and not gn_step_is_distance:
                 step_vec = gauss_newton_step(mc)
-            small_step = step_vec is not None and short(step_vec, x)
-            ftol_hit = function_change_small(ftol, f_val, f_new.item())
+            # A gradient step (the fallback of an indefinite H or a failed solve) is no estimate of the distance
+            # to the minimiser, only of the size of the gradient: it never ends the run as converged. The run goes
+            # on (the next solve may succeed) and ends on a zero gradient, `gtol`, `ftol` or `max_iter`.
+            small_step = newton and step_vec is not None and short(step_vec, x)
+            # The change of the loss over a gradient step is as little an estimate of the distance as its length.
+            ftol_hit = newton and function_change_small(ftol, f_val, f_new.item())
+            fallback_short = not newton and short(d, x)
             x, f, aux = x_new, f_new, aux_new
             mc = mc_new
             gc = mc.g
@@ -425,6 +440,11 @@ def gauss_newton(
                 return result(it + 1, True, "function change below ftol")
             if stop:
                 return result(it + 1, False, "stopped by callback")
+            # A solve that keeps failing gives gradient steps that are not worth a full evaluation each: give up,
+            # as not converged, after max_rejections of them in a row (one that goes on is not a short step).
+            short_fallbacks = short_fallbacks + 1 if fallback_short else 0
+            if short_fallbacks >= max_rejections:
+                return result(it + 1, False, "no descent direction from the curvature model")
             continue
         # Levenberg-Marquardt.
         d = solve(mc, lam)
