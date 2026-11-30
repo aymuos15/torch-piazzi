@@ -257,8 +257,8 @@ def least_squares_system(
         bounds (tuple, optional): ``(lb, ub)`` for ``method="trf"``, see :func:`piazzi.trf`. Default: ``None``
         value_fun (Callable, optional): ``value_fun(x) -> loss``, the loss alone, which the solvers use for the
             trial points that they only need to compare (a rejected trial of Levenberg-Marquardt, a line-search
-            step). Without it every such trial calls the whole ``system`` (and is still counted in ``n_fun``, not
-            ``n_system``). Default: ``None``
+            step), counted in ``n_fun``. Without it every such trial is a full evaluation of ``system``, counted in
+            ``n_system``, whose result is kept and used if the trial is accepted. Default: ``None``
         **kwargs: other keyword arguments of the method's solver: :func:`piazzi.gauss_newton`,
             :func:`piazzi.dogleg` or :func:`piazzi.trf`, as for :func:`piazzi.least_squares`.
 

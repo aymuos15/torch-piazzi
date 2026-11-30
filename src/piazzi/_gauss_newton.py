@@ -21,7 +21,7 @@ from ._common import (
     unmoved,
 )
 from ._linear_solvers import LinearSolver, resolve_linear_solver
-from ._local_quadratic_model import LocalQuadraticModel, system_loss
+from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold
 from ._progress import with_progress
 
@@ -69,9 +69,11 @@ def gauss_newton(
       ``solve_dtype`` can hold (a float32 solve that keeps rejecting ends with
       ``"too many rejected steps in a row"``, it does not overflow). After an accepted step the next trial evaluates the
       full system (it is usually accepted too); after a rejection the trial is
-      value-only.
+      value-only with a ``value_fun``, and a full evaluation, kept if the trial is accepted,
+      without one.
     - ``method="gn"`` (Gauss-Newton): step ``-(H + ridge D)^{-1} g``, then Armijo
-      backtracking (halving) with value-only evaluations. If ``H`` is indefinite, or a
+      backtracking (halving) whose trials are value-only with a ``value_fun`` (full
+      evaluations, the last of which is kept, without one). If ``H`` is indefinite, or a
       custom ``linear_solver`` returns an uphill step, the iteration falls back to
       steepest descent. A gradient step is no estimate of the distance to the minimiser, so
       such an iteration never ends the run as converged on the size of its step, on the change
@@ -135,8 +137,10 @@ def gauss_newton(
             manifold), each step is applied as ``x <- manifold.plus(x, step)``, and
             ``max_step`` and ``step_tol`` apply to the tangent step. Default: ``None``
         value_fun (Callable, optional): a cheaper ``value_fun(x) -> loss`` (or
-            ``(loss, aux)``) for value-only evaluations. Default: ``None``, which uses
-            the loss that ``system`` returns.
+            ``(loss, aux)``) for the trial points that are only compared (counted in ``n_fun``).
+            Default: ``None``, which evaluates the whole ``system`` at such a point (counted in
+            ``n_system``) and keeps its result, so that a trial that is accepted is not evaluated
+            again.
         max_iter (int, optional): maximum number of iterations, accepted or rejected.
             Default: ``100``
         max_step (float, optional): largest change of any coordinate in one step (in the
@@ -170,8 +174,8 @@ def gauss_newton(
             starts from an almost undamped Gauss-Newton trial and raises the damping, through rejected
             trials, until one is accepted: the first step is then a long one that still decreases the
             loss, which gets some far starts out of a valley that the default ends in (NIST's MGH10),
-            at the price of several rejected, value-only trials in the first iteration (and of up to
-            twice the evaluations on easy problems). The path depends on ``tau`` abruptly on such
+            at the price of several rejected trials (value-only with a ``value_fun``) in the first iteration
+            (and of up to twice the evaluations on easy problems). The path depends on ``tau`` abruptly on such
             problems. Default: ``1e-3``
         max_rejections (int, optional): stop after this many rejected Levenberg-Marquardt
             steps in a row, or (``method="gn"``) this many gradient steps below ``step_tol`` in a
@@ -213,7 +217,8 @@ def gauss_newton(
     Returns:
         OptimizeResult: the solution ``x`` (shaped like ``x0``), the final loss ``fun`` and
         ``aux``, ``n_iter``, the counts ``n_system`` (full system evaluations) and ``n_fun``
-        (value-only evaluations), and ``converged`` and ``message``.
+        (value-only evaluations, which ``value_fun`` makes possible), and ``converged`` and
+        ``message``.
 
     See Also:
         - :func:`piazzi.least_squares`: the high-level interface, which builds ``system`` from
@@ -256,13 +261,22 @@ def gauss_newton(
         # (when nothing needs casting, ``to`` shares the tensors, so there is a single copy of H).
         return m.loss, m.aux, m._to(solve_device, solve_dtype)
 
-    def eval_value(xv):
+    def eval_trial(xv):
+        """Evaluate a trial point that is only compared: ``(loss, aux, model)``, the model None if not known.
+
+        With a ``value_fun`` that is the loss alone (counted in ``n_fun``) and no model. Without one, the loss
+        comes from a full evaluation of the system (counted in ``n_system``, as it is one), whose model is kept
+        for the solver to use if it accepts the trial, rather than evaluating the system a second time at the same
+        point.
+        """
+        if value_fun is None:
+            return eval_sys(xv)
         with torch.no_grad():
-            loss = value_fun(xv.reshape(shape)) if value_fun is not None else system_loss(system(xv.reshape(shape)))
+            loss = value_fun(xv.reshape(shape))
         if isinstance(loss, tuple):  # a value_fun that also returns aux
             loss = loss[0]
         counts["f"] += 1
-        return loss.detach()
+        return loss.detach(), None, None
 
     def host(t):
         return transfer(t, solve_device, solve_dtype)
@@ -370,7 +384,7 @@ def gauss_newton(
         return result(0, True, "no free parameters")
     gc = mc.g
     lam = tau * (mc.diag().max().item() if damping == "identity" else 1.0)
-    nu, rejections, have_sys = 2.0, 0, True
+    nu, rejections = 2.0, 0
     ridge_cap = torch.finfo(solve_dtype).max / 8.0  # the largest ridge that H + ridge * D can hold
     short_fallbacks = 0  # Gauss-Newton: gradient steps below step_tol in a row (see below)
     # Levenberg-Marquardt state carried across rejected trials. It is set whenever rejections == 0,
@@ -411,7 +425,8 @@ def gauss_newton(
                 x_new = retract(manifold, x, t * dx)
                 if torch.equal(x_new, x):  # backtracked to a step that does not change x: failure
                     break
-                f_new, mc_new = eval_value(x_new), None
+                mc_new = None  # the model of the trial that failed is let go before the next one is evaluated
+                f_new, aux_new, mc_new = eval_trial(x_new)
                 n_bt += 1
             if torch.equal(x_new, x) or not armijo_ok(f_new.item(), f_val, t, gtd, d):
                 notify(it, f_start, False)
@@ -472,12 +487,11 @@ def gauss_newton(
         # it: accepting it would count as a step below step_tol anywhere.
         moved = not torch.equal(x_new, x)
         if not moved:
-            f_new, have_sys = f, False
+            f_new, mc_new = f, None  # nothing is evaluated: the model is not known
         elif rejections == 0:  # after an accepted step the trial is usually accepted too
             f_new, aux_new, mc_new = eval_sys(x_new)
-            have_sys = True
         else:
-            f_new, have_sys = eval_value(x_new), False
+            f_new, aux_new, mc_new = eval_trial(x_new)
         rho = (f_val - f_new.item()) / max(pred, 1e-20)
         # At a minimiser the model predicts no decrease (pred = 0), so the gain ratio is 0 and
         # would reject the zero step forever; accept it when the value did not go up. Likewise
@@ -486,7 +500,7 @@ def gauss_newton(
         fn = f_new.item()
         accept = rho > 0 or (pred <= 0 and fn <= f_val) or at_noise_floor(fn, f_val, d.abs().max().item())
         if moved and math.isfinite(fn) and accept:
-            if not have_sys:
+            if mc_new is None:
                 f_new, aux_new, mc_new = eval_sys(x_new)
             lam *= max(1.0 / 3.0, 1.0 - (2.0 * rho - 1.0) ** 3)
             nu, rejections = 2.0, 0
@@ -510,6 +524,7 @@ def gauss_newton(
             if stop:
                 return result(it + 1, False, "stopped by callback")
         else:
+            mc_new = None  # a rejected trial's model is not kept through the next solve
             # Over max_rejections rejections lam grows by 2^210, which overflows float32. Cap the ridge
             # (lam for identity damping, lam * max(D) for marquardt) at what solve_dtype can hold, but
             # never lower lam: with a large H it may start above the cap. The run then ends below as

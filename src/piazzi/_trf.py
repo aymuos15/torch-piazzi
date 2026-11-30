@@ -34,7 +34,7 @@ from ._common import (
 )
 from ._dogleg import _Subspace
 from ._linear_solvers import LinearSolver, resolve_linear_solver
-from ._local_quadratic_model import LocalQuadraticModel, system_loss
+from ._local_quadratic_model import LocalQuadraticModel
 from ._progress import with_progress
 from ._sparse import all_finite, diagonal, is_sparse, matvec
 
@@ -246,7 +246,9 @@ def trf(
     0.75 that hit the boundary doubles it, and a trial with a non-finite value sets it to a quarter of the
     step. A trial is accepted if the loss decreased. Evaluations follow :func:`piazzi.dogleg`: the first
     trial from a linearisation evaluates the full system or only the value (``first_trial``), later trials
-    only the value, and an accepted value-only trial is followed by a full evaluation at that point.
+    only the value, and an accepted value-only trial is followed by a full evaluation at that point. That
+    needs a ``value_fun``: without one every trial is a full evaluation (counted in ``n_system``), kept if the
+    trial is accepted.
 
     ``gtol``, ``ftol`` and ``xtol`` (all off by default) add the stopping rules of the same names, with the
     messages ``gradient below gtol``, ``function change below ftol`` and ``step below step_tol``. ``gtol`` is
@@ -277,8 +279,10 @@ def trf(
         tr_solver (str, optional): ``"auto"``, ``"exact"`` or ``"subspace"``. Default: ``"auto"``
         has_aux (bool, optional): whether ``system`` also returns an auxiliary output (any tree of
             tensors), returned detached in ``result.aux`` and ``info.aux``. Default: ``False``
-        value_fun (Callable, optional): a cheaper ``value_fun(x) -> loss`` (or ``(loss, aux)``) for
-            value-only evaluations. Default: ``None``, which uses the loss that ``system`` returns.
+        value_fun (Callable, optional): a cheaper ``value_fun(x) -> loss`` (or ``(loss, aux)``) for the
+            trial points that are only compared (counted in ``n_fun``). Default: ``None``, which evaluates the
+            whole ``system`` at such a point (counted in ``n_system``) and keeps its result, so that a trial that
+            is accepted is not evaluated again.
         max_iter (int, optional): maximum number of iterations, accepted or rejected. Default: ``100``
         step_tol (float, optional): the Gauss-Newton step's max-norm below which an accepted step ends
             the run as converged. Default: ``1e-5``
@@ -373,13 +377,22 @@ def trf(
         # (when nothing needs casting, ``to`` shares the tensors, so there is a single copy of H).
         return m.loss, m.aux, m._to(solve_device, solve_dtype)
 
-    def eval_value(xv):
+    def eval_trial(xv):
+        """Evaluate a trial point that is only compared: ``(loss, aux, model)``, the model None if not known.
+
+        With a ``value_fun`` that is the loss alone (counted in ``n_fun``) and no model. Without one, the loss
+        comes from a full evaluation of the system (counted in ``n_system``, as it is one), whose model is kept
+        for the solver to use if it accepts the trial, rather than evaluating the system a second time at the same
+        point.
+        """
+        if value_fun is None:
+            return eval_sys(xv)
         with torch.no_grad():
-            loss = value_fun(xv.reshape(shape)) if value_fun is not None else system_loss(system(xv.reshape(shape)))
-        if isinstance(loss, tuple):
+            loss = value_fun(xv.reshape(shape))
+        if isinstance(loss, tuple):  # a value_fun that also returns aux
             loss = loss[0]
         counts["f"] += 1
-        return loss.detach()
+        return loss.detach(), None, None
 
     def host(t):
         return transfer(t, solve_device, solve_dtype)
@@ -583,12 +596,11 @@ def trf(
             x_new = _make_strictly_feasible(x_new, lb, ub)
         moved = not torch.equal(x_new, x)
         if not moved:
-            f_new, have_sys = f, False
+            f_new, mc_new = f, None  # nothing is evaluated: the model is not known
         elif rejections == 0 and full_first:
             f_new, aux_new, mc_new = eval_sys(x_new)
-            have_sys = True
         else:
-            f_new, have_sys = eval_value(x_new), False
+            f_new, aux_new, mc_new = eval_trial(x_new)
         fn = f_new.item()
         finite = math.isfinite(fn)
         actual = f_val - fn
@@ -611,7 +623,7 @@ def trf(
         if model.alpha is not None and radius_before > 0 and radius > 0:
             model.alpha *= radius_before / radius  # SciPy keeps the multiplier in step with the radius
         if accept:
-            if not have_sys:
+            if mc_new is None:
                 f_new, aux_new, mc_new = eval_sys(x_new)
             d_gn = model.distance
             converged = d_gn is not None and (
@@ -633,6 +645,7 @@ def trf(
             if stop:
                 return result(it + 1, False, "stopped by callback")
         else:
+            mc_new = None  # a rejected trial's model is not kept through the next solve
             rejections += 1
             stop = notify(it, f_start, False)
             if stalled:
