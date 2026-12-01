@@ -87,10 +87,10 @@ def _cauchy_point(x, g, lb, ub, theta, W, M):
     d = torch.where(t > 0, -g, torch.zeros_like(g))
     xc = x.clone()
     two_k = 0 if W is None else W.shape[1]
-    p = torch.zeros(two_k, dtype=x.dtype) if W is None else W.T @ d
-    c = torch.zeros(two_k, dtype=x.dtype)
+    p = x.new_zeros(two_k) if W is None else W.T @ d
+    c = x.new_zeros(two_k)
     fp = -torch.dot(d, d).item()
-    mp = torch.zeros(two_k, dtype=x.dtype) if W is None else M @ p
+    mp = x.new_zeros(two_k) if W is None else M @ p
     fpp = -theta * fp - torch.dot(p, mp).item()
     dt_min = -fp / fpp if fpp > 0 else inf
     t_old = 0.0
@@ -139,7 +139,7 @@ def _subspace_minimisation(x, g, xc, c, theta, W, M, lb, ub):
         r = (g + theta * (xc - x) - W @ (M @ c))[free]
         wf = W[free]
         v = M @ (wf.T @ r)
-        N = torch.eye(W.shape[1], dtype=x.dtype) - (M @ (wf.T @ wf)) / theta
+        N = torch.eye(W.shape[1], dtype=x.dtype, device=x.device) - (M @ (wf.T @ wf)) / theta
         v = torch.linalg.solve(N, v)
         dhat = -r / theta - (wf @ v) / theta**2
     xf, lf, uf = xc[free], lb[free], ub[free]
