@@ -52,7 +52,8 @@ def get_problem(
         dtype (torch.dtype, optional): The dtype of the starting point and the bounds. Default: ``torch.float64``
         device (torch.device or str, optional): The device of the starting point and the bounds. Default: the
             default device of PyTorch.
-        **parameters: The parameters of a problem that has some, such as ``n`` for ``"scipy.rosen"``.
+        **parameters: The parameters of a problem that has some, such as ``n`` for ``"scipy.rosen"``, or
+            ``bounded=True`` for the problems of ``"mgh"`` that have bounds in the literature.
 
     Returns:
         BenchmarkProblem: The problem, under its canonical name.
@@ -63,7 +64,7 @@ def get_problem(
     Example::
 
         >>> import piazzi.benchmark
-        >>> pb = piazzi.benchmark.get_problem("mgh.pb12")
+        >>> pb = piazzi.benchmark.get_problem("mgh.pb12", bounded=True)
         >>> pb.name, pb.n, pb.x0.tolist()
         ('mgh.pb12', 3, [0.0, 9.5, 20.0])
         >>> res = piazzi.least_squares(pb.fun, pb.x0, method="trf", bounds=pb.bounds)
@@ -96,8 +97,8 @@ def list_problems(family: str | None = None) -> dict[str, tuple[str, ...]]:
 
         >>> import piazzi.benchmark
         >>> names = piazzi.benchmark.list_problems("mgh")
-        >>> list(names)[:2]
-        ['scipy.rosen', 'mgh.pb3']
+        >>> list(names)[:3]
+        ['scipy.rosen', 'mgh.pb2', 'mgh.pb3']
         >>> names["scipy.rosen"]
         ('mgh.pb1',)
     """

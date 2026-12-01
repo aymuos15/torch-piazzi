@@ -82,24 +82,26 @@ def _check_dtypes(dtype):
         assert torch.isfinite(r).all(), name
 
 
-def test_the_mgh_starts_are_the_three_ceres_starts_projected_onto_the_bounds():
-    pb = piazzi.benchmark.get_problem("mgh.pb12")
+def test_the_bounded_mgh_starts_are_projected_onto_the_bounds():
+    pb = piazzi.benchmark.get_problem("mgh.pb12", bounded=True)
     assert pb.bounds is not None
     # x0 = (0, 10, 20) is above the upper bound 9.5; 10 x0 and 100 x0 are clipped to the upper bounds (2, 9.5, 20).
     assert [s.tolist() for s in pb.starts] == [[0.0, 9.5, 20.0]] * 3
-    pb = piazzi.benchmark.get_problem("mgh.pb4")  # (1, 1), (10, 10), (100, 100): inside, then clipped at 100
+    pb = piazzi.benchmark.get_problem("mgh.pb4", bounded=True)  # (1, 1), (10, 10), then clipped at 100
     assert [s.tolist() for s in pb.starts] == [[1.0, 1.0], [10.0, 10.0], [100.0, 100.0]]
     for name in ("mgh.pb3", "mgh.pb11", "mgh.pb14", "mgh.pb18"):
-        pb = piazzi.benchmark.get_problem(name)
+        pb = piazzi.benchmark.get_problem(name, bounded=True)
         assert pb.bounds is not None
         for x in pb.starts:
             assert ((x >= pb.bounds[0]) & (x <= pb.bounds[1])).all(), name
+    # Without bounds, nothing is projected
+    assert piazzi.benchmark.get_problem("mgh.pb12").starts[1].tolist() == [0.0, 100.0, 200.0]
 
 
 def test_log_relative_error_counts_digits_as_ceres_does():
     beale = piazzi.benchmark.get_problem("mgh.pb5")  # optimum 0
     assert beale.log_relative_error(0.5e-4) == pytest.approx(4.0)  # 2 * cost = 1e-4, divisor 1
-    brown = piazzi.benchmark.get_problem("mgh.pb4")  # optimum 2 * cost = 784
+    brown = piazzi.benchmark.get_problem("mgh.pb4", bounded=True)  # optimum 2 * cost = 784
     assert brown.optimal_cost == 392.0
     assert brown.log_relative_error(392.0 * (1 + 1e-6)) == pytest.approx(6.0)
     assert brown.log_relative_error(392.0) == pytest.approx(300.0)  # exact: capped, not infinite
