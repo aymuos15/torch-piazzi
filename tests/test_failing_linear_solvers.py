@@ -11,6 +11,7 @@ import pytest
 import torch
 
 import piazzi
+from piazzi.benchmark import get_problem
 
 METHODS = ["lm", "gn", "dogleg", "trf"]
 NEEDS_LSMR = pytest.mark.skipif(
@@ -101,3 +102,71 @@ def test_a_rank_deficient_jacobian_with_the_dogleg():
     fun, x0 = rank_deficient_problem()
     res = piazzi.least_squares(fun, x0, method="dogleg", max_iter=100)
     assert torch.isfinite(res.x).all() and res.converged and res.fun < 1e-12
+
+
+@pytest.mark.parametrize(("name", "start"), [("mgh.pb33", 2), ("mgh.pb34", 2), ("mgh.pb13", 1), ("mgh.pb22", 1)])
+def test_lm_returns_a_checked_point_on_numerically_singular_problems(name, start):
+    problem = get_problem(name, dtype=torch.float64)
+    x0 = problem.starts[start]
+    assert problem.fun is not None
+    residual = problem.fun
+    calls = 0
+
+    def fun(x):
+        nonlocal calls
+        calls += 1
+        return residual(x)
+
+    result = piazzi.least_squares(fun, x0, method="lm", max_iter=2000, step_tol=1e-14)
+    assert torch.isfinite(result.x).all() and torch.isfinite(result.fun)
+    torch.testing.assert_close(result.fun, 0.5 * residual(result.x).square().sum())
+    assert result.fun <= 0.5 * residual(x0).square().sum()
+    assert result.n_system + result.n_fun == calls
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=["float32", "float64"])
+def test_lm_rejects_a_damped_solve_failure_without_a_trial(dtype):
+    x0 = torch.ones(1, dtype=dtype)
+    seen = []
+
+    def singular(model, damping):
+        raise torch.linalg.LinAlgError("singular matrix")
+
+    result = piazzi.least_squares(lambda x: x, x0, method="lm", linear_solver=singular, callback=seen.append)
+    assert not result.converged and result.message == "damped linear solve failed"
+    assert result.n_iter == len(seen) == 1 and not seen[0].accepted
+    assert seen[0].n_system == result.n_system == 1
+    assert seen[0].n_fun == result.n_fun == 0
+    assert torch.equal(result.x, x0) and torch.equal(seen[0].x, x0)
+
+
+def test_a_failed_distance_solve_does_not_discard_an_accepted_lm_step():
+    solves = 0
+
+    def singular_distance_step(model, damping):
+        nonlocal solves
+        solves += 1
+        if solves == 2:
+            raise torch.linalg.LinAlgError("singular matrix")
+        return piazzi.dense_solver(model, damping)
+
+    result = piazzi.least_squares(
+        lambda x: x,
+        torch.ones(1, dtype=torch.float64),
+        method="lm",
+        tau=1.0,
+        step_tol=0.75,
+        max_iter=1,
+        linear_solver=singular_distance_step,
+    )
+    assert solves == 2
+    assert not result.converged and result.message == "max_iter reached"
+    assert result.x.item() == 0.5 and result.n_system == 2
+
+
+def test_lm_propagates_an_unrelated_linear_solver_exception():
+    def fail(model, damping):
+        raise RuntimeError("unexpected failure")
+
+    with pytest.raises(RuntimeError, match="unexpected failure"):
+        piazzi.least_squares(lambda x: x, torch.ones(1), method="lm", linear_solver=fail)

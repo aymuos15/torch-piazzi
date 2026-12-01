@@ -8,6 +8,7 @@ from collections.abc import Callable
 import torch
 
 from ._common import (
+    LINALG_ERROR,
     Callback,
     IterationInfo,
     OptimizeResult,
@@ -107,6 +108,11 @@ def gauss_newton(
     solve), and a trial with a non-finite value never counts. A trial point with a
     non-finite value is never accepted, and a non-finite value at ``x0`` stops the run at
     once.
+
+    If the damped Levenberg-Marquardt solve raises ``torch.linalg.LinAlgError``, the
+    iteration is rejected without a trial evaluation, and the run stops at its current point
+    without convergence (``damped linear solve failed``). A numerical failure in the optional
+    lightly ridged Gauss-Newton solve provides no evidence of convergence.
 
     ``H`` may be a sparse COO or CSR tensor, for problems with many parameters but few
     nonzeros in ``J^T J`` (bundle adjustment, for example). The solver then only needs its
@@ -358,9 +364,13 @@ def gauss_newton(
         return d if torch.dot(gc, d).item() < 0 else None
 
     def gauss_newton_step(mc):
-        """The lightly ridged Gauss-Newton step, or None if it is not a descent direction."""
+        """The lightly ridged Gauss-Newton descent step, or None if unavailable."""
         ridge = check_ridge * (curvature_scale(mc, "mean") if damping == "identity" else 1.0)
-        return descent_or_none(mc.g, solve(mc, ridge, current=True))
+        try:
+            d = solve(mc, ridge, current=True)
+        except LINALG_ERROR:
+            return None
+        return descent_or_none(mc.g, d)
 
     def gauss_newton_unmoved(mc, x):
         """Whether the Gauss-Newton step from ``x`` leaves it unmoved."""
@@ -481,7 +491,11 @@ def gauss_newton(
                 return result(it + 1, False, "no descent direction from the curvature model")
             continue
         # Levenberg-Marquardt.
-        d = solve(mc, lam)
+        try:
+            d = solve(mc, lam)
+        except LINALG_ERROR:
+            notify(it, f_start, False)
+            return result(it + 1, False, "damped linear solve failed")
         # With light damping (at most 1e-3 of the curvature on every coordinate), the damped step
         # is already the Gauss-Newton step to within 0.1 %: no separate Gauss-Newton solve needed.
         # Without the diagonal of H there is no per-coordinate curvature to compare with: never "lightly damped".

@@ -42,6 +42,9 @@ Levenberg-Marquardt and Gauss-Newton solve `(JᵀJ + diag(damping)) d = -Jᵀr` 
 
 `method="lm"` (the default) adapts its damping to how well the model predicts each step, which makes it the safer choice. `method="gn"` takes the undamped step with a backtracking line search; with SciPy's curvature model and mostly outlying residuals it copes better than Levenberg-Marquardt (see {doc}`least-squares`).
 
+If the damped LM system is numerically singular, the run returns its current iterate with
+`converged=False` and `message="damped linear solve failed"`. The failed solve requires no trial evaluation.
+
 `method="dogleg"` (trust region) solves the normal equations once per accepted step and reuses that solve for every rejected trial, so it suits problems where the linear solve costs more than an objective evaluation. It wants an accurate Gauss-Newton step: use a direct linear solver, or a tight tolerance for conjugate gradients (Ceres refuses iterative solvers for dog-leg). It takes `initial_radius` (default 1, in the units of `x`) instead of `max_step`. The trust region is the ellipsoid `‖D s‖ ≤ radius`, with `D = I` or, with `damping="marquardt"`, `D = sqrt(diag(H))`.
 
 ## L-BFGS line searches
