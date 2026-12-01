@@ -10,6 +10,8 @@ import scipy.optimize
 import torch
 
 from .._common import OptimizeResult, check_x0, detach_tree, split_aux
+from .._fixed_anchor import FixedAnchor
+from .._manifolds import Manifold, XScale
 from .._progress import with_progress
 from ._convert import bounds_to_scipy, iteration_callback, n2t, t2n
 from ._least_squares import _bind
@@ -34,6 +36,8 @@ def minimize(
     hess: str | Callable | Any = "auto",
     hessp: str | Callable | None = "auto",
     bounds=None,
+    manifold: Manifold | None = None,
+    x_scale: XScale | None = None,
     has_aux: bool = False,
     callback: Callable | None = None,
     verbose: bool | int = False,
@@ -52,6 +56,12 @@ def minimize(
     The result is SciPy's: ``x`` is the point the method ends at, which is its best point for the
     monotone methods (line-search and trust-region ones; Nelder-Mead returns its best vertex) but not
     guaranteed otherwise. To be sure of the best point evaluated, track it in ``callback``.
+
+    With ``manifold`` or ``x_scale``, SciPy optimises tangent coordinates about the fixed
+    anchor ``x0``. The objective, callback and ``result.x`` see ambient points. The raw
+    SciPy result, including ``raw.x``, stays in tangent coordinates. Use autodiff or finite
+    differences for the tangent derivatives; ambient derivative callables, bounds and
+    constraints are not supported in this mode. At least one free parameter is required.
 
     Second-order information defaults to autograd, as the gradient does. With ``hess`` and
     ``hessp`` both left at ``"auto"``, ``"Newton-CG"``, ``"trust-ncg"`` and ``"trust-krylov"``
@@ -98,6 +108,10 @@ def minimize(
         bounds (scipy.optimize.Bounds or Tensor, optional): as in SciPy; a
             :class:`scipy.optimize.Bounds` holding tensors, or a tensor of shape ``(n, 2)``
             of ``(min, max)`` pairs, is converted. Default: ``None``
+        manifold (Manifold, optional): retraction from the tangent space at ``x0`` to
+            an ambient point. Default: ``None``
+        x_scale (float or Tensor, optional): positive scale of each tangent coordinate,
+            a scalar or a tensor of shape ``(n,)``, as in :func:`piazzi.minimize`. Default: ``None``
         has_aux (bool, optional): whether ``fun`` also returns an auxiliary output (any tree
             of tensors), returned detached in ``result.aux``. Default: ``False``
         callback (Callable, optional): called after every iteration with an
@@ -138,7 +152,19 @@ def minimize(
         tensor([1.0000, 1.0000], dtype=torch.float64)
     """
     callback = with_progress(callback, verbose)
-    like, shape = check_x0(x0)
+    chart = None
+    if manifold is None and x_scale is None:
+        like, shape = check_x0(x0)
+    else:
+        constraints = kwargs.get("constraints", ())
+        if bounds is not None or constraints:
+            raise ValueError("bounds and constraints are not supported with manifold= or x_scale=")
+        if callable(jac) or callable(hess) or callable(hessp):
+            raise ValueError("use autodiff or finite differences with manifold= or x_scale=")
+        chart = FixedAnchor(x0, manifold, x_scale)
+        like, shape = chart.x0, chart.x0.shape
+        fun = chart.wrap_fun(fun)
+        callback = chart.wrap_callback(callback)
     if jac == "cs" or hess == "cs":
         raise ValueError("complex-step derivatives ('cs') are not supported: use 'autodiff' or finite differences")
     # SciPy's extra arguments are bound to the PyTorch functions, which the adapters call without them.
@@ -276,7 +302,7 @@ def minimize(
     # SciPy's final x is usually the last point evaluated; otherwise evaluate it once more.
     if "x" not in last or not np.array_equal(last["x"], res.x):
         value(res.x, count=False)
-    return OptimizeResult(
+    result = OptimizeResult(
         x=to_torch(res.x),
         fun=last["fun"],
         aux=last["aux"],
@@ -288,3 +314,4 @@ def minimize(
         message=str(res.message),
         raw=res,
     )
+    return result if chart is None else chart.result(result)

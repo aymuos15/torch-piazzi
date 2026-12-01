@@ -9,6 +9,8 @@ from typing import Any, cast
 import torch
 
 from ._common import Callback, IterationInfo, OptimizeResult, check_x0, detach_tree, split_aux
+from ._fixed_anchor import FixedAnchor
+from ._manifolds import Manifold, XScale
 
 __all__ = ["torch_optimizer"]
 
@@ -23,6 +25,8 @@ def torch_optimizer(
     max_eval: int | None = None,
     step_tol: float | None = None,
     callback: Callback | None = None,
+    manifold: Manifold | None = None,
+    x_scale: XScale | None = None,
     **optimizer_options,
 ) -> OptimizeResult:
     """Minimise ``fun`` with a ``torch.optim`` optimiser; see :func:`piazzi.minimize`.
@@ -49,7 +53,14 @@ def torch_optimizer(
     ends the run with ``converged=False`` and a message, also at the best point; any other exception, and
     every exception raised by ``fun``, propagates.
     """
-    x, shape = check_x0(x0)
+    chart = None
+    if manifold is None and x_scale is None:
+        x, shape = check_x0(x0)
+    else:
+        chart = FixedAnchor(x0, manifold, x_scale)
+        x, shape = chart.x0, chart.x0.shape
+        fun = chart.wrap_fun(fun)
+        callback = chart.wrap_callback(callback)
     lbfgs = issubclass(optimizer, torch.optim.LBFGS)
     eval_budget = 0  # read only for LBFGS
     if lbfgs:
@@ -129,7 +140,7 @@ def torch_optimizer(
             and (tol is None or (bx - param.detach()).abs().max().item() > tol)
         ):
             converged, message = False, f"{message} at the last iterate, which is not the best point evaluated"
-        return OptimizeResult(
+        checked = OptimizeResult(
             x=bx.clone(),
             fun=bf.clone(),
             aux=baux,
@@ -139,6 +150,7 @@ def torch_optimizer(
             message=message,
             raw=opt,
         )
+        return checked if chart is None else chart.result(checked)
 
     f, g, aux = current()
     if not usable(f, g):

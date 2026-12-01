@@ -37,7 +37,7 @@ res = piazzi.minimize(cost, x0, method="torchmin-trust-exact")  # the same, by n
 
 The wrappers count the calls they make rather than relaying SciPy's `nfev` / `njev` / `nhev`, so finite-difference evaluations are included in `n_fun`, and Hessian (or Hessian-vector product) evaluations appear in `n_system`.
 
-SciPy works in float64 on the CPU; the wrappers convert at each call, and `fun` runs in the dtype and on the device of `x0`. The SciPy wrappers do not support `manifold=`.
+SciPy works in float64 on the CPU; the wrappers convert at each call, and `fun` runs in the dtype and on the device of `x0`. With `manifold=`, both wrappers optimise a tangent vector about the fixed anchor `x0`. Pass a positive `x_scale` in tangent units if the coordinates have different scales. The objective, callbacks and `result.x` all use the ambient point. The fields of `result.raw` retain SciPy's tangent coordinates. Use autodiff or finite differences in the chart; it does not accept callable ambient derivatives or finite bounds.
 
 ## PyPose
 

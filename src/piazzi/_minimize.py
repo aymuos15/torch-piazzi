@@ -74,7 +74,10 @@ def minimize(
     ``max_eval`` (default ``max_iter * 5 // 4``) and its ``tolerance_grad`` and
     ``tolerance_change`` tests applied to the whole run, so it follows the same path as a
     single upstream ``step`` call. The point its line search accepts is not evaluated twice.
-    ``result.raw`` is the optimiser.
+    ``result.raw`` is the optimiser. With ``manifold`` or ``x_scale``, a
+    :class:`torch.optim.Optimizer` works in tangent coordinates about the fixed anchor ``x0``.
+    ``fun``, the callback and ``result.x`` see ambient points; the parameters in ``result.raw``
+    remain tangent vectors. The tangent space must have at least one free parameter.
 
     Args:
         fun (Callable): ``fun(x) -> loss``, or ``(loss, aux)`` with ``has_aux=True``, where
@@ -92,13 +95,12 @@ def minimize(
             of tensors), returned detached in ``result.aux`` and ``info.aux``.
             Default: ``False``
         manifold (Manifold, optional): keeps ``x`` on a manifold such as
-            :class:`piazzi.SE3`; see :func:`piazzi.lbfgs`. Not supported with
-            :class:`torch.optim.Optimizer` methods. Default: ``None``
+            :class:`piazzi.SE3`; see :func:`piazzi.lbfgs`. A :class:`torch.optim.Optimizer` uses
+            a fixed-anchor chart. Default: ``None``
         x_scale (float or Tensor, optional): the characteristic size of each variable, as in
             :func:`scipy.optimize.least_squares`; see :func:`piazzi.lbfgs`.
-            Only ``method="lbfgs"`` and ``"bfgs"`` support it, and it does not combine with ``bounds``; other
-            methods and the ``torch.optim`` optimisers raise a :class:`ValueError` (scale the variables in ``fun``
-            instead). Default: ``None``
+            Supported by native L-BFGS and BFGS and :class:`torch.optim.Optimizer` methods.
+            It does not combine with ``bounds``. Default: ``None``
         bounds (tuple or Tensor, optional): as in :func:`piazzi.lbfgs`: ``(lb, ub)``, an ``(n, 2)`` tensor or a
             :class:`scipy.optimize.Bounds`, to
             minimise subject to ``lb <= x <= ub``. Only ``method="lbfgs"`` supports it (L-BFGS-B, see
@@ -133,13 +135,11 @@ def minimize(
     """
     callback = with_progress(callback, verbose)  # here, so that every method prints the same way
     if isinstance(method, type) and issubclass(method, torch.optim.Optimizer):
-        if manifold is not None:
-            raise ValueError("manifold= is not supported with torch.optim optimisers; use method='lbfgs'")
         if bounds is not None:
             raise ValueError("bounds= is not supported with torch.optim optimisers; use method='lbfgs'")
-        if x_scale is not None:
-            raise ValueError("x_scale= is not supported with torch.optim optimisers; use method='lbfgs'")
-        return torch_optimizer(fun, x0, method, has_aux=has_aux, callback=callback, **(options or {}))
+        return torch_optimizer(
+            fun, x0, method, has_aux=has_aux, callback=callback, manifold=manifold, x_scale=x_scale, **(options or {})
+        )
     if not isinstance(method, str):
         raise TypeError(
             f"method must be a name from {sorted(MINIMIZE_METHODS)} or a torch.optim.Optimizer subclass"

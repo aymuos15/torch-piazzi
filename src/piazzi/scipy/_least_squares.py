@@ -11,11 +11,15 @@ import scipy.optimize
 import torch
 
 from .._common import OptimizeResult, check_x0, detach_tree, quiet_jvp_warnings, split_aux
+from .._fixed_anchor import FixedAnchor
 from .._losses import Loss, check_loss, rho_and_derivatives, robust_cost
+from .._manifolds import Manifold
 from .._progress import with_progress
 from ._convert import bounds_to_scipy, iteration_callback, n2t, t2n, to_scipy_array
 
 __all__ = ["least_squares"]
+
+UNBOUNDED = (-np.inf, np.inf)
 
 
 def _bind(f, args, kwargs):
@@ -34,7 +38,8 @@ def least_squares(
     jac: str | Callable = "autodiff",
     loss: Loss = "linear",
     f_scale: float = 1.0,
-    bounds=(-np.inf, np.inf),
+    bounds=UNBOUNDED,
+    manifold: Manifold | None = None,
     has_aux: bool = False,
     callback: Callable | None = None,
     verbose: bool | int = False,
@@ -49,6 +54,12 @@ def least_squares(
 
     The result is SciPy's, which accepts only steps that lower the cost, so ``x`` is the best point
     evaluated.
+
+    With ``manifold``, SciPy optimises in a fixed tangent chart anchored at ``x0``.
+    ``x_scale`` then scales the tangent coordinates and must be a positive number or vector.
+    The residual function, callback and ``result.x`` see ambient points; ``raw.x`` and
+    the other raw SciPy fields stay in tangent coordinates. Finite bounds and callable
+    ambient Jacobians are unsupported in this mode. At least one free parameter is required.
 
     Args:
         fun (Callable): ``fun(x) -> r``, or ``(r, aux)`` with ``has_aux=True``, where ``x``
@@ -70,6 +81,8 @@ def least_squares(
             or a :class:`scipy.optimize.Bounds`. Tensors and arrays in it are converted and
             flattened to match the flat ``x0``; 0-dim ones are scalars.
             Default: ``(-inf, inf)``
+        manifold (Manifold, optional): retraction from tangent coordinates at ``x0``.
+            Default: ``None``
         has_aux (bool, optional): whether ``fun`` also returns an auxiliary output (any tree
             of tensors), as for :func:`piazzi.least_squares` (the coefficients of
             :func:`piazzi.varpro_residual`, say). It comes from the last evaluation at SciPy's
@@ -116,7 +129,33 @@ def least_squares(
     """
     check_loss(loss, f_scale)
     callback = with_progress(callback, verbose)
-    like, shape = check_x0(x0)
+    chart = None
+    if manifold is None:
+        like, shape = check_x0(x0)
+    else:
+        limits = bounds_to_scipy(tuple(bounds) if isinstance(bounds, list) else bounds)
+        if limits is None:
+            lower, upper = UNBOUNDED
+        elif isinstance(limits, scipy.optimize.Bounds):
+            lower, upper = limits.lb, limits.ub
+        elif isinstance(limits, np.ndarray):
+            lower, upper = limits.T
+        else:
+            lower, upper = limits
+        if not (np.isneginf(lower).all() and np.isposinf(upper).all()):
+            raise ValueError("finite bounds are not supported with manifold=")
+        if callable(jac):
+            raise ValueError("use autodiff or finite differences with manifold=")
+        if kwargs.get("jac_sparsity") is not None:
+            raise ValueError("jac_sparsity is not supported with manifold=")
+        scale = kwargs.pop("x_scale", None)
+        if isinstance(scale, str):
+            raise ValueError("x_scale must be a positive scalar or vector with manifold=")
+        chart = FixedAnchor(x0, manifold, scale)
+        like, shape = chart.x0, chart.x0.shape
+        fun = chart.wrap_fun(fun)
+        callback = chart.wrap_callback(callback)
+        bounds = UNBOUNDED
     if jac == "cs":
         raise ValueError("jac='cs' (complex step) is not supported: use 'autodiff' or a finite-difference scheme")
     # SciPy's extra arguments are bound to the PyTorch functions, which the adapters call with x only.
@@ -203,7 +242,7 @@ def least_squares(
         if "x" not in last or not np.array_equal(last["x"], res.x):
             residuals(res.x)
         aux = last["aux"]
-    return OptimizeResult(
+    result = OptimizeResult(
         x=n2t(res.x, like).reshape(shape),
         fun=n2t(res.cost, like),
         aux=aux,
@@ -214,3 +253,4 @@ def least_squares(
         message=res.message,
         raw=res,
     )
+    return result if chart is None else chart.result(result)
