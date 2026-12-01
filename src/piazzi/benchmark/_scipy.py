@@ -193,7 +193,8 @@ def build_broyden_tridiagonal(dtype: torch.dtype, device: torch.device | str | N
         starts=(-torch.ones(n, dtype=dtype, device=device),),
         optimal_cost=0.0,
         metadata={"parameters": {"n": n}},
-        reference="More, Garbow and Hillstrom (1981); " + REFERENCE,
+        reference="a variant of problem 30 of Moré, Garbow and Hillstrom (that has (3 - 2 x) x, not (3 - x) x), as in "
+        + REFERENCE,
     )
 
 

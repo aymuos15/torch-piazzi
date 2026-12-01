@@ -20,7 +20,7 @@ A problem is named `"<family>.<problem>"`:
 
 | Family | Problems | Data |
 |---|---|---|
-| `mgh` | the ten bounded Moré-Garbow-Hillstrom problems of Ceres Solver (`"mgh.pb3"`, `"mgh.pb12"`, ...) | none |
+| `mgh` | the 35 Moré-Garbow-Hillstrom problems, numbered as in the paper (`"mgh.pb2"` to `"mgh.pb35"`, and `"mgh.pb1"`), with the variable sizes as parameters | none |
 | `nist.strd` | the 27 NIST StRD nonlinear regression problems, by NIST's names (`"nist.strd.Thurber"`), with certified values | downloaded |
 | `bal` | bundle adjustment on SE(3) cameras from Bundle Adjustment in the Large (`"bal.ladybug_49"`) | downloaded |
 | `scipy` | problems from SciPy's test suite: `"scipy.rosen"`, `"scipy.bvp"`, `"scipy.broyden_tridiagonal"`, `"scipy.entropy"`, and small ones (`"scipy.trivial"`, `"scipy.trivial_2d"`, `"scipy.rosen_cropped"`, `"scipy.square"`) | none |
@@ -31,7 +31,11 @@ A name can have **aliases**: other names for the same problem. `list_problems()`
 print(piazzi.benchmark.list_problems("mgh")["scipy.rosen"])  # ('mgh.pb1',)
 ```
 
-Rosenbrock from (-1.2, 1) is problem 1 of Moré, Garbow and Hillstrom, so `"mgh.pb1"` is `"scipy.rosen"` with its default size. Some problems have **parameters**, given as keyword arguments: `get_problem("scipy.rosen", n=10)` is the 10-dimensional chain, and it records `n` in `pb.metadata["parameters"]`, because the name alone does not say which size it is. An alias stands for one problem, so one that fixes parameters takes none: `get_problem("mgh.pb1", n=10)` raises an error instead of returning a different problem under the name of problem 1.
+NIST's `MGH09`, `MGH10` and `MGH17` are the Moré-Garbow-Hillstrom problems 15, 10 and 17, with NIST's data and certified values and its own two starts (its start 2 is the MGH start `x0`, and its start 1 is `100 * x0`). They are separate problems, not aliases, because the starts differ; `metadata["mgh"]` names the MGH problem.
+
+Rosenbrock from (-1.2, 1) is problem 1 of Moré, Garbow and Hillstrom, so `"mgh.pb1"` is `"scipy.rosen"` with its default size. Some problems have **parameters**, given as keyword arguments (`get_problem("mgh.pb20", n=9)` is Watson with 9 parameters; the defaults are the sizes of the paper's tables, or Gay's for Gulf): `get_problem("scipy.rosen", n=10)` is the 10-dimensional chain, and it records `n` in `pb.metadata["parameters"]`, because the name alone does not say which size it is. An alias stands for one problem, so one that fixes parameters takes none: `get_problem("mgh.pb1", n=10)` raises an error instead of returning a different problem under the name of problem 1.
+
+The Moré-Garbow-Hillstrom problems are the unconstrained ones of the paper, from the starts `x0`, `10 * x0` and `100 * x0` and with the minimum that the paper lists. Ten of them (3, 4, 5, 7, 9, 11, 12, 14, 16 and 18) also exist with the bounds that Gay gave them and the constrained optimum that Ceres Solver tests: `get_problem("mgh.pb12", bounded=True)`. Their starts are then projected onto the bounds, and the optimum is that of Ceres's sizes only.
 
 ## What a problem holds
 

@@ -145,6 +145,11 @@ def _parse(name: str) -> tuple[list[list[float]], list[float], float, list[list[
     return starts, certified, rss, rows
 
 
+# Three NIST problems are problems of Moré, Garbow and Hillstrom, with NIST's data, starts (its start 2 is the MGH
+# start) and certified values: not aliases, because the starts differ, and the models are written out in both modules.
+MGH_PROBLEM = {"MGH09": "mgh.pb15", "MGH10": "mgh.pb10", "MGH17": "mgh.pb17"}
+
+
 def _build(name: str, dtype: torch.dtype, device: torch.device | str | None) -> BenchmarkProblem:
     starts, certified, rss, rows = _parse(name)
     data = torch.tensor(rows, dtype=dtype, device=device)
@@ -164,8 +169,15 @@ def _build(name: str, dtype: torch.dtype, device: torch.device | str | None) -> 
         x_star=torch.tensor(certified, dtype=dtype, device=device),
         optimal_cost=0.5 * rss,
         canonical_form=canonical_form(name),
-        metadata={"level": LEVEL_OF[name], "x": x, "y": y, "model": model, "certified_rss": rss},
-        reference=REFERENCE,
+        metadata={
+            "level": LEVEL_OF[name],
+            "x": x,
+            "y": y,
+            "model": model,
+            "certified_rss": rss,
+            **({"mgh": MGH_PROBLEM[name]} if name in MGH_PROBLEM else {}),
+        },
+        reference=REFERENCE + (f"; the problem {MGH_PROBLEM[name]} of piazzi.benchmark" if name in MGH_PROBLEM else ""),
     )
 
 
