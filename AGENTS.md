@@ -74,7 +74,7 @@ The docs build is nitpicky with warnings as errors, so a reference or type name 
 
 ## Notebooks
 
-- The first code cell installs piazzi from GitHub when running in Colab; local runs use `uv sync --group notebooks`.
+- The first code cell installs piazzi from GitHub when running in Colab; local runs use `uv sync --group notebooks`. The second sets up with `from piazzi.benchmark.notebook import SMOKE, setup, show_table` and `setup()`: the defaults (dtype, figure and font sizes), the table display and the smoke flag live there, not in a copy per notebook.
 - Commit notebooks executed, with their outputs, and without stderr output. Re-execute them (`uv run jupyter nbconvert --to notebook --execute --inplace notebooks/<name>.ipynb`) whenever the library change affects their output, after the user has agreed to the run (see "Before every commit").
 - Numbers quoted in the prose (iterations, evaluations, costs, errors) must match the outputs. Check them after re-executing.
 - A dataset a notebook downloads goes to `data/downloads/` (git-ignored, found from the notebook's folder, or `PIAZZI_DATA_DIR`), is downloaded only if missing, and is listed in `data/README.md` with its source, size and terms of use; never download in the smoke path (use a generated stand-in).

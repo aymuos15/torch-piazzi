@@ -26,7 +26,7 @@ import math
 
 import pytest
 import torch
-from problems import F64, SCALAR_PROBLEMS, rosen
+from problems import SCALAR_PROBLEMS, rosen
 
 import piazzi
 from piazzi._line_search import hager_zhang_search
@@ -34,7 +34,7 @@ from piazzi._line_search import hager_zhang_search
 DELTA, SIGMA, EPSILON = 0.1, 0.9, 1e-6
 
 
-def search(phi, c, *, delta=DELTA, sigma=SIGMA, epsilon=EPSILON, max_ls=50, t_max=math.inf, dtype=F64):
+def search(phi, c, *, delta=DELTA, sigma=SIGMA, epsilon=EPSILON, max_ls=50, t_max=math.inf, dtype=torch.float64):
     """Run the search on ``phi(t) -> (value, slope)``; return the result, the step lengths tried and phi(0)."""
     tried = []
 
@@ -124,8 +124,8 @@ def test_julia_float32():
 
 
 def test_julia_himmelblau_along_a_direction():
-    s = torch.tensor([42.0, 18.0], dtype=F64)
-    x0 = torch.tensor([2.0, 2.0], dtype=F64)
+    s = torch.tensor([42.0, 18.0], dtype=torch.float64)
+    x0 = torch.tensor([2.0, 2.0], dtype=torch.float64)
 
     def himmelblau(x):
         return (x[0] ** 2 + x[1] - 11) ** 2 + (x[0] + x[1] ** 2 - 7) ** 2
@@ -169,8 +169,8 @@ def test_tfp_multiple_minima(start):
 
 
 def test_tfp_rosenbrock_along_a_descent_direction():
-    x0 = torch.tensor([-3.0, -4.0], dtype=F64)
-    direction = torch.tensor([0.5, 1.0], dtype=F64)
+    x0 = torch.tensor([-3.0, -4.0], dtype=torch.float64)
+    direction = torch.tensor([0.5, 1.0], dtype=torch.float64)
 
     def phi(t):
         x = (x0 + t * direction).requires_grad_(True)
@@ -252,8 +252,8 @@ def test_t_max_is_respected():
 def test_budget_is_exact_and_no_point_is_evaluated_twice(max_ls):
     gen = torch.Generator().manual_seed(max_ls)
     for _ in range(40):
-        w = torch.rand(3, generator=gen, dtype=F64) * 6 + 0.5
-        p = torch.rand(3, generator=gen, dtype=F64) * 6.28
+        w = torch.rand(3, generator=gen, dtype=torch.float64) * 6 + 0.5
+        p = torch.rand(3, generator=gen, dtype=torch.float64) * 6.28
 
         def phi(t, w=w, p=p):
             f = -t + 0.3 * t * t + sum(0.4 * math.sin(w[i].item() * t + p[i].item()) for i in range(3))
@@ -297,19 +297,15 @@ def test_broken_bracket_falls_back_instead_of_looping():
 # ---- piazzi.lbfgs(line_search="hager_zhang") ----
 
 
-def ceres_rosenbrock(x):
-    return (1.0 - x[0]) ** 2 + 100.0 * (x[1] - x[0] ** 2) ** 2
-
-
 OPTIONS = {"max_iter": 500, "step_tol": 1e-12, "line_search": "hager_zhang"}
 
 
 def test_lbfgs_ceres_rosenbrock_and_final_cost_is_zero():
-    res = piazzi.lbfgs(ceres_rosenbrock, torch.tensor([-1.2, 0.0], dtype=F64), **OPTIONS)
+    res = piazzi.lbfgs(rosen, torch.tensor([-1.2, 0.0], dtype=torch.float64), **OPTIONS)
     assert res.converged, res.message
-    assert torch.allclose(res.x, torch.ones(2, dtype=F64), atol=1e-9, rtol=0)
-    res = piazzi.lbfgs(lambda x: (x**2).sum(), torch.tensor([2.0], dtype=F64), **OPTIONS)
-    assert res.converged and res.fun.item() <= torch.finfo(F64).eps
+    assert torch.allclose(res.x, torch.ones(2, dtype=torch.float64), atol=1e-9, rtol=0)
+    res = piazzi.lbfgs(lambda x: (x**2).sum(), torch.tensor([2.0], dtype=torch.float64), **OPTIONS)
+    assert res.converged and res.fun.item() <= torch.finfo(torch.float64).eps
 
 
 @pytest.mark.parametrize("problem", SCALAR_PROBLEMS, ids=[p.name for p in SCALAR_PROBLEMS])
@@ -330,7 +326,7 @@ def test_lbfgs_counts_and_ignores_value_fun():
     def value_fun(x):
         raise AssertionError("Hager-Zhang needs gradients and must not call value_fun")
 
-    res = piazzi.lbfgs(fun, torch.tensor([-1.2, 1.0], dtype=F64), value_fun=value_fun, **OPTIONS)
+    res = piazzi.lbfgs(fun, torch.tensor([-1.2, 1.0], dtype=torch.float64), value_fun=value_fun, **OPTIONS)
     assert res.converged and res.n_fun == 0 and res.n_fun_grad == calls
 
 
@@ -338,7 +334,7 @@ def test_lbfgs_steps_never_rise_by_more_than_epsilon():
     seen = []
     piazzi.lbfgs(
         rosen,
-        torch.tensor([-1.2, 1.0], dtype=F64),
+        torch.tensor([-1.2, 1.0], dtype=torch.float64),
         callback=lambda info: seen.append((info.fun_start.item(), info.fun.item(), info.accepted)) and False,
         **OPTIONS,
     )
@@ -347,7 +343,7 @@ def test_lbfgs_steps_never_rise_by_more_than_epsilon():
     seen.clear()
     piazzi.lbfgs(
         rosen,
-        torch.tensor([-1.2, 1.0], dtype=F64),
+        torch.tensor([-1.2, 1.0], dtype=torch.float64),
         hz_epsilon=0.0,
         callback=lambda info: seen.append((info.fun_start.item(), info.fun.item(), info.accepted)) and False,
         **{k: v for k, v in OPTIONS.items() if k != "hz_epsilon"},
@@ -357,7 +353,7 @@ def test_lbfgs_steps_never_rise_by_more_than_epsilon():
 
 @pytest.mark.parametrize("scale", [1e-9, 1.0, 1e9])
 def test_lbfgs_is_scale_invariant(scale):
-    x0 = torch.tensor([-1.2, 1.0], dtype=F64)
+    x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
     ref = piazzi.lbfgs(rosen, x0, **OPTIONS)
     res = piazzi.lbfgs(lambda x: scale * rosen(x), x0, **OPTIONS)
     assert res.converged, res.message
@@ -374,13 +370,13 @@ def test_lbfgs_respects_max_step():
     xs = []
     piazzi.lbfgs(
         lambda x: 0.5 * ((x - 100.0) ** 2).sum(),
-        torch.zeros(3, dtype=F64),
+        torch.zeros(3, dtype=torch.float64),
         line_search="hager_zhang",
         max_step=0.5,
         callback=lambda info: xs.append(info.x.clone()) and False,
         max_iter=20,
     )
-    steps = [(b - a).abs().max().item() for a, b in zip([torch.zeros(3, dtype=F64), *xs], xs, strict=False)]
+    steps = [(b - a).abs().max().item() for a, b in zip([torch.zeros(3, dtype=torch.float64), *xs], xs, strict=False)]
     assert max(steps) <= 0.5 * (1 + 1e-12)
 
 
@@ -388,18 +384,20 @@ def test_lbfgs_non_finite_trial_never_passes():
     def fun(x):
         return torch.where(x < 0.5, (x - 0.3) ** 2, torch.full_like(x, float("nan"))).sum()
 
-    res = piazzi.lbfgs(fun, torch.tensor([0.0], dtype=F64), **OPTIONS)
+    res = piazzi.lbfgs(fun, torch.tensor([0.0], dtype=torch.float64), **OPTIONS)
     assert math.isfinite(res.fun.item()) and abs(res.x.item() - 0.3) < 1e-6
 
 
 @pytest.mark.parametrize(("c1", "c2", "epsilon"), [(0.5, 0.9, 1e-6), (0.1, 0.05, 1e-6), (0.1, 0.9, -1.0)])
 def test_lbfgs_rejects_inconsistent_constants(c1, c2, epsilon):
     with pytest.raises(ValueError, match="hager_zhang needs"):
-        piazzi.lbfgs(rosen, torch.zeros(2, dtype=F64), line_search="hager_zhang", c1=c1, c2=c2, hz_epsilon=epsilon)
+        piazzi.lbfgs(
+            rosen, torch.zeros(2, dtype=torch.float64), line_search="hager_zhang", c1=c1, c2=c2, hz_epsilon=epsilon
+        )
 
 
 def test_lbfgs_matches_the_other_searches_on_the_minimiser():
-    x0 = torch.tensor([-1.2, 1.0], dtype=F64)
+    x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
     ref = piazzi.lbfgs(
         rosen, x0, line_search="strong_wolfe", **{k: v for k, v in OPTIONS.items() if k != "line_search"}
     )

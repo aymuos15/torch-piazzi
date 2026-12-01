@@ -11,4 +11,5 @@ sparse
 devices-precision
 torch-optim
 backends
+benchmark
 ```

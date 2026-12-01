@@ -21,8 +21,8 @@ def test_importing_piazzi_does_not_load_the_benchmarks():
 
 
 def test_list_problems_gives_canonical_names_and_aliases(monkeypatch):
-    monkeypatch.setitem(_registry._ALIASES, "mgh.box", "mgh.pb12")
-    monkeypatch.setitem(_registry._ALIASES, "mgh.box3d", "mgh.pb12")
+    monkeypatch.setitem(_registry._ALIASES, "mgh.box", ("mgh.pb12", {}))
+    monkeypatch.setitem(_registry._ALIASES, "mgh.box3d", ("mgh.pb12", {}))
     listing = piazzi.benchmark.list_problems()
     assert listing["mgh.pb12"] == ("mgh.box", "mgh.box3d")
     assert listing["mgh.pb3"] == ()
@@ -40,7 +40,7 @@ def test_a_family_filter_matches_aliases_and_dotted_prefixes():
 
 
 def test_an_alias_gives_the_problem_under_its_canonical_name(monkeypatch):
-    monkeypatch.setitem(_registry._ALIASES, "mgh.box", "mgh.pb12")
+    monkeypatch.setitem(_registry._ALIASES, "mgh.box", ("mgh.pb12", {}))
     assert piazzi.benchmark.get_problem("mgh.box").name == "mgh.pb12"
     assert piazzi.benchmark.get_problem("mgh.pb1").name == "scipy.rosen"
 
@@ -295,3 +295,76 @@ def test_bal_blocks_have_a_group_for_every_camera_even_unobserved_ones():
     _, camera_block = _bal.camera_manifold(n_cameras, n_points)
     blocks = _bal.make_blocks(camera_block, n_cameras, n_points, camera_indices, point_indices, np.zeros((4, 2)))
     assert blocks.manifold.ambient_size == 19 * n_cameras + 3 * n_points
+
+
+def test_rosen_is_evaluated_on_a_grid_like_scipys():
+    pb = piazzi.benchmark.get_problem("scipy.rosen")
+    X, Y = torch.meshgrid(torch.linspace(-2, 2, 7), torch.linspace(-1, 3, 5), indexing="xy")
+    Z = pb.objective(torch.stack([X, Y]))
+    assert Z.shape == X.shape
+    assert torch.allclose(Z, (1 - X) ** 2 + 100 * (Y - X**2) ** 2)
+    assert pb.objective(pb.x0).shape == ()
+    scipy_optimize = pytest.importorskip("scipy.optimize")
+    assert Z.numpy() == pytest.approx(scipy_optimize.rosen(torch.stack([X, Y]).numpy()))
+
+
+def test_an_alias_that_fixes_parameters_takes_none():
+    """``mgh.pb1`` is Rosenbrock with n = 2: ``get_problem("mgh.pb1", n=10)`` must not return another problem under
+    the name of problem 1 of the family."""
+    pb = piazzi.benchmark.get_problem("mgh.pb1")
+    assert (pb.name, pb.n, pb.metadata["parameters"]) == ("scipy.rosen", 2, {"n": 2})
+    with pytest.raises(ValueError, match=r"alias of 'scipy.rosen' with n=2: it takes no parameters"):
+        piazzi.benchmark.get_problem("mgh.pb1", n=10)
+    assert piazzi.benchmark.get_problem("scipy.rosen", n=10).metadata["parameters"] == {"n": 10}
+
+
+def test_the_parameters_of_a_problem_are_in_its_metadata():
+    assert piazzi.benchmark.get_problem("scipy.bvp", grid=4).metadata["parameters"] == {"grid": 4}
+    assert piazzi.benchmark.get_problem("scipy.broyden_tridiagonal", n=7).metadata["parameters"] == {"n": 7}
+
+
+def test_the_scipy_test_problems_have_their_known_solutions():
+    trivial = piazzi.benchmark.get_problem("scipy.trivial")
+    assert trivial.fun is not None
+    assert trivial.x_star is not None
+    assert 0.5 * trivial.fun(trivial.x_star).square().sum().item() == trivial.optimal_cost
+    cropped = piazzi.benchmark.get_problem("scipy.rosen_cropped")
+    assert cropped.fun is not None
+    assert cropped.fun(torch.ones(2, dtype=torch.float64)).shape == (1,)  # m < n
+    square = piazzi.benchmark.get_problem("scipy.square", n=3)
+    assert not square.is_least_squares
+    assert square.objective(square.x0).item() == pytest.approx(3 * 0.01)
+    rosen = piazzi.benchmark.get_problem("scipy.rosen", n=10)
+    assert len(rosen.starts) == 5
+    assert [rosen.starts[k].tolist() for k in range(3)] == [[f * v for v in (-1.2, 1.0)] * 5 for f in (1, 10, 100)]
+    assert rosen.starts[3].tolist() == [-2.0, 1.0] * 5  # SciPy's start
+    assert rosen.starts[4].abs().max() == 0  # the origin
+
+
+def test_the_notebook_helpers_apply_the_shared_defaults():
+    pytest.importorskip("matplotlib")
+    pytest.importorskip("IPython")
+    import matplotlib.pyplot as plt
+
+    from piazzi.benchmark import notebook
+
+    previous_dtype, previous_rc = torch.get_default_dtype(), plt.rcParams.copy()
+    try:
+        notebook.setup(figsize=(7, 3), legend_fontsize=None, labelsize=9, dtype=torch.float32)
+        assert torch.get_default_dtype() == torch.float32
+        assert tuple(plt.rcParams["figure.figsize"]) == (7, 3)
+        assert plt.rcParams["axes.labelsize"] == 9
+        assert plt.rcParams["legend.fontsize"] == previous_rc["legend.fontsize"]  # None leaves the default
+    finally:
+        torch.set_default_dtype(previous_dtype)
+        plt.rcParams.update(previous_rc)
+    assert isinstance(notebook.SMOKE, bool)
+
+
+def test_parameter_digits_at_a_zero_minimiser_use_the_absolute_error():
+    """The relative error is 0/0 at an entry of x_star that is zero: an exact solution must still have 11 digits."""
+    pb = piazzi.benchmark.get_problem("scipy.trivial_2d")  # x_star = (0, 0)
+    assert pb.x_star is not None
+    assert pb.parameter_digits(pb.x_star) == 11.0
+    assert pb.parameter_digits(pb.x_star + 1e-6) == pytest.approx(6.0)
+    assert pb.parameter_digits(torch.full_like(pb.x_star, math.nan)) == 0.0

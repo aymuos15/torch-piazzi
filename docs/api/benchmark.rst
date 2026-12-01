@@ -27,10 +27,27 @@ the canonical names with their aliases.
        downloaded on first use.
    * - ``scipy``
      - Problems from SciPy's test suite: ``"scipy.rosen"`` (the n-dimensional Rosenbrock function of
-       :func:`scipy.optimize.rosen`, with ``n``), ``"scipy.bvp"``, ``"scipy.broyden_tridiagonal"`` and
-       ``"scipy.entropy"`` (a scalar function without residuals).
+       :func:`scipy.optimize.rosen`, with ``n``, from the three starts of Moré, Garbow and Hillstrom, then SciPy's start
+       and the origin),
+       ``"scipy.bvp"``, ``"scipy.broyden_tridiagonal"``, ``"scipy.entropy"`` and ``"scipy.square"`` (scalar
+       functions without residuals), and the small problems of its least-squares tests: ``"scipy.trivial"``,
+       ``"scipy.trivial_2d"`` and ``"scipy.rosen_cropped"`` (more parameters than residuals).
 
 .. autofunction:: get_problem
 .. autofunction:: list_problems
 .. autoclass:: BenchmarkProblem
    :members: family, x0, n, is_least_squares, objective, log_relative_error, parameter_digits
+
+Notebook helpers
+----------------
+
+``piazzi.benchmark.notebook`` has the setup that the example notebooks share. It needs matplotlib and IPython, and
+``import piazzi.benchmark`` does not load it.
+
+.. module:: piazzi.benchmark.notebook
+
+.. autofunction:: setup
+.. autofunction:: show_table
+.. autofunction:: show_source
+.. autodata:: SMOKE
+   :annotation: = os.environ.get("PIAZZI_NOTEBOOK_SMOKE") == "1"

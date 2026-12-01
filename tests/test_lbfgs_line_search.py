@@ -48,7 +48,7 @@ import math
 
 import pytest
 import torch
-from problems import F64, SCALAR_PROBLEMS, rosen
+from problems import SCALAR_PROBLEMS, rosen
 
 import piazzi
 
@@ -56,22 +56,18 @@ SEARCHES = ["armijo", "strong_wolfe", "hager_zhang"]
 OPTIONS = {"max_iter": 500, "step_tol": 1e-12}
 
 
-def ceres_rosenbrock(x):
-    return (1.0 - x[0]) ** 2 + 100.0 * (x[1] - x[0] ** 2) ** 2
-
-
 @pytest.mark.parametrize("line_search", SEARCHES)
 def test_ceres_solves_rosenbrock(line_search):
-    res = piazzi.lbfgs(ceres_rosenbrock, torch.tensor([-1.2, 0.0], dtype=F64), line_search=line_search, **OPTIONS)
+    res = piazzi.lbfgs(rosen, torch.tensor([-1.2, 0.0], dtype=torch.float64), line_search=line_search, **OPTIONS)
     assert res.converged, res.message
-    assert torch.allclose(res.x, torch.ones(2, dtype=F64), atol=1e-9, rtol=0)
+    assert torch.allclose(res.x, torch.ones(2, dtype=torch.float64), atol=1e-9, rtol=0)
 
 
 @pytest.mark.parametrize("line_search", SEARCHES)
 def test_ceres_final_cost_is_zero(line_search):
-    res = piazzi.lbfgs(lambda x: (x**2).sum(), torch.tensor([2.0], dtype=F64), line_search=line_search)
+    res = piazzi.lbfgs(lambda x: (x**2).sum(), torch.tensor([2.0], dtype=torch.float64), line_search=line_search)
     assert res.converged, res.message
-    assert res.fun.item() <= torch.finfo(F64).eps
+    assert res.fun.item() <= torch.finfo(torch.float64).eps
 
 
 @pytest.mark.parametrize("line_search", SEARCHES)
@@ -85,12 +81,12 @@ def test_scalar_problems(line_search):
 @pytest.mark.parametrize(("c1", "c2"), [(1e-4, 1.0), (0.5, 0.1), (0.0, 0.9)])
 def test_strong_wolfe_rejects_inconsistent_constants(c1, c2):
     with pytest.raises(ValueError, match="c1 < c2"):
-        piazzi.lbfgs(rosen, torch.zeros(2, dtype=F64), line_search="strong_wolfe", c1=c1, c2=c2)
+        piazzi.lbfgs(rosen, torch.zeros(2, dtype=torch.float64), line_search="strong_wolfe", c1=c1, c2=c2)
 
 
 def test_unknown_line_search():
     with pytest.raises(ValueError, match="line_search"):
-        piazzi.lbfgs(rosen, torch.zeros(2, dtype=F64), line_search="exact")
+        piazzi.lbfgs(rosen, torch.zeros(2, dtype=torch.float64), line_search="exact")
 
 
 def test_strong_wolfe_counts_every_evaluation_as_value_and_gradient():
@@ -101,13 +97,13 @@ def test_strong_wolfe_counts_every_evaluation_as_value_and_gradient():
         calls += 1
         return rosen(x)
 
-    res = piazzi.lbfgs(fun, torch.tensor([-1.2, 1.0], dtype=F64), line_search="strong_wolfe", **OPTIONS)
+    res = piazzi.lbfgs(fun, torch.tensor([-1.2, 1.0], dtype=torch.float64), line_search="strong_wolfe", **OPTIONS)
     assert res.n_fun == 0
     assert res.n_fun_grad == calls
     seen = []
     piazzi.lbfgs(
         rosen,
-        torch.tensor([-1.2, 1.0], dtype=F64),
+        torch.tensor([-1.2, 1.0], dtype=torch.float64),
         line_search="strong_wolfe",
         callback=lambda info: seen.append((info.n_fun_grad, info.n_fun)) and False,
         max_iter=5,
@@ -120,7 +116,11 @@ def test_strong_wolfe_ignores_value_fun():
         raise AssertionError("strong Wolfe needs gradients and must not call value_fun")
 
     res = piazzi.lbfgs(
-        rosen, torch.tensor([-1.2, 1.0], dtype=F64), line_search="strong_wolfe", value_fun=value_fun, **OPTIONS
+        rosen,
+        torch.tensor([-1.2, 1.0], dtype=torch.float64),
+        line_search="strong_wolfe",
+        value_fun=value_fun,
+        **OPTIONS,
     )
     assert res.converged
 
@@ -153,7 +153,7 @@ def test_strong_wolfe_accepted_steps_satisfy_the_wolfe_conditions():
 
     piazzi.lbfgs(
         fun,
-        torch.tensor([-1.2, 1.0], dtype=F64),
+        torch.tensor([-1.2, 1.0], dtype=torch.float64),
         line_search="strong_wolfe",
         callback=cb,
         max_step=1e3,
@@ -170,9 +170,11 @@ def test_strong_wolfe_first_trial_failing_armijo_is_bracketed():
     def fun(x):
         return 50.0 * (x**2).sum() + torch.cos(3 * x).sum()
 
-    res = piazzi.lbfgs(fun, torch.tensor([1.0, -0.7], dtype=F64), line_search="strong_wolfe", lr=1.0, **OPTIONS)
+    res = piazzi.lbfgs(
+        fun, torch.tensor([1.0, -0.7], dtype=torch.float64), line_search="strong_wolfe", lr=1.0, **OPTIONS
+    )
     assert res.converged, res.message
-    assert torch.allclose(res.x, torch.zeros(2, dtype=F64), atol=1e-8)
+    assert torch.allclose(res.x, torch.zeros(2, dtype=torch.float64), atol=1e-8)
 
 
 def test_strong_wolfe_never_accepts_a_zero_step():
@@ -181,27 +183,27 @@ def test_strong_wolfe_never_accepts_a_zero_step():
     flat_steps = []
     res = piazzi.lbfgs(
         rosen,
-        torch.tensor([-1.2, 1.0], dtype=F64),
+        torch.tensor([-1.2, 1.0], dtype=torch.float64),
         line_search="strong_wolfe",
         max_backtracks=1,
         callback=lambda info: flat_steps.append(info.accepted and info.fun_start.item() == info.fun.item()) and False,
         max_iter=60,
     )
     assert not any(flat_steps)
-    assert res.fun.item() < rosen(torch.tensor([-1.2, 1.0], dtype=F64)).item()
+    assert res.fun.item() < rosen(torch.tensor([-1.2, 1.0], dtype=torch.float64)).item()
 
 
 def test_strong_wolfe_respects_max_step():
     xs = []
     piazzi.lbfgs(
         lambda x: 0.5 * ((x - 100.0) ** 2).sum(),
-        torch.zeros(3, dtype=F64),
+        torch.zeros(3, dtype=torch.float64),
         line_search="strong_wolfe",
         max_step=0.5,
         callback=lambda info: xs.append(info.x.clone()) and False,
         max_iter=20,
     )
-    steps = [(b - a).abs().max().item() for a, b in zip([torch.zeros(3, dtype=F64), *xs], xs, strict=False)]
+    steps = [(b - a).abs().max().item() for a, b in zip([torch.zeros(3, dtype=torch.float64), *xs], xs, strict=False)]
     assert max(steps) <= 0.5 * (1 + 1e-12)
 
 
@@ -210,14 +212,14 @@ def test_strong_wolfe_non_finite_trial_never_passes():
         # Finite only on x < 0.5: the first trial from 0 lands outside, as nan or inf.
         return torch.where(x < 0.5, (x - 0.3) ** 2, torch.full_like(x, float("nan"))).sum()
 
-    res = piazzi.lbfgs(fun, torch.tensor([0.0], dtype=F64), line_search="strong_wolfe", **OPTIONS)
+    res = piazzi.lbfgs(fun, torch.tensor([0.0], dtype=torch.float64), line_search="strong_wolfe", **OPTIONS)
     assert math.isfinite(res.fun.item())
     assert abs(res.x.item() - 0.3) < 1e-6
 
 
 @pytest.mark.parametrize("scale", [1e-9, 1.0, 1e9])
 def test_strong_wolfe_is_scale_invariant(scale):
-    x0 = torch.tensor([-1.2, 1.0], dtype=F64)
+    x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
     ref = piazzi.lbfgs(rosen, x0, line_search="strong_wolfe", **OPTIONS)
     res = piazzi.lbfgs(lambda x: scale * rosen(x), x0, line_search="strong_wolfe", **OPTIONS)
     assert res.converged, res.message
@@ -262,7 +264,7 @@ def test_strong_wolfe_matches_upstream_minimiser_and_evaluation_budget(problem):
 
 
 def test_strong_wolfe_and_armijo_both_converge_on_rosenbrock():
-    x0 = torch.tensor([-1.2, 1.0], dtype=F64)
+    x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
     for line_search in SEARCHES:
         assert piazzi.lbfgs(rosen, x0, line_search=line_search, **OPTIONS).converged
 
@@ -278,15 +280,15 @@ def test_strong_wolfe_budget_exhausted_while_expanding_keeps_the_better_point():
     def eval_full(xv):
         t = xv.item()
         # Slope stays negative everywhere, so no bracket is found, only an uphill expansion.
-        return torch.tensor(f(t), dtype=F64), None, torch.tensor([-0.5], dtype=F64)
+        return torch.tensor(f(t), dtype=torch.float64), None, torch.tensor([-0.5], dtype=torch.float64)
 
-    x = torch.zeros(1, dtype=F64)
+    x = torch.zeros(1, dtype=torch.float64)
     out = wolfe_search(
         x,
         0.0,
-        torch.tensor([-1.0], dtype=F64),
+        torch.tensor([-1.0], dtype=torch.float64),
         None,
-        torch.tensor([1.0], dtype=F64),
+        torch.tensor([1.0], dtype=torch.float64),
         1.0,
         100.0,
         -1.0,

@@ -15,7 +15,7 @@ import math
 
 import pytest
 import torch
-from problems import F64, rosen
+from problems import rosen
 
 import piazzi
 from piazzi._lbfgsb import _cauchy_point, _compact, bounded_direction, projected_gradient_norm
@@ -25,7 +25,7 @@ LINE_SEARCHES = ["armijo", "strong_wolfe", "hager_zhang"]
 
 
 def t(*values):
-    return torch.tensor(values, dtype=F64)
+    return torch.tensor(values, dtype=torch.float64)
 
 
 def power2(x):
@@ -50,7 +50,7 @@ def test_l_bfgs_b_bounds(line_search):
 @pytest.mark.parametrize("lb_ub", [([10.0, 1.0], [1.0, 10.0]), ([1.0, 10.0], [10.0, 1.0]), ([10.0, 10.0], [1.0, 1.0])])
 def test_minimize_l_bfgs_b_incorrect_bounds(lb_ub):
     """SciPy: TestLBFGSBBounds.test_minimize_l_bfgs_b_incorrect_bounds (the pairs (10, 1), (1, 10), (10, 1))."""
-    lb, ub = (torch.tensor(v, dtype=F64) for v in lb_ub)
+    lb, ub = (torch.tensor(v, dtype=torch.float64) for v in lb_ub)
     with pytest.raises(ValueError, match="bound"):
         piazzi.minimize(power2, t(0.0, -1.0), bounds=(lb, ub))
 
@@ -89,7 +89,7 @@ def test_equal_bounds_for_some_variables():
 def explicit_bfgs(S, Y, theta):
     """The BFGS matrix built from ``theta * I`` by the explicit updates with the pairs, oldest first."""
     n = S[0].numel()
-    B = theta * torch.eye(n, dtype=F64)
+    B = theta * torch.eye(n, dtype=torch.float64)
     for s, y in zip(S, Y, strict=True):
         Bs = B @ s
         B = B - torch.outer(Bs, Bs) / torch.dot(s, Bs) + torch.outer(y, y) / torch.dot(y, s)
@@ -98,9 +98,9 @@ def explicit_bfgs(S, Y, theta):
 
 def memory(n=6, k=3, seed=0):
     g = torch.Generator().manual_seed(seed)
-    A = torch.randn(n, n, generator=g, dtype=F64)
-    H = A @ A.T + n * torch.eye(n, dtype=F64)  # a positive definite Hessian, so that s^T y > 0
-    S = [torch.randn(n, generator=g, dtype=F64) for _ in range(k)]
+    A = torch.randn(n, n, generator=g, dtype=torch.float64)
+    H = A @ A.T + n * torch.eye(n, dtype=torch.float64)  # a positive definite Hessian, so that s^T y > 0
+    S = [torch.randn(n, generator=g, dtype=torch.float64) for _ in range(k)]
     return S, [H @ s for s in S], H
 
 
@@ -109,7 +109,7 @@ def test_compact_representation_is_the_bfgs_matrix():
     S, Y, _ = memory()
     theta = torch.dot(Y[-1], Y[-1]).item() / torch.dot(S[-1], Y[-1]).item()
     W, M = _compact(S, Y, theta)
-    B = theta * torch.eye(6, dtype=F64) - W @ M @ W.T
+    B = theta * torch.eye(6, dtype=torch.float64) - W @ M @ W.T
     assert torch.allclose(B, explicit_bfgs(S, Y, theta), atol=1e-9)
 
 
@@ -121,11 +121,11 @@ def model_value(B, g, d):
 def test_cauchy_point_minimises_the_model_along_the_projected_path(seed):
     S, Y, _ = memory(seed=seed)
     g_gen = torch.Generator().manual_seed(100 + seed)
-    x = torch.rand(6, generator=g_gen, dtype=F64)
-    g = torch.randn(6, generator=g_gen, dtype=F64)
+    x = torch.rand(6, generator=g_gen, dtype=torch.float64)
+    g = torch.randn(6, generator=g_gen, dtype=torch.float64)
     lb, ub = (
-        x - 0.05 - 0.2 * torch.rand(6, generator=g_gen, dtype=F64),
-        x + 0.05 + 0.2 * torch.rand(6, generator=g_gen, dtype=F64),
+        x - 0.05 - 0.2 * torch.rand(6, generator=g_gen, dtype=torch.float64),
+        x + 0.05 + 0.2 * torch.rand(6, generator=g_gen, dtype=torch.float64),
     )
     theta = torch.dot(Y[-1], Y[-1]).item() / torch.dot(S[-1], Y[-1]).item()
     W, M = _compact(S, Y, theta)
@@ -133,7 +133,7 @@ def test_cauchy_point_minimises_the_model_along_the_projected_path(seed):
     xc, _ = _cauchy_point(x, g, lb, ub, theta, W, M)
     assert ((xc >= lb - 1e-12) & (xc <= ub + 1e-12)).all()
     # Brute force: the projected path P(x - t g), on a fine grid of t.
-    ts = torch.logspace(-6, 2, 20000, dtype=F64)
+    ts = torch.logspace(-6, 2, 20000, dtype=torch.float64)
     best = min(model_value(B, g, torch.minimum(torch.maximum(x - t_ * g, lb), ub) - x) for t_ in ts)
     assert model_value(B, g, xc - x) <= best + 1e-7 * max(1.0, abs(best))
 
@@ -141,8 +141,8 @@ def test_cauchy_point_minimises_the_model_along_the_projected_path(seed):
 def test_direction_is_feasible_descent_and_beats_the_cauchy_point():
     S, Y, _ = memory(seed=3)
     g_gen = torch.Generator().manual_seed(7)
-    x = torch.rand(6, generator=g_gen, dtype=F64)
-    g = torch.randn(6, generator=g_gen, dtype=F64)
+    x = torch.rand(6, generator=g_gen, dtype=torch.float64)
+    g = torch.randn(6, generator=g_gen, dtype=torch.float64)
     lb, ub = x - 0.1, x + 0.3
     theta = torch.dot(Y[-1], Y[-1]).item() / torch.dot(S[-1], Y[-1]).item()
     W, M = _compact(S, Y, theta)
@@ -250,7 +250,7 @@ def test_bounds_in_the_formats_of_the_scipy_wrappers():
         res = piazzi.minimize(power2, t(0.0, -1.0), bounds=bounds)
         assert res.converged and torch.allclose(res.x, t(1.0, 0.0), atol=1e-6)
     with pytest.raises(ValueError, match="shape"):
-        piazzi.minimize(power2, t(0.0, -1.0), bounds=torch.zeros(3, 2, dtype=F64))
+        piazzi.minimize(power2, t(0.0, -1.0), bounds=torch.zeros(3, 2, dtype=torch.float64))
 
 
 def test_a_gradient_of_rounding_size_at_the_minimiser_ends_the_run():

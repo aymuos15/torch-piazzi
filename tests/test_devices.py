@@ -11,6 +11,7 @@ to the objective's own device and dtype.
 
 import pytest
 import torch
+from problems import rosen
 
 import piazzi
 
@@ -61,10 +62,6 @@ def exp_problem(device, dtype):
 
 
 EXP_SOLUTION = torch.tensor([2.5, 1.3], dtype=torch.float64)
-
-
-def rosen(x):
-    return (100 * (x[1:] - x[:-1] ** 2) ** 2 + (1 - x[:-1]) ** 2).sum()
 
 
 @device_dtype

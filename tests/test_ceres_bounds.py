@@ -30,8 +30,6 @@ import torch
 import piazzi
 import piazzi.benchmark
 
-F64 = torch.float64
-
 SOLVERS = ["trf-exact", "trf-subspace", "lbfgs"]
 
 
@@ -93,8 +91,8 @@ def test_more_garbow_hillstrom_with_bounds(solver, name, trial):
 def test_gradient_tolerance_convergence_updates_step(solver):
     """Ceres: TrustRegionMinimizer.GradientToleranceConvergenceUpdatesStep. The residual 10 - exp(x) has its
     minimiser at ln 10 < 3, so with a lower bound of 3 the solution is on the bound."""
-    x0 = torch.tensor([5.0], dtype=F64)
-    bounds = (torch.tensor([3.0], dtype=F64), torch.tensor([math.inf], dtype=F64))
+    x0 = torch.tensor([5.0], dtype=torch.float64)
+    bounds = (torch.tensor([3.0], dtype=torch.float64), torch.tensor([math.inf], dtype=torch.float64))
     res = solve(solver, lambda x: 10.0 - torch.exp(x), x0, bounds)
     expected_cost = 0.5 * (10.0 - math.exp(3.0)) ** 2
     assert res.converged, res.message
@@ -107,7 +105,7 @@ def test_gradient_tolerance_convergence_updates_step(solver):
 @pytest.mark.parametrize("solver", SOLVERS)
 def test_infeasible_bounds_are_rejected(solver):
     """Ceres: Program.InfeasibleParameterBlock (lower 2 above upper 1)."""
-    x0 = torch.zeros(2, dtype=F64)
-    bounds = (torch.tensor([2.0, -1.0], dtype=F64), torch.tensor([1.0, 1.0], dtype=F64))
+    x0 = torch.zeros(2, dtype=torch.float64)
+    bounds = (torch.tensor([2.0, -1.0], dtype=torch.float64), torch.tensor([1.0, 1.0], dtype=torch.float64))
     with pytest.raises(ValueError, match="bound"):
         solve(solver, lambda x: x, x0, bounds)

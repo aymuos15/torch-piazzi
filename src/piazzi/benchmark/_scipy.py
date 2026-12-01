@@ -49,25 +49,111 @@ def rosen_residuals(x: Tensor) -> Tensor:
 
 
 def rosen(x: Tensor) -> Tensor:
-    """:func:`scipy.optimize.rosen`: the sum of ``100 (x[i+1] - x[i]^2)^2 + (1 - x[i])^2``, equal to ``|r|^2``."""
-    return (100.0 * (x[1:] - x[:-1] ** 2) ** 2 + (1 - x[:-1]) ** 2).sum()
+    """:func:`scipy.optimize.rosen`: the sum of ``100 (x[i+1] - x[i]^2)^2 + (1 - x[i])^2``, equal to ``|r|^2``.
+
+    As in SciPy, ``x`` of shape ``(n, ...)`` gives a result of shape ``(...)``: the function is evaluated on a grid
+    of points at once (``x = torch.stack([X, Y])`` for a 2-D surface plot).
+    """
+    return (100.0 * (x[1:] - x[:-1] ** 2) ** 2 + (1 - x[:-1]) ** 2).sum(0)
 
 
 def build_rosen(dtype: torch.dtype, device: torch.device | str | None, n: int = 2) -> BenchmarkProblem:
     if n < 2:
         raise ValueError(f"the Rosenbrock function needs n >= 2 parameters, not {n}")
-    x0 = torch.tensor([-1.2, 1.0], dtype=dtype, device=device).repeat((n + 1) // 2)[:n]
+
+    def start(*pair: float) -> Tensor:
+        return torch.tensor(pair, dtype=dtype, device=device).repeat((n + 1) // 2)[:n]
+
     return BenchmarkProblem(
         name="scipy.rosen",
         title=f"Rosenbrock, n={n}",
         fun=rosen_residuals,
-        starts=(x0,),
+        # The three starts of Moré, Garbow and Hillstrom (and Ceres): x0, 10 x0 and 100 x0 from the classic x0; then the
+        # start of SciPy's tests, and the origin.
+        starts=(
+            start(-1.2, 1.0),
+            start(-12.0, 10.0),
+            start(-120.0, 100.0),
+            start(-2.0, 1.0),
+            torch.zeros(n, dtype=dtype, device=device),
+        ),
         x_star=torch.ones(n, dtype=dtype, device=device),
         optimal_cost=0.0,
         # The literature's objective is |r|^2, twice the cost of the least-squares solvers (the minimiser is the same).
         scalar_fun=rosen,
+        metadata={"parameters": {"n": n}},
         reference="Rosenbrock (1960); scipy.optimize.rosen. For n = 2 this is problem 1 of Moré, Garbow and Hillstrom,"
         " from (-1.2, 1). For n >= 4 there is also a local minimum near (-1, 1, ..., 1).",
+    )
+
+
+def rosen_cropped_residuals(x: Tensor) -> Tensor:
+    """The first residual of Rosenbrock only: one residual, two parameters."""
+    return rosen_residuals(x)[:1]
+
+
+def build_rosen_cropped(dtype: torch.dtype, device: torch.device | str | None) -> BenchmarkProblem:
+    return BenchmarkProblem(
+        name="scipy.rosen_cropped",
+        title="Rosenbrock with one residual",
+        fun=rosen_cropped_residuals,
+        starts=(torch.tensor([-2.0, 1.0], dtype=dtype, device=device),),
+        optimal_cost=0.0,  # the minimiser is not unique: a curve
+        reference="test_rosenbrock_cropped of "
+        + REFERENCE
+        + ". More parameters than residuals: SciPy's method='lm' rejects it.",
+    )
+
+
+def trivial_residuals(x: Tensor) -> Tensor:
+    """``x**2 + 5``: a residual that has no zero."""
+    return x**2 + 5.0
+
+
+def build_trivial(dtype: torch.dtype, device: torch.device | str | None) -> BenchmarkProblem:
+    return BenchmarkProblem(
+        name="scipy.trivial",
+        title="One residual, x^2 + 5",
+        fun=trivial_residuals,
+        starts=(torch.tensor([2.0], dtype=dtype, device=device),),
+        x_star=torch.zeros(1, dtype=dtype, device=device),
+        optimal_cost=12.5,  # 0.5 * 5^2
+        reference="test_basic of " + REFERENCE,
+    )
+
+
+def trivial_2d_residuals(x: Tensor) -> Tensor:
+    """The two parameters themselves as the residuals."""
+    return torch.stack([x[0], x[1]])
+
+
+def build_trivial_2d(dtype: torch.dtype, device: torch.device | str | None) -> BenchmarkProblem:
+    return BenchmarkProblem(
+        name="scipy.trivial_2d",
+        title="Two residuals, x and y",
+        fun=trivial_2d_residuals,
+        starts=(torch.tensor([3.0, -4.0], dtype=dtype, device=device),),
+        x_star=torch.zeros(2, dtype=dtype, device=device),
+        optimal_cost=0.0,
+        reference="test_basic of " + REFERENCE,
+    )
+
+
+def square(x: Tensor) -> Tensor:
+    """The sum of the squares of ``x``."""
+    return (x * x).sum()
+
+
+def build_square(dtype: torch.dtype, device: torch.device | str | None, n: int = 1) -> BenchmarkProblem:
+    return BenchmarkProblem(
+        name="scipy.square",
+        title=f"Sum of squares, n={n}",
+        fun=None,  # a scalar function: there are no residuals
+        starts=(torch.full((n,), 0.1, dtype=dtype, device=device),),
+        x_star=torch.zeros(n, dtype=dtype, device=device),
+        scalar_fun=square,
+        metadata={"parameters": {"n": n}},
+        reference="test_result_x_shape_when_len_x_is_one of " + REFERENCE,
     )
 
 
@@ -86,6 +172,7 @@ def build_bvp(dtype: torch.dtype, device: torch.device | str | None, grid: int =
         title=f"Discrete boundary value problem, {grid} x {grid} grid",
         fun=bvp_residuals,
         starts=(torch.ones(grid * grid, dtype=dtype, device=device),),
+        metadata={"parameters": {"grid": grid}},
         reference="SciPy gh-5556; " + REFERENCE,
     )
 
@@ -105,6 +192,7 @@ def build_broyden_tridiagonal(dtype: torch.dtype, device: torch.device | str | N
         fun=broyden_tridiagonal_residuals,
         starts=(-torch.ones(n, dtype=dtype, device=device),),
         optimal_cost=0.0,
+        metadata={"parameters": {"n": n}},
         reference="More, Garbow and Hillstrom (1981); " + REFERENCE,
     )
 
@@ -136,6 +224,10 @@ def build_entropy(dtype: torch.dtype, device: torch.device | str | None) -> Benc
 
 BUILDERS: dict[str, Builder] = {
     "scipy.rosen": build_rosen,
+    "scipy.rosen_cropped": build_rosen_cropped,
+    "scipy.trivial": build_trivial,
+    "scipy.trivial_2d": build_trivial_2d,
+    "scipy.square": build_square,
     "scipy.bvp": build_bvp,
     "scipy.broyden_tridiagonal": build_broyden_tridiagonal,
     "scipy.entropy": build_entropy,

@@ -51,7 +51,8 @@ class BenchmarkProblem:
         blocks (ResidualBlocks or None): The residuals as blocks with sparse normal equations, which has the
             ``system`` and the ``value`` function that :func:`piazzi.least_squares_system` takes, or ``None``.
         metadata (dict): What else the family says about the problem: the NIST difficulty ``"level"`` and data
-            ``"x"`` and ``"y"``, the sizes of a bundle adjustment, and so on.
+            ``"x"`` and ``"y"``, the sizes of a bundle adjustment, and so on. ``"parameters"`` holds the parameters
+            of a problem that has some (the same name stands for every ``n`` of ``"scipy.rosen"``).
         reference (str): Where the problem, its bounds and its optimum come from.
     """
 
@@ -132,9 +133,9 @@ class BenchmarkProblem:
     def parameter_digits(self, x: Tensor, max_digits: float = 11.0) -> float:
         """Return the number of correct digits of the least accurate parameter, as NIST StRD counts them.
 
-        That is ``-log10`` of the largest relative error of ``x`` against :attr:`x_star`, after
-        :attr:`canonical_form` has ordered the interchangeable terms of both. A diverged ``x`` (NaN or infinite)
-        has 0 digits.
+        That is ``-log10`` of the largest relative error of ``x`` against :attr:`x_star` (the absolute error at an
+        entry of :attr:`x_star` that is zero), after :attr:`canonical_form` has ordered the interchangeable terms of
+        both. A diverged ``x`` (NaN or infinite) has 0 digits.
 
         Args:
             x (Tensor): The parameters that a solver found, shape ``(n,)``.
@@ -151,7 +152,8 @@ class BenchmarkProblem:
         x_star, x = self.x_star, x.detach().to(device=self.x_star.device, dtype=self.x_star.dtype)
         if self.canonical_form is not None:
             x_star, x = self.canonical_form(x_star), self.canonical_form(x)
-        rel = ((x - x_star).abs() / x_star.abs()).max().item()
+        scale = torch.where(x_star == 0, torch.ones_like(x_star), x_star.abs())  # absolute error at a zero entry
+        rel = ((x - x_star).abs() / scale).max().item()
         if not math.isfinite(rel):
             return 0.0
         return max_digits if rel == 0 else min(max_digits, -math.log10(rel))

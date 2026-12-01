@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- New `piazzi.benchmark` (refs #93): named benchmark problems from `get_problem("<family>.<problem>")`, as `BenchmarkProblem` objects with their starting points, bounds, known optimum and, for bundle adjustment, the manifold and residual blocks; `list_problems(family)` gives the canonical names with their aliases. The families are `mgh` (the ten bounded Moré-Garbow-Hillstrom problems of Ceres Solver), `nist.strd` (the 27 NIST problems, with certified values), `bal` (`bal.ladybug_49`) and `scipy` (`scipy.rosen` with `n` parameters, the boundary value problem, Broyden tridiagonal, entropy). Datasets download on first use into `data/downloads/`. The tests and the NIST, Rosenbrock and bundle adjustment notebooks use these problems; `import piazzi` does not load the subpackage.
+- New `piazzi.benchmark` (refs #93): named benchmark problems from `get_problem("<family>.<problem>")`, as `BenchmarkProblem` objects with their starting points, bounds, known optimum and, for bundle adjustment, the manifold and residual blocks; `list_problems(family)` gives the canonical names with their aliases. The families are `mgh` (the ten bounded Moré-Garbow-Hillstrom problems of Ceres Solver), `nist.strd` (the 27 NIST problems, with certified values), `bal` (`bal.ladybug_49`) and `scipy` (`scipy.rosen` with `n` parameters, the boundary value problem, Broyden tridiagonal, entropy). Datasets download on first use into `data/downloads/`. The tests and the NIST, Rosenbrock and bundle adjustment notebooks use these problems; An alias of a problem with parameters (`mgh.pb1` is `scipy.rosen` with `n=2`) takes none, and a problem records its parameters in `metadata`. `import piazzi` does not load the subpackage.
 
 ## 0.1.0a2
 

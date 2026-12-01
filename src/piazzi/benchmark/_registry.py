@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+from typing import Any
 
 import torch
 
@@ -12,9 +13,11 @@ from ._problem import BenchmarkProblem, Builder
 # Canonical name -> function that builds the problem. A family adds its problems here.
 _BUILDERS: dict[str, Builder] = {**_scipy.BUILDERS, **_mgh.BUILDERS, **_nist.BUILDERS, **_bal.BUILDERS}
 
-# Alias -> canonical name. An alias is another name for the same problem, never a second problem.
-_ALIASES: dict[str, str] = {
-    "mgh.pb1": "scipy.rosen",  # Rosenbrock from (-1.2, 1) is problem 1 of Moré, Garbow and Hillstrom
+# Alias -> (canonical name, the parameters that the alias stands for). An alias is another name for the same problem,
+# never a second problem: one that fixes parameters does not accept any, so that it cannot turn into another problem.
+_ALIASES: dict[str, tuple[str, dict[str, Any]]] = {
+    # Rosenbrock from (-1.2, 1) is problem 1 of Moré, Garbow and Hillstrom
+    "mgh.pb1": ("scipy.rosen", {"n": 2}),
 }
 
 
@@ -22,14 +25,15 @@ def _in_family(name: str, family: str) -> bool:
     return name == family or name.startswith(family + ".")
 
 
-def _resolve(name: str) -> str:
-    canonical = _ALIASES.get(name, name)
+def _resolve(name: str) -> tuple[str, dict[str, Any]]:
+    """The canonical name of a problem or alias, and the parameters that an alias fixes."""
+    canonical, fixed = _ALIASES.get(name, (name, {}))
     if canonical not in _BUILDERS:
         known = [*_BUILDERS, *_ALIASES]
         close = difflib.get_close_matches(name, known, n=3)
         hint = f"; did you mean {', '.join(repr(c) for c in close)}?" if close else ""
         raise ValueError(f"unknown benchmark problem {name!r}{hint} (see list_problems())")
-    return canonical
+    return canonical, fixed
 
 
 def get_problem(
@@ -38,7 +42,8 @@ def get_problem(
     """Return a benchmark problem by name.
 
     The name is ``"<family>.<problem>"``, such as ``"mgh.pb12"``, or an alias of one: :func:`list_problems` shows
-    both. A problem that needs data downloads it on first use and caches it.
+    both. A problem that needs data downloads it on first use and caches it. An alias that stands for a problem with
+    given parameters (``"mgh.pb1"`` is ``"scipy.rosen"`` with ``n=2``) takes no parameters of its own.
 
     Args:
         name (str): The canonical name or an alias.
@@ -53,7 +58,7 @@ def get_problem(
         BenchmarkProblem: The problem, under its canonical name.
 
     Raises:
-        ValueError: If there is no such problem.
+        ValueError: If there is no such problem, or if an alias that fixes parameters is given some.
 
     Example::
 
@@ -65,7 +70,14 @@ def get_problem(
         >>> pb.log_relative_error(res.fun.item()) > 4
         True
     """
-    return _BUILDERS[_resolve(name)](dtype, device, **parameters)
+    canonical, fixed = _resolve(name)
+    if fixed and parameters:
+        args = ", ".join(f"{k}={v!r}" for k, v in fixed.items())
+        raise ValueError(
+            f"{name!r} is an alias of {canonical!r} with {args}: it takes no parameters "
+            f"(call get_problem({canonical!r}, ...) for another {canonical!r})"
+        )
+    return _BUILDERS[canonical](dtype, device, **fixed, **parameters)
 
 
 def list_problems(family: str | None = None) -> dict[str, tuple[str, ...]]:
@@ -89,7 +101,7 @@ def list_problems(family: str | None = None) -> dict[str, tuple[str, ...]]:
         >>> names["scipy.rosen"]
         ('mgh.pb1',)
     """
-    listing = {name: tuple(alias for alias, target in _ALIASES.items() if target == name) for name in _BUILDERS}
+    listing = {name: tuple(alias for alias, (target, _) in _ALIASES.items() if target == name) for name in _BUILDERS}
     if family is None:
         return listing
     return {name: aliases for name, aliases in listing.items() if any(_in_family(n, family) for n in (name, *aliases))}

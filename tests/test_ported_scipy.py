@@ -10,15 +10,7 @@ import math
 
 import pytest
 import torch
-from problems import (
-    F64,
-    LSQ_PROBLEMS,
-    SCALAR_PROBLEMS,
-    entropy,
-    fun_rosenbrock,
-    fun_trivial,
-    rosen,
-)
+from problems import LSQ_PROBLEMS, SCALAR_PROBLEMS, entropy, fun_rosenbrock, fun_trivial, rosen
 
 import piazzi
 
@@ -69,15 +61,15 @@ def test_least_squares_problems(problem, method):
 @pytest.mark.parametrize("method", ["lm", "gn", "dogleg"])
 def test_least_squares_full_result(method):
     """SciPy: test_full_result (cost 12.5 at x = 0, where the Jacobian vanishes)."""
-    res = piazzi.least_squares(fun_trivial, torch.tensor([2.0], dtype=F64), method=method, max_iter=500)
-    assert torch.allclose(res.x, torch.zeros(1, dtype=F64), atol=1e-4)
+    res = piazzi.least_squares(fun_trivial, torch.tensor([2.0], dtype=torch.float64), method=method, max_iter=500)
+    assert torch.allclose(res.x, torch.zeros(1, dtype=torch.float64), atol=1e-4)
     assert res.fun.item() == pytest.approx(12.5)
 
 
 def test_least_squares_single_evaluation():
     """SciPy: test_full_result_single_fev; here ``max_iter=0`` evaluates x0 only."""
-    res = piazzi.least_squares(fun_trivial, torch.tensor([2.0], dtype=F64), max_iter=0)
-    assert torch.equal(res.x, torch.tensor([2.0], dtype=F64))
+    res = piazzi.least_squares(fun_trivial, torch.tensor([2.0], dtype=torch.float64), max_iter=0)
+    assert torch.equal(res.x, torch.tensor([2.0], dtype=torch.float64))
     assert res.fun.item() == 40.5  # 0.5 * 9^2
     assert res.n_system == 1 and res.n_fun == 0 and not res.converged
 
@@ -85,8 +77,8 @@ def test_least_squares_single_evaluation():
 @pytest.mark.parametrize("method", ["lm", "gn", "dogleg"])
 def test_least_squares_starts_at_optimum(method):
     """x0 is the exact minimiser (zero residuals, so g = 0): stop before any step."""
-    res = piazzi.least_squares(fun_rosenbrock, torch.ones(2, dtype=F64), method=method)
-    assert torch.equal(res.x, torch.ones(2, dtype=F64))
+    res = piazzi.least_squares(fun_rosenbrock, torch.ones(2, dtype=torch.float64), method=method)
+    assert torch.equal(res.x, torch.ones(2, dtype=torch.float64))
     assert res.converged and res.n_iter == 0 and res.message == "gradient is zero"
 
 
@@ -99,11 +91,11 @@ def test_least_squares_zero_step_at_nonzero_cost_minimiser(method, k):
     decrease is lost to rounding; such steps used to be rejected until max_rejections (seen in
     CI on Linux, where lstsq returned (0.4, 1.24e-16)).
     """
-    t = torch.linspace(0, 1, 5, dtype=F64)
-    y = torch.tensor([0.0, 1.0, 0.0, 1.0, 0.0], dtype=F64)
+    t = torch.linspace(0, 1, 5, dtype=torch.float64)
+    y = torch.tensor([0.0, 1.0, 0.0, 1.0, 0.0], dtype=torch.float64)
     fun = lambda th: th[0] + th[1] * t - y  # noqa: E731
-    res = piazzi.least_squares(fun, torch.tensor([0.4, k * 3.1e-17], dtype=F64), method=method)
-    assert torch.allclose(res.x, torch.tensor([0.4, 0.0], dtype=F64), atol=1e-12)
+    res = piazzi.least_squares(fun, torch.tensor([0.4, k * 3.1e-17], dtype=torch.float64), method=method)
+    assert torch.allclose(res.x, torch.tensor([0.4, 0.0], dtype=torch.float64), atol=1e-12)
     assert res.converged, res.message
     assert res.n_iter <= 2
 
@@ -111,15 +103,17 @@ def test_least_squares_zero_step_at_nonzero_cost_minimiser(method, k):
 @pytest.mark.parametrize("method", ["lm", "gn", "dogleg"])
 def test_least_squares_zero_jacobian_at_x0(method):
     """At x0 = 0 the trivial problem has J = 0, so g = 0 and H = 0: x0 is already stationary."""
-    res = piazzi.least_squares(fun_trivial, torch.zeros(1, dtype=F64), method=method)
-    assert torch.equal(res.x, torch.zeros(1, dtype=F64))
+    res = piazzi.least_squares(fun_trivial, torch.zeros(1, dtype=torch.float64), method=method)
+    assert torch.equal(res.x, torch.zeros(1, dtype=torch.float64))
     assert res.converged, res.message
 
 
 def test_least_squares_x0_multidimensional():
     """SciPy: test_x0_multidimensional raises, but piazzi accepts any x0 shape."""
-    target = torch.arange(4, dtype=F64).reshape(2, 2)
-    res = piazzi.least_squares(lambda x: (x - target).reshape(-1), torch.zeros(2, 2, dtype=F64), max_step=10.0)
+    target = torch.arange(4, dtype=torch.float64).reshape(2, 2)
+    res = piazzi.least_squares(
+        lambda x: (x - target).reshape(-1), torch.zeros(2, 2, dtype=torch.float64), max_step=10.0
+    )
     assert res.x.shape == (2, 2) and torch.allclose(res.x, target)
 
 
@@ -136,7 +130,7 @@ def test_least_squares_respects_max_iter(method):
     """SciPy: test_nfev / test_respect_maxiter."""
     for max_iter in (1, 2, 3):
         res = piazzi.least_squares(
-            fun_rosenbrock, torch.tensor([-2.0, 1.0], dtype=F64), method=method, max_iter=max_iter
+            fun_rosenbrock, torch.tensor([-2.0, 1.0], dtype=torch.float64), method=method, max_iter=max_iter
         )
         assert res.n_iter <= max_iter
 
@@ -146,11 +140,14 @@ def test_least_squares_callback_does_not_alias(method):
     """SciPy: test_minimize_callback_copies_array; iterates seen by callbacks stay intact."""
     seen = []
     res = piazzi.least_squares(
-        fun_rosenbrock, torch.tensor([-2.0, 1.0], dtype=F64), method=method, callback=lambda i: seen.append(i.x.clone())
+        fun_rosenbrock,
+        torch.tensor([-2.0, 1.0], dtype=torch.float64),
+        method=method,
+        callback=lambda i: seen.append(i.x.clone()),
     )
     xs = []
     piazzi.least_squares(
-        fun_rosenbrock, torch.tensor([-2.0, 1.0], dtype=F64), method=method, callback=lambda i: xs.append(i.x)
+        fun_rosenbrock, torch.tensor([-2.0, 1.0], dtype=torch.float64), method=method, callback=lambda i: xs.append(i.x)
     )
     assert len(xs) == len(seen) > 1
     assert all(torch.equal(a, b) for a, b in zip(xs, seen, strict=True))
@@ -160,7 +157,7 @@ def test_least_squares_callback_does_not_alias(method):
 @pytest.mark.parametrize("method", ["lm", "gn", "dogleg"])
 def test_least_squares_nan_residuals(method):
     """SciPy: test_nan_values; NaN residuals end the run as not converged, without a crash."""
-    res = piazzi.least_squares(lambda x: x * math.nan, torch.ones(2, dtype=F64), method=method)
+    res = piazzi.least_squares(lambda x: x * math.nan, torch.ones(2, dtype=torch.float64), method=method)
     assert not res.converged and torch.isnan(res.fun)
     assert res.n_iter <= 1
 
@@ -177,8 +174,8 @@ def test_least_squares_nan_trial_point_is_rejected(method):
         # NaN added as a constant: torch.where(c, r * nan, r) would also give NaN gradients.
         return (x - 1) + torch.where(x > 1.5, math.nan, 0.0)
 
-    res = piazzi.least_squares(fun, torch.zeros(1, dtype=F64), method=method, **LARGE_FIRST_STEP[method])
-    assert torch.allclose(res.x, torch.ones(1, dtype=F64), atol=1e-6), res
+    res = piazzi.least_squares(fun, torch.zeros(1, dtype=torch.float64), method=method, **LARGE_FIRST_STEP[method])
+    assert torch.allclose(res.x, torch.ones(1, dtype=torch.float64), atol=1e-6), res
     assert torch.isfinite(res.fun)
 
 
@@ -196,23 +193,25 @@ def test_minimize_problems(problem):
 
 def test_minimize_entropy_value():
     """SciPy: CheckOptimize compares function values at the solution."""
-    res = piazzi.minimize(entropy, torch.zeros(3, dtype=F64))
-    assert res.fun.item() == pytest.approx(entropy(torch.tensor([0.0, -0.524869316, 0.487525860], dtype=F64)).item())
+    res = piazzi.minimize(entropy, torch.zeros(3, dtype=torch.float64))
+    assert res.fun.item() == pytest.approx(
+        entropy(torch.tensor([0.0, -0.524869316, 0.487525860], dtype=torch.float64)).item()
+    )
 
 
 def test_minimize_respects_max_iter():
     """SciPy: test_respect_maxiter."""
     for max_iter in (1, 5, 20):
-        res = piazzi.minimize(rosen, torch.zeros(10, dtype=F64), options={"max_iter": max_iter})
+        res = piazzi.minimize(rosen, torch.zeros(10, dtype=torch.float64), options={"max_iter": max_iter})
         assert res.n_iter <= max_iter
 
 
 def test_minimize_callback_does_not_alias():
     """SciPy: test_minimize_callback_copies_array."""
     xs = []
-    res = piazzi.minimize(rosen, torch.zeros(10, dtype=F64), callback=lambda i: xs.append(i.x))
+    res = piazzi.minimize(rosen, torch.zeros(10, dtype=torch.float64), callback=lambda i: xs.append(i.x))
     clones = []
-    piazzi.minimize(rosen, torch.zeros(10, dtype=F64), callback=lambda i: clones.append(i.x.clone()))
+    piazzi.minimize(rosen, torch.zeros(10, dtype=torch.float64), callback=lambda i: clones.append(i.x.clone()))
     assert len(xs) == len(clones) > 1
     assert all(torch.equal(a, b) for a, b in zip(xs, clones, strict=True))
     assert torch.equal(xs[-1], res.x)
@@ -220,14 +219,14 @@ def test_minimize_callback_does_not_alias():
 
 def test_minimize_nan_return():
     """SciPy: test_bfgs_nan_return (NaN from the first call)."""
-    res = piazzi.minimize(lambda x: x.sum() * math.nan, torch.zeros(1, dtype=F64))
+    res = piazzi.minimize(lambda x: x.sum() * math.nan, torch.zeros(1, dtype=torch.float64))
     assert torch.isnan(res.fun) and not res.converged
     assert res.n_iter <= 1
 
 
 def test_minimize_nan_x0():
     """SciPy: test_bfgs_nan (x0 = NaN)."""
-    res = piazzi.minimize(lambda x: x.sum(), torch.tensor([math.nan], dtype=F64))
+    res = piazzi.minimize(lambda x: x.sum(), torch.tensor([math.nan], dtype=torch.float64))
     assert torch.isnan(res.fun) and not res.converged
 
 
@@ -237,8 +236,8 @@ def test_minimize_nan_trial_point_is_rejected():
     def fun(x):  # NaN beyond x = 1.5, minimiser at x = 1
         return ((x - 1) ** 2).sum() + torch.where(x.sum() > 1.5, math.nan, 0.0)
 
-    res = piazzi.minimize(fun, torch.zeros(1, dtype=F64), options={"max_step": 10.0, "step_tol": 1e-10})
-    assert torch.allclose(res.x, torch.ones(1, dtype=F64), atol=1e-6), res
+    res = piazzi.minimize(fun, torch.zeros(1, dtype=torch.float64), options={"max_step": 10.0, "step_tol": 1e-10})
+    assert torch.allclose(res.x, torch.ones(1, dtype=torch.float64), atol=1e-6), res
     assert torch.isfinite(res.fun)
 
 
@@ -289,11 +288,15 @@ def test_gauss_newton_rejects_minus_inf_trial(method):
         return system(x)[0]
 
     if method == "dogleg":
-        res = piazzi.dogleg(system, torch.zeros(1, dtype=F64), value_fun=value_fun, initial_radius=10.0)
+        res = piazzi.dogleg(system, torch.zeros(1, dtype=torch.float64), value_fun=value_fun, initial_radius=10.0)
     else:
-        res = piazzi.gauss_newton(system, torch.zeros(1, dtype=F64), method=method, max_step=10.0, value_fun=value_fun)
+        res = piazzi.gauss_newton(
+            system, torch.zeros(1, dtype=torch.float64), method=method, max_step=10.0, value_fun=value_fun
+        )
     assert max(seen) > 1.5  # a -inf trial point was evaluated...
-    assert torch.isfinite(res.fun) and torch.allclose(res.x, torch.ones(1, dtype=F64), atol=1e-6), res  # ...not kept
+    assert torch.isfinite(res.fun) and torch.allclose(res.x, torch.ones(1, dtype=torch.float64), atol=1e-6), (
+        res
+    )  # ...not kept
 
 
 def test_minimize_rejects_minus_inf_trial():
@@ -303,6 +306,8 @@ def test_minimize_rejects_minus_inf_trial():
         seen.append(x.detach().item())
         return ((x - 1) ** 2).sum() + torch.where(x.sum() > 1.5, -math.inf, 0.0)
 
-    res = piazzi.minimize(fun, torch.zeros(1, dtype=F64), options={"max_step": 10.0, "lr": 4.0, "step_tol": 1e-10})
+    res = piazzi.minimize(
+        fun, torch.zeros(1, dtype=torch.float64), options={"max_step": 10.0, "lr": 4.0, "step_tol": 1e-10}
+    )
     assert max(seen) > 1.5
-    assert torch.isfinite(res.fun) and torch.allclose(res.x, torch.ones(1, dtype=F64), atol=1e-6), res
+    assert torch.isfinite(res.fun) and torch.allclose(res.x, torch.ones(1, dtype=torch.float64), atol=1e-6), res

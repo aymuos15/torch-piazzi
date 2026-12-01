@@ -5,7 +5,6 @@ import torch
 
 import piazzi
 
-F64 = torch.float64
 N_CAM, N_PT = 3, 7
 CAMERA = piazzi.Product(piazzi.SE3(), piazzi.Euclidean(1))  # a pose and a focal length: 17 entries, 7 tangent
 POINT = piazzi.Euclidean(3)
@@ -17,7 +16,7 @@ def project(cam, pt, uv):
     return f * P[:2] / P[2] - uv
 
 
-def ba_problem(dtype=F64, seed=0):
+def ba_problem(dtype=torch.float64, seed=0):
     """Cameras seeing points: x = the cameras (17 entries each) then the points (3 each), and the observations."""
     gen = torch.Generator().manual_seed(seed)
     cams = torch.zeros(N_CAM, 17, dtype=dtype)
@@ -85,8 +84,8 @@ def pose_graph():
     gen = torch.Generator().manual_seed(2)
     i = torch.tensor([0, 1, 2, 3, 4, 0])
     j = torch.tensor([1, 2, 3, 4, 5, 5])
-    measured = torch.randn(6, 2, generator=gen, dtype=F64)
-    x = torch.randn(12, generator=gen, dtype=F64)
+    measured = torch.randn(6, 2, generator=gen, dtype=torch.float64)
+    x = torch.randn(12, generator=gen, dtype=torch.float64)
     return x, i, j, measured
 
 
@@ -125,7 +124,7 @@ def test_the_batched_manifold_matches_a_product_of_the_blocks():
     blocks = blocks_of(cam_idx, pt_idx, uv)
     product = piazzi.Product(*[CAMERA] * N_CAM, *[POINT] * N_PT)
     gen = torch.Generator().manual_seed(5)
-    delta = 0.1 * torch.randn(blocks.tangent_size, generator=gen, dtype=F64)
+    delta = 0.1 * torch.randn(blocks.tangent_size, generator=gen, dtype=torch.float64)
     assert blocks.manifold.tangent_size(x) == product.tangent_size(x) == blocks.tangent_size
     y = blocks.manifold.plus(x, delta)
     torch.testing.assert_close(y, product.plus(x, delta))
@@ -148,10 +147,12 @@ def test_a_run_with_the_blocks_reaches_a_zero_cost_and_the_schur_solver_gives_th
     gen = torch.Generator().manual_seed(7)
     x_true, cam_idx, pt_idx, _ = ba_problem()
     cams, pts = x_true[: N_CAM * 17].reshape(N_CAM, 17), x_true[N_CAM * 17 :].reshape(N_PT, 3)
-    uv = torch.vmap(project)(cams[cam_idx], pts[pt_idx], torch.zeros(len(cam_idx), 2, dtype=F64))  # exact observations
+    uv = torch.vmap(project)(
+        cams[cam_idx], pts[pt_idx], torch.zeros(len(cam_idx), 2, dtype=torch.float64)
+    )  # exact observations
     blocks = blocks_of(cam_idx, pt_idx, uv)
     x0 = x_true.clone()
-    x0[N_CAM * 17 :] += 0.05 * torch.randn(N_PT * 3, generator=gen, dtype=F64)  # perturbed points
+    x0[N_CAM * 17 :] += 0.05 * torch.randn(N_PT * 3, generator=gen, dtype=torch.float64)  # perturbed points
     options = {"manifold": blocks.manifold, "value_fun": blocks.value, "damping": "marquardt", "max_step": 1e3}
     dense = piazzi.least_squares_system(blocks.system, x0, method="lm", linear_solver="dense", **options)
     schur = piazzi.least_squares_system(
@@ -208,7 +209,7 @@ def test_the_arguments_are_checked():
     with pytest.raises(ValueError, match="loss must be"):
         build(loss="nope")
     with pytest.raises(ValueError, match="x has 5 entries"):
-        build().system(torch.zeros(5, dtype=F64))
+        build().system(torch.zeros(5, dtype=torch.float64))
 
 
 def test_no_observation_is_refused_with_a_clear_error():

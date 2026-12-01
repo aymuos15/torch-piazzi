@@ -49,7 +49,7 @@ Repository = "https://github.com/cai4cai/torch-piazzi"
 Issues = "https://github.com/cai4cai/torch-piazzi/issues"
 
 [dependency-groups]
-dev = ["pyright[nodejs]==1.1.414", "pypose>=0.9", "pytest>=8", "pytorch-minimize>=0.1.0", "ruff==0.17.6", "scipy>=1.11", "torchsparsegradutils>=0.2.7"]
+dev = ["ipython>=8", "matplotlib>=3.8.4", "pyright[nodejs]==1.1.414", "pypose>=0.9", "pytest>=8", "pytorch-minimize>=0.1.0", "ruff==0.17.6", "scipy>=1.11", "torchsparsegradutils>=0.2.7"]
 notebooks = [
     "ipywidgets>=8",
     "jupyterlab>=4",
@@ -64,6 +64,7 @@ notebooks = [
 ]
 docs = [
     "furo>=2024.8.6",
+    "matplotlib>=3.8.4",
     "myst-nb>=1.1",
     "myst-parser>=3",
     "pytorch-minimize>=0.1.0",
