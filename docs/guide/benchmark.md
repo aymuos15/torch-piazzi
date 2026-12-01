@@ -79,6 +79,35 @@ res = piazzi.least_squares_system(
 )
 ```
 
+## Benchmark CLI
+
+List the solver adapters and generate an offline smoke report:
+
+```bash
+python -m piazzi.benchmark list-solvers
+python -m piazzi.benchmark run --smoke --out report.json
+python -m piazzi.benchmark report report.json --html report.html
+```
+
+Use `--suite mgh`, `--suite nist` or `--suite bal`, or repeat `--problem`
+and `--solver` to select a smaller comparison. `--bounded` includes the
+bounded variants of selected MGH problems. `--start` takes a zero-based index
+and can be repeated. `--max-iter` sets the per-case budget; SciPy least
+squares takes it as a function-evaluation budget. For MPS use
+`--device mps --dtype float32`. Smoke runs use only problems without
+downloaded data, start index 0 by default and at most three iterations.
+
+The JSON report has a schema version, run metadata, a problem table and
+one row per solver and starting point. The three evaluation counts come
+directly from the solver. On least-squares problems all adapters use the
+same half-squared residual norm, including the scalar minimisers. Failures
+and unsupported solver/problem combinations are recorded as rows so an
+individual solver failure does not stop the sweep. `solved` uses known
+optima where available, separately from the solver's convergence flag.
+
+The standalone report lists all runs and tabulates performance and data
+profiles for each evaluation count separately, on comparable cases.
+
 ## Data
 
 The NIST and BAL files are downloaded the first time that a problem needs them, and kept. They go to `PIAZZI_DATA_DIR` if that environment variable is set; otherwise to `data/downloads/` of the repository, when piazzi runs from a clone of it; otherwise to a per-user cache folder (`~/.cache/piazzi/downloads`, `~/Library/Caches/piazzi/downloads` or `%LOCALAPPDATA%\piazzi\downloads`). piazzi never writes into the folder that you started Python from. The sources, sizes and terms of use are in [`data/README.md`](https://github.com/cai4cai/torch-piazzi/blob/main/data/README.md).
