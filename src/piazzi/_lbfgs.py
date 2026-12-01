@@ -50,40 +50,43 @@ def feasible_step(x: torch.Tensor, d: torch.Tensor, lb: torch.Tensor, ub: torch.
 
 
 class LimitedMemory:
-    """The L-BFGS inverse Hessian: the last ``size`` curvature pairs, applied by the two-loop recursion."""
+    """The L-BFGS inverse Hessian: the last ``size`` curvature pairs, applied by the two-loop recursion.
+
+    Update the stored pairs only through ``update`` and ``clear`` to keep the cached coefficients in sync.
+    """
 
     def __init__(self, size: int):
         self.size = size
-        self.S: list[torch.Tensor] = []
-        self.Y: list[torch.Tensor] = []
+        self._steps: list[torch.Tensor] = []
+        self._gradient_changes: list[torch.Tensor] = []
         self._rho: list[torch.Tensor] = []
         self._scale: torch.Tensor | None = None
 
     def __bool__(self) -> bool:
-        return bool(self.S)
+        return bool(self._steps)
 
     def clear(self) -> None:
-        self.S.clear()
-        self.Y.clear()
+        self._steps.clear()
+        self._gradient_changes.clear()
         self._rho.clear()
         self._scale = None
 
     def update(self, s: torch.Tensor, y: torch.Tensor) -> None:
-        self.S.append(s)
-        self.Y.append(y)
+        self._steps.append(s)
+        self._gradient_changes.append(y)
         self._scale = None
-        if len(self.S) > self.size:
-            self.S.pop(0)
-            self.Y.pop(0)
+        if len(self._steps) > self.size:
+            self._steps.pop(0)
+            self._gradient_changes.pop(0)
             if self._rho:
                 self._rho.pop(0)
 
     def direction(self, g: torch.Tensor) -> torch.Tensor:
         """``-H g`` for the inverse Hessian ``H`` of the stored pairs, with ``H = (s.y / y.y) I`` before them."""
         # Fill the cache lazily: L-BFGS-B reads the pairs directly and does not use these coefficients.
-        for i in range(len(self._rho), len(self.S)):
-            self._rho.append(1.0 / torch.dot(self.Y[i], self.S[i]))
-        pairs = list(zip(self.S, self.Y, self._rho, strict=True))
+        for i in range(len(self._rho), len(self._steps)):
+            self._rho.append(1.0 / torch.dot(self._gradient_changes[i], self._steps[i]))
+        pairs = list(zip(self._steps, self._gradient_changes, self._rho, strict=True))
         qv = -g
         alphas = []
         for s_, y_, rho in reversed(pairs):
@@ -257,7 +260,10 @@ def quasi_newton(
     def box_direction(memory):
         """The L-BFGS-B direction from ``x`` (on the CPU in float64), back on the device of ``x``."""
         assert isinstance(mem, LimitedMemory)  # bounds need the stored pairs; bfgs has no bounds
-        s_h, y_h = ([transfer(v, "cpu", torch.float64) for v in vs] if memory else [] for vs in (mem.S, mem.Y))
+        s_h, y_h = (
+            [transfer(v, "cpu", torch.float64) for v in vs] if memory else []
+            for vs in (mem._steps, mem._gradient_changes)
+        )
         d_h = bounded_direction(
             transfer(x, "cpu", torch.float64), transfer(g, "cpu", torch.float64), lb_h, ub_h, s_h, y_h
         )
@@ -286,8 +292,9 @@ def quasi_newton(
         d_max = d.abs().max().item()
         t_cap = max_step / max(d_max, 1e-12)
         t = min(t, t_cap)
-        # The extrapolating searches may not step past max_step, nor (as in L-BFGS-B, after the first
-        # iteration) past the box along d: a step of 1 reaches the boundary of the Cauchy-subspace point.
+        # Armijo only backtracks from t and does not use t_cap; retract_ls clips each trial to the box.
+        # The extrapolating searches need the cap: they may not step past max_step or (after the first
+        # iteration in L-BFGS-B) past the box along d.
         if bounded and it > 0 and line_search != "armijo":
             t_cap = min(t_cap, feasible_step(x, d, lb, ub))
         pred, step0 = -t * gtd, t * d_max

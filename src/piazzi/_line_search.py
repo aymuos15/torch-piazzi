@@ -14,9 +14,9 @@ evaluation counting and graph management stay in the solver.  The common return 
 
 ``g_new_or_None`` is ``None`` only from :func:`armijo_search` when the accepted point came
 from a ``value_fun`` evaluation (the caller must call its full evaluator to get the gradient).
-``first_unmoved`` is ``True`` when the first trial left ``x`` unmoved within the resolution of
-the dtype, which signals a minimiser to working precision when the search was from memory.
-``search_ok`` is ``False`` when no sufficient decrease was found.
+``search_ok`` is ``False`` when no sufficient decrease was found. Only then is ``first_unmoved``
+meaningful: a finite first trial that left ``x`` unmoved within the resolution of the dtype
+can signal a minimiser to working precision when the search was from memory.
 """
 
 from __future__ import annotations
@@ -151,7 +151,7 @@ def armijo_search(
 
     Returns:
         tuple: ``(x_new, f_new, aux_new, g_new_or_None, t, x_first, first_unmoved, search_ok)``.
-            ``first_unmoved`` is only needed on failure.
+            ``first_unmoved`` is ``False`` on success and only checked on failure.
     """
     x_new = retract(manifold, x, t * d)
     f_new, aux_new, pending = eval_trial(x_new)
