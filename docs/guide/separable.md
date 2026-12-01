@@ -44,3 +44,20 @@ A parameter of $\theta$ that only rescales or mixes the columns of $\Phi$, or th
 ## Example
 
 The {doc}`variable projection notebook <../examples/variable_projection>` fits a sum of two exponentials from 120 starts: with Levenberg-Marquardt, VarPro converges from 106 and the joint fit from 73, in about half the iterations, and the elimination helps L-BFGS on the scalar cost ({func}`piazzi.minimize`) as much (119 starts against 79), at about twice the evaluations of Levenberg-Marquardt. It also compares the full and Kaufman Jacobians, and aligns two signals with an unknown gain and offset, including an inverted contrast, comparing these residuals with L-BFGS on the correlation coefficient itself.
+
+## Avoiding a dense Jacobian
+
+For many observations and few parameters, pass `jacobian_mode="products"` to
+{func}`piazzi.least_squares`. It gets the gradient and normal equations from one
+residual evaluation, using one Jacobian product per tangent coordinate
+followed by a transpose product. It stores the small normal matrix rather
+than the residual-by-parameter Jacobian. This trades repeated derivative
+products for lower peak memory. It works with both correlation and
+variable projection under the default linear loss:
+
+```python
+result = piazzi.least_squares(residuals, x0, jacobian_mode="products")
+```
+
+Use the default `jacobian_mode="forward"` when supplying `jac`, using a robust
+loss, or choosing a linear solver that reads the Jacobian (`"qr"` or `"lsmr"`).

@@ -6,6 +6,7 @@ import pytest
 import torch
 
 import piazzi
+from piazzi._manifolds import scaled_manifold
 
 
 def central_jacobian(fun, x, eps=1e-6):
@@ -285,6 +286,53 @@ def test_correlation_absolute_with_fixed_g_is_scaled_varpro():
     r = piazzi.correlation_residual(f, g, absolute=True)
     r_vp, _ = piazzi.varpro_residual(torch.stack([f, torch.ones_like(f)], -1), g)
     torch.testing.assert_close(r, r_vp / (g - g.mean()).norm())
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("kind", ["correlation", "full", "kaufman"])
+def test_product_model_matches_dense_in_scaled_tangent_coordinates(dtype, kind):
+    samples = X.to(dtype)
+    x0 = samples.new_tensor([0.0, 1.2])
+    fixed = 3.0 * bump(samples.new_tensor([0.4, 0.8]), samples) - 1.0
+    count = 0
+
+    def residual(p):
+        nonlocal count
+        count += 1
+        moving = bump(p, samples)
+        if kind == "correlation":
+            return piazzi.correlation_residual(moving, fixed), {"point": p, "kind": kind}
+        basis = torch.stack([moving, torch.ones_like(moving)], -1)
+        values, coefficients = piazzi.varpro_residual(basis, fixed, jacobian=kind)
+        return values, {"point": p, "kind": kind, "coefficients": coefficients}
+
+    manifold = scaled_manifold(None, samples.new_tensor([0.5, 2.0]))
+    dense = piazzi.residual_model(residual, has_aux=True, manifold=manifold)(x0)
+    count = 0
+    products = piazzi.residual_model(residual, has_aux=True, manifold=manifold, jacobian_mode="products")(x0)
+    assert count == 1 and products.J is None
+    torch.testing.assert_close((products.loss, products.g, products.H), (dense.loss, dense.g, dense.H))
+    assert products.aux["kind"] == dense.aux["kind"] == kind
+    torch.testing.assert_close(
+        {key: value for key, value in products.aux.items() if key != "kind"},
+        {key: value for key, value in dense.aux.items() if key != "kind"},
+    )
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"jacobian_mode": "unknown"}, "jacobian_mode"),
+        ({"jacobian_mode": "products", "loss": "huber"}, "requires jac=None"),
+        ({"jacobian_mode": "products", "jac": lambda x: torch.eye(x.numel())}, "requires jac=None"),
+    ],
+)
+def test_incompatible_product_model_options_fail_before_evaluation(options, message):
+    def residual(x):
+        pytest.fail("the unsupported model evaluated its residual")
+
+    with pytest.raises(ValueError, match=message):
+        piazzi.least_squares(residual, torch.ones(1), **options)
 
 
 def test_correlation_absolute_aligns_inverted_contrast():

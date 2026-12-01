@@ -43,6 +43,7 @@ def residual_model(
     curvature: str = "irls",
     manifold: Manifold | None = None,
     jac: Callable | None = None,
+    jacobian_mode: str = "forward",
 ) -> Callable:
     """Build a system from residuals, for :func:`piazzi.gauss_newton`.
 
@@ -95,11 +96,17 @@ def residual_model(
             ``(m, n)`` (dense, or sparse COO, CSR or CSC) with ``n`` the size of ``x`` or, with a ``manifold``,
             its tangent space, in place of autodiff. ``residual_fun`` is still called for the residuals (and the
             auxiliary output), so ``jac`` does not have to repeat that work. Default: ``None``, autodiff
+        jacobian_mode (str, optional): ``"forward"`` builds the Jacobian by forward-mode autodiff
+            when ``jac`` is not supplied. ``"products"`` builds the normal equations column by
+            column using autodiff products with ``J`` and ``J^T`` from one residual evaluation,
+            without storing ``J``. It requires ``loss="linear"`` and ``jac=None``.
+            Default: ``"forward"``
 
     Returns:
         Callable: ``system(x) -> model``, a :class:`piazzi.LocalQuadraticModel` with ``g`` of shape ``(n,)``,
-        ``H`` of shape ``(n, n)``, the Jacobian ``J`` and the residuals ``r``, and, with ``has_aux``, the
-        auxiliary output as ``model.aux``.
+            ``H`` of shape ``(n, n)`` and, with ``has_aux``, the auxiliary output as ``model.aux``.
+            The model also holds the Jacobian ``J`` and residuals ``r`` when available; product
+            mode does not provide them to Jacobian-based solvers such as ``"qr"`` and ``"lsmr"``.
 
     See Also:
         - :func:`piazzi.least_squares`: the high-level interface, which builds and solves this system
@@ -111,6 +118,10 @@ def residual_model(
     if curvature not in ("irls", "scipy"):
         raise ValueError(f"curvature must be 'irls' or 'scipy', got {curvature!r}")
     robust = loss != "linear"
+    if jacobian_mode not in ("forward", "products"):
+        raise ValueError(f"jacobian_mode must be 'forward' or 'products', got {jacobian_mode!r}")
+    if jacobian_mode == "products" and (jac is not None or robust):
+        raise ValueError("jacobian_mode='products' requires jac=None and loss='linear'")
 
     def system(x):
         if jac is not None:
@@ -137,6 +148,12 @@ def residual_model(
             return pytree.tree_unflatten(leaves, static["spec"])
 
         with quiet_jvp_warnings():
+            if jacobian_mode == "products":
+                if manifold is None:
+                    return model_from_products(flat, x.reshape(-1), rebuild)
+                delta = x.new_zeros(manifold.tangent_size(x))
+                plus = manifold.plus
+                return model_from_products(lambda d: flat(plus(x, d)), delta, rebuild)
             if manifold is None:
                 J, extra = torch.func.jacfwd(flat, has_aux=True)(x.reshape(-1))
             else:
@@ -149,6 +166,22 @@ def residual_model(
                     J, extra = torch.func.jacfwd(lambda d: flat(plus(x, d)), has_aux=True)(delta)
         r, aux = extra[0], (rebuild(extra[1]) if has_aux else None)
         return weighted_model(r, J, aux)
+
+    def model_from_products(flat, point, rebuild):
+        evaluation = torch.func.vjp(flat, point, has_aux=True)
+        assert len(evaluation) == 3  # vjp includes the auxiliary output when has_aux=True
+        r, transpose, extra = evaluation
+        (g,) = transpose(r)
+        n = point.numel()
+        if n:
+            # Transpose the pullback with respect to its cotangent to get J v from the same forward pass.
+            forward = torch.func.vjp(lambda u: transpose(u)[0], torch.zeros_like(r))[1]
+            basis = torch.eye(n, dtype=point.dtype, device=point.device)
+            H = torch.stack([transpose(forward(v)[0])[0] for v in basis.unbind()], dim=1)
+        else:
+            H = point.new_zeros((0, 0))
+        aux = rebuild(extra[1]) if has_aux else None
+        return LocalQuadraticModel.from_normal(0.5 * torch.dot(r, r), g, H, aux)
 
     def weighted_model(r, J, aux):
         if not robust:
@@ -310,6 +343,7 @@ def least_squares(
     x_scale: XScale | None = None,
     bounds: tuple | None = None,
     jac: Callable | None = None,
+    jacobian_mode: str = "forward",
     **kwargs,
 ) -> OptimizeResult:
     """Minimise a sum of squared residuals, like :func:`scipy.optimize.least_squares`.
@@ -358,6 +392,9 @@ def least_squares(
         jac (Callable, optional): ``jac(x) -> J``, the Jacobian of ``fun`` at ``x`` of shape ``(m, n)``, in place of
             autodiff, as in :func:`scipy.optimize.least_squares` (with a ``manifold``, in tangent coordinates, see
             :func:`piazzi.residual_model`). ``fun`` is still called for the residuals. Default: ``None``
+        jacobian_mode (str, optional): ``"forward"`` or ``"products"``, as in :func:`piazzi.residual_model`.
+            Use ``"products"`` to avoid storing the Jacobian for a linear-loss problem with many residuals
+            and few parameters. It requires ``jac=None``. Default: ``"forward"``
         **kwargs: other keyword arguments of the method's solver: :func:`piazzi.gauss_newton`,
             :func:`piazzi.dogleg` (``method="dogleg"``) or :func:`piazzi.trf` (``method="trf"``).
             ``max_iter``, ``step_tol``, ``ftol``, ``gtol``, ``xtol``, ``damping``, ``linear_solver``,
@@ -398,10 +435,25 @@ def least_squares(
         raise ValueError("x_scale is not supported by method='trf'; it scales its variables itself (see damping)")
     scaled = scaled_manifold(manifold, x_scale)
     if jac is None:  # autodiff through the scaled manifold gives the Jacobian in the scaled variables directly
-        system = residual_model(fun, has_aux, loss=loss, f_scale=f_scale, curvature=curvature, manifold=scaled)
+        system = residual_model(
+            fun,
+            has_aux,
+            loss=loss,
+            f_scale=f_scale,
+            curvature=curvature,
+            manifold=scaled,
+            jacobian_mode=jacobian_mode,
+        )
     else:
         system = residual_model(
-            fun, has_aux, loss=loss, f_scale=f_scale, curvature=curvature, manifold=manifold, jac=jac
+            fun,
+            has_aux,
+            loss=loss,
+            f_scale=f_scale,
+            curvature=curvature,
+            manifold=manifold,
+            jac=jac,
+            jacobian_mode=jacobian_mode,
         )
         if x_scale is not None:
             assert isinstance(scaled, Scaled)
