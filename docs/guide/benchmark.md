@@ -96,6 +96,9 @@ and can be repeated. `--max-iter` sets the per-case budget; SciPy least
 squares takes it as a function-evaluation budget. For MPS use
 `--device mps --dtype float32`. Smoke runs use only problems without
 downloaded data, start index 0 by default and at most three iterations.
+Pass `--nist-settings` to use the same tolerances, solver variants and
+budgets as the NIST notebook and its slow regression test. List those
+solver names with `list-solvers --nist-settings`.
 
 The JSON report has a schema version, run metadata, a problem table and
 one row per solver and starting point. The three evaluation counts come
@@ -107,6 +110,13 @@ optima where available, separately from the solver's convergence flag.
 
 The standalone report lists all runs and tabulates performance and data
 profiles for each evaluation count separately, on comparable cases.
+The <a href="../benchmarks/reports.html">published reports</a> let you select an
+archived version and runner. Add a JSON file at
+`docs/benchmarks/<version>/<runner>.json` to include it in the Sphinx build.
+
+The BAL suite includes six Ladybug, Trafalgar and Dubrovnik datasets.
+For each dataset the report records the best cost observed in that sweep;
+this is an empirical reference and does not certify a global optimum.
 
 ## Data
 

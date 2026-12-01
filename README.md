@@ -44,7 +44,7 @@ print(res.x, res.message)  # tensor([2.5026, 1.3005]) step below step_tol; loss=
 - **[Manifolds](https://cai4cai.github.io/torch-piazzi/guide/manifolds.html):** keep rotations and poses on SO(3) and SE(3), as Ceres's `Manifold` does, with batched exp/log maps.
 - **[Large sparse problems](https://cai4cai.github.io/torch-piazzi/guide/sparse.html):** sparse normal equations (assembled from residual blocks) or matrix-free products, conjugate gradients, QR or LSMR on the Jacobian, a Schur complement for bundle adjustment, and custom linear solvers.
 - **[Devices and precision](https://cai4cai.github.io/torch-piazzi/guide/devices-precision.html):** run the objective in float32 on CUDA or Apple MPS, and solve the normal equations in float64 on the CPU or on the GPU.
-- **[Benchmark problems](https://cai4cai.github.io/torch-piazzi/guide/benchmark.html):** `piazzi.benchmark.get_problem("nist.strd.MGH09")` gives the 27 NIST StRD problems, the 35 Moré-Garbow-Hillstrom problems, a bundle adjustment on SE(3) and SciPy's test problems, with starting points, bounds and known optima, and scores a result in correct digits.
+- **[Benchmarks](https://cai4cai.github.io/torch-piazzi/guide/benchmark.html):** `python -m piazzi.benchmark run --smoke --out report.json` records solver evaluation counts. The full registry includes NIST StRD, Moré-Garbow-Hillstrom, bundle adjustment and SciPy test problems.
 - **[`torch.optim` optimisers](https://cai4cai.github.io/torch-piazzi/guide/torch-optim.html)** and **[SciPy, PyPose and pytorch-minimize backends](https://cai4cai.github.io/torch-piazzi/guide/backends.html)** behind the same interface, to compare methods on the same problem.
 
 ## Notebooks

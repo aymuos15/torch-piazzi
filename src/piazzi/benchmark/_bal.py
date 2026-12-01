@@ -34,7 +34,14 @@ URL = "https://grail.cs.washington.edu/projects/bal/data/{family}/problem-{camer
 REFERENCE = "Agarwal, Snavely, Seitz and Szeliski, Bundle Adjustment in the Large, ECCV 2010"
 
 # name -> (BAL family folder, cameras, points)
-PROBLEMS = {"ladybug_49": ("ladybug", 49, 7776)}
+PROBLEMS = {
+    "ladybug_49": ("ladybug", 49, 7776),
+    "ladybug_73": ("ladybug", 73, 11032),
+    "ladybug_138": ("ladybug", 138, 19878),
+    "trafalgar_21": ("trafalgar", 21, 11315),
+    "trafalgar_39": ("trafalgar", 39, 18060),
+    "dubrovnik_16": ("dubrovnik", 16, 22106),
+}
 
 
 def project(T: Tensor, k: Tensor, X: Tensor) -> Tensor:
@@ -65,6 +72,8 @@ def read_bal_data(name: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.nda
     path = fetch(url, data_dir() / "bal" / url.rsplit("/", 1)[1], lambda content: content.startswith(b"BZh"))
     with bz2.open(path, "rt") as f:
         n_cameras, n_points, n_observations = map(int, f.readline().split())
+        if (n_cameras, n_points) != (cameras, points):
+            raise ValueError(f"BAL dimensions in {path.name} do not match {name}")
         observations = np.loadtxt(f, max_rows=n_observations)
         params = np.loadtxt(f)
     camera_params = params[: n_cameras * 9].reshape(n_cameras, 9)

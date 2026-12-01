@@ -7,6 +7,7 @@ import pytest
 import piazzi
 from piazzi.benchmark import _runner, get_problem
 from piazzi.benchmark._cli import main
+from piazzi.benchmark._report import render_html
 
 
 def test_smoke_report_records_native_counts_and_renders_html(tmp_path):
@@ -66,3 +67,68 @@ def test_report_rejects_unknown_schema(tmp_path, capsys):
         main(["report", str(input_path), "--html", str(tmp_path / "report.html")])
     assert exc.value.code == 2
     assert "unsupported benchmark report schema" in capsys.readouterr().err
+
+
+def test_cli_uses_shared_nist_options_and_records_the_budget(tmp_path):
+    output = tmp_path / "nist.json"
+    assert (
+        main(["run", "--smoke", "--nist-settings", "--problem", "mgh.pb1", "--solver", "lm qr", "--out", str(output)])
+        == 0
+    )
+    (row,) = json.loads(output.read_text())["runs"]
+    residual, _ = _runner.nist_solvers()
+    solver, budget = residual["lm qr"]
+    assert budget == 2000
+    result = _runner.solve_nist(get_problem("mgh.pb1"), 0, "lm qr", solver, 3)
+    assert row["settings"]["max_step"] == "inf"
+    assert row["settings"]["budget"] == 3
+    assert row["objective"] == result.fun.item() and row["n_system"] == result.n_system
+
+
+def test_torchmin_adapter_passes_the_budget_as_an_option():
+    pytest.importorskip("torchmin")
+    row = _runner.run_case(get_problem("mgh.pb1"), 0, "torchmin-l-bfgs", 3)
+    assert row["status"] != "exception", row["message"]
+    assert 0 < row["iter"] <= 3
+
+
+@pytest.mark.parametrize("solver", ["scipy-l-bfgs-b", "scipy-nelder-mead"])
+def test_scipy_minimize_receives_bounds_in_per_coordinate_order(solver):
+    pytest.importorskip("scipy")
+    problem = get_problem("mgh.pb4", bounded=True)
+    row = _runner.run_case(problem, 0, solver, 4)
+    assert row["status"] != "exception", row["message"]
+    assert row["objective"] is not None
+
+
+def test_profiles_keep_cases_with_different_solver_capabilities():
+    def row(problem, solver, status, solved=False, count=0):
+        return {
+            "problem": problem,
+            "solver": solver,
+            "parameters": {},
+            "start": 0,
+            "status": status,
+            "solved": solved,
+            "nvar": 2,
+            "n_fun_grad": 0,
+            "n_fun": 0,
+            "n_system": count,
+        }
+
+    report = {
+        "schema_version": 1,
+        "run": {"runner": "test"},
+        "runs": [
+            row("mgh.first", "lm", "first_order", True, 2),
+            row("mgh.first", "schur", "unsupported"),
+            row("mgh.second", "lm", "max_iter", False, 3),
+            row("mgh.second", "schur", "unsupported"),
+            row("bal.first", "lm", "unsupported"),
+            row("bal.first", "schur", "first_order", True, 4),
+        ],
+    }
+    html = render_html(report)
+    assert "n_system (3 cases)" in html
+    assert "lm (2 cases)" in html and "schur (1 cases)" in html
+    assert "50.0%" in html and "100.0%" in html

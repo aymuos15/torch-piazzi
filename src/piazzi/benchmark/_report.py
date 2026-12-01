@@ -12,25 +12,34 @@ from ._runner import SCHEMA_VERSION
 EVAL_FIELDS = ("n_fun_grad", "n_fun", "n_system")
 
 
-def _profiles(rows, field):
-    """Compute per-solver performance ratios and costs per simplex gradient."""
+def _comparable_groups(rows):
+    """Group cases by the solvers that support them."""
     cases = defaultdict(dict)
     for row in rows:
         key = (row["problem"], json.dumps(row["parameters"], sort_keys=True), row["start"])
         cases[key][row["solver"]] = row
-    solvers = sorted({row["solver"] for row in rows if row["status"] != "unsupported"})
+    groups = defaultdict(list)
+    for case in cases.values():
+        supported = tuple(sorted(solver for solver, row in case.items() if row["status"] != "unsupported"))
+        if supported:
+            groups[supported].append(case)
+    return groups
+
+
+def _profiles(cases, solvers, field):
+    """Compute performance ratios and costs per simplex gradient on one comparable set."""
     ratios = {solver: [] for solver in solvers}
     costs = {solver: [] for solver in solvers}
     comparable = 0
-    for case in cases.values():
-        if not solvers or any(solver not in case or case[solver]["status"] == "unsupported" for solver in solvers):
+    for case in cases:
+        if not any(case[solver][field] > 0 for solver in solvers):
             continue
+        comparable += 1
         counts = {
             solver: case[solver][field] for solver in solvers if case[solver]["solved"] and case[solver][field] > 0
         }
         if not counts:
-            continue  # this evaluation kind did not solve this case
-        comparable += 1
+            continue
         best = min(counts.values())
         for solver, count in counts.items():
             ratios[solver].append(count / best)
@@ -48,9 +57,9 @@ def _table(headers, rows):
 
 
 def _profile_table(series, n):
-    if not n:
-        return "<p>No comparable solved cases with this evaluation kind.</p>"
     thresholds = sorted({value for values in series.values() for value in values})
+    if not thresholds:
+        return "<p>No solved cases with this evaluation kind.</p>"
     return _table(
         ["Budget", *series],
         (
@@ -80,18 +89,25 @@ def render_html(report: Any) -> str:
         f"<h1>{title}</h1>",
         _table(columns, ([row.get(column) for column in columns] for row in rows)),
         "<h2>Evaluation profiles</h2><p>Each column shows the fraction of comparable cases solved under the budget. "
-        "Ratios use the best positive count for each case; data budgets use the count divided by n + 1.</p>",
+        "Cases are grouped by their supported solvers. Ratios use the best positive count for each case; "
+        "data budgets use the count divided by n + 1.</p>",
     ]
+    groups = _comparable_groups(rows)
     for field in EVAL_FIELDS:
-        n, ratios, costs = _profiles(rows, field)
-        sections.extend(
-            [
-                f"<details><summary>{field} ({n} cases)</summary>",
-                "<h3>Performance profile</h3>",
-                _profile_table(ratios, n),
-                "<h3>Data profile</h3>",
-                _profile_table(costs, n),
-                "</details>",
-            ]
-        )
+        profiles = [(solvers, *_profiles(groups[solvers], solvers, field)) for solvers in sorted(groups)]
+        sections.append(f"<details><summary>{field} ({sum(n for _, n, _, _ in profiles)} cases)</summary>")
+        if not any(n for _, n, _, _ in profiles):
+            sections.append("<p>No comparable cases used this evaluation kind.</p>")
+        for solvers, n, ratios, costs in profiles:
+            if n:
+                sections.extend(
+                    [
+                        f"<h3>{escape(', '.join(solvers))} ({n} cases)</h3>",
+                        "<h4>Performance profile</h4>",
+                        _profile_table(ratios, n),
+                        "<h4>Data profile</h4>",
+                        _profile_table(costs, n),
+                    ]
+                )
+        sections.append("</details>")
     return "\n".join([*sections, "</html>"])

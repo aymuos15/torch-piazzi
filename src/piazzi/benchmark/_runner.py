@@ -17,6 +17,7 @@ import piazzi
 from ._problem import BenchmarkProblem
 
 SCHEMA_VERSION = 1
+NIST_SOLVED_DIGITS = 5.0
 
 
 @dataclass(frozen=True)
@@ -78,11 +79,75 @@ SOLVERS = {
     **{f"pypose-{method}": Solver(method, "residual", "pypose", ("pypose",)) for method in ("lm", "gn")},
     **{
         f"torchmin-{method}": Solver(method, "scalar", "torchmin", ("torchmin",))
-        for method in ("bfgs", "l-bfgs", "cg", "newton-cg", "dogleg", "trust-ncg", "trust-krylov", "trust-exact")
+        for method in (
+            "bfgs",
+            "l-bfgs",
+            "cg",
+            "newton-cg",
+            "newton-exact",
+            "dogleg",
+            "trust-ncg",
+            "trust-krylov",
+            "trust-exact",
+        )
     },
 }
 if "hzcg" in piazzi.MINIMIZE_METHODS:
     SOLVERS["hzcg"] = Solver("hzcg", "scalar")
+
+
+def nist_solvers(smoke: bool = False) -> tuple[dict[str, tuple[Solver, int]], dict[str, tuple[Solver, int]]]:
+    """The residual and scalar solver settings shared by the NIST notebook and CLI."""
+    residual_budget, scalar_budget = (20, 20) if smoke else (2000, 500)
+    tolerances = {"step_tol": 1e-8, "ftol": 1e-14}
+    native = {**tolerances, "damping": "marquardt"}
+    scipy = {"ftol": 1e-14, "xtol": 1e-14, "gtol": 1e-14}
+    residual = {
+        method: (Solver(method, "residual", bounded=method == "trf", options=native), residual_budget)
+        for method in ("dogleg", "trf")
+    }
+    for method in ("lm", "gn"):
+        options = {**native, "max_step": math.inf}
+        residual[method] = Solver(method, "residual", options=options), residual_budget
+        for linear in ("qr", "lsmr"):
+            dependencies = ("torchsparsegradutils",) if linear == "lsmr" else ()
+            residual[f"{method} {linear}"] = (
+                Solver(method, "residual", dependencies=dependencies, options={**options, "linear_solver": linear}),
+                residual_budget,
+            )
+    residual["lm tau=1e-14"] = (
+        Solver("lm", "residual", options={**residual["lm"][0].options, "tau": 1e-14}),
+        residual_budget,
+    )
+    for method in ("lm", "trf", "dogbox"):
+        options = scipy if method == "lm" else {**scipy, "x_scale": "jac"}
+        adapter = Solver(method, "residual", "scipy", ("scipy",), bounded=method != "lm", options=options)
+        residual[f"scipy {method}"] = adapter, residual_budget
+    order = ("lm", "lm tau=1e-14", "gn", "lm qr", "gn qr", "lm lsmr", "gn lsmr", "dogleg", "trf")
+    residual = {name: residual[name] for name in (*order, "scipy lm", "scipy trf", "scipy dogbox")}
+    scalar = {
+        f"{method} {label}": (
+            Solver(method, "scalar", options={**tolerances, "max_step": math.inf, "line_search": search}),
+            scalar_budget,
+        )
+        for method in ("lbfgs", "bfgs")
+        for label, search in (("armijo", "armijo"), ("wolfe", "strong_wolfe"), ("hz", "hager_zhang"))
+    }
+    scalar.update(
+        (f"torchmin {method}", (SOLVERS[f"torchmin-{method}"], scalar_budget))
+        for method in (
+            "bfgs",
+            "l-bfgs",
+            "cg",
+            "newton-cg",
+            "newton-exact",
+            "trust-ncg",
+            "trust-exact",
+            "trust-krylov",
+            "dogleg",
+        )
+    )
+    return residual, scalar
 
 
 def _objective(problem: BenchmarkProblem) -> Callable:
@@ -135,16 +200,24 @@ def _solve(problem: BenchmarkProblem, x0: torch.Tensor, name: str, solver: Solve
     backend = importlib.import_module(f"piazzi.{solver.backend}")
     if solver.kind == "scalar":
         if solver.backend == "scipy":
+            bounds = None if problem.bounds is None else torch.stack(problem.bounds, dim=-1)
             return backend.minimize(
-                _objective(problem), x0, method=solver.method, bounds=problem.bounds, options={"maxiter": limit}
+                _objective(problem), x0, method=solver.method, bounds=bounds, options={"maxiter": limit}
             )
-        return backend.minimize(_objective(problem), x0, method=solver.method, max_iter=limit)
+        return backend.minimize(
+            _objective(problem), x0, method=solver.method, options={"max_iter": limit, **solver.options}
+        )
     if solver.backend == "scipy":
-        options = {"method": solver.method, "max_nfev": limit}
+        options = {"method": solver.method, "max_nfev": limit, **solver.options}
         if problem.bounds is not None:
             options["bounds"] = problem.bounds
         return backend.least_squares(problem.fun, x0, **options)
-    return backend.least_squares(problem.fun, x0, method=solver.method, max_iter=limit)
+    return backend.least_squares(problem.fun, x0, method=solver.method, max_iter=limit, **solver.options)
+
+
+def solve_nist(problem: BenchmarkProblem, start: int, name: str, solver: Solver, limit: int):
+    """Call the same solver dispatch as the CLI, leaving errors to the NIST regression harness."""
+    return _solve(problem, problem.starts[start].clone(), name, solver, limit)
 
 
 def _synchronise(device: torch.device) -> None:
@@ -154,10 +227,16 @@ def _synchronise(device: torch.device) -> None:
         torch.mps.synchronize()
 
 
-def run_case(problem: BenchmarkProblem, start: int, name: str, limit: int) -> dict[str, Any]:
+def run_case(
+    problem: BenchmarkProblem, start: int, name: str, limit: int, solver: Solver | None = None
+) -> dict[str, Any]:
     """Return one serialisable report row, including failures as data."""
-    solver = SOLVERS[name]
-    settings = {"method": solver.method, "backend": solver.backend, "budget": limit, **solver.options}
+    solver = SOLVERS[name] if solver is None else solver
+    options = {
+        key: str(value) if isinstance(value, float) and math.isinf(value) else value
+        for key, value in solver.options.items()
+    }
+    settings = {"method": solver.method, "backend": solver.backend, "budget": limit, **options}
     row: dict[str, Any] = {
         "problem": problem.name,
         "solver": name,
@@ -193,7 +272,7 @@ def run_case(problem: BenchmarkProblem, start: int, name: str, limit: int) -> di
     digits = None
     threshold = 4.0
     if finite and problem.name.startswith("nist.strd.") and problem.x_star is not None:
-        digits, threshold = problem.parameter_digits(result.x), 5.0
+        digits, threshold = problem.parameter_digits(result.x), NIST_SOLVED_DIGITS
     elif finite and problem.optimal_cost is not None:
         digits = problem.log_relative_error(loss)
     if digits is not None and not math.isfinite(digits):

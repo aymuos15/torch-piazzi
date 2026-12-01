@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import shutil
+from html import escape
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import quote
 
 import piazzi
 
@@ -55,6 +59,45 @@ def _copy_notebooks() -> None:
 
 
 _copy_notebooks()
+
+
+def _render_benchmark_reports(app, exception) -> None:
+    """Publish each archived report and an offline sample in the HTML build."""
+    if exception is not None or app.builder.format != "html":
+        return
+
+    from piazzi.benchmark._cli import main
+    from piazzi.benchmark._report import render_html
+
+    archive = DOCS / "benchmarks"
+    target = Path(app.outdir) / "benchmarks"
+    target.mkdir(parents=True, exist_ok=True)
+    links = []
+    for source in sorted(archive.glob("*/*.json")):
+        report = json.loads(source.read_text(encoding="utf-8"))
+        page = target / source.relative_to(archive).with_suffix(".html")
+        page.parent.mkdir(exist_ok=True)
+        page.write_text(render_html(report), encoding="utf-8")
+        url = quote(page.relative_to(target).as_posix())
+        label = escape(f"{source.parent.name} — {report['run']['runner']}")
+        links.append(f'<li><a href="{url}">{label}</a></li>')
+    with TemporaryDirectory(dir=app.outdir) as temp:
+        sample = Path(temp) / "smoke.json"
+        main(["run", "--smoke", "--runner", "documentation smoke", "--out", str(sample)])
+        main(["report", str(sample), "--html", str(target / "smoke.html")])
+    (target / "reports.html").write_text(
+        '<!doctype html><html lang="en"><meta charset="utf-8"><title>piazzi benchmark reports</title>'
+        '<h1>Benchmark reports</h1><ul><li><a href="smoke.html">Offline smoke sample</a></li>'
+        + "".join(links)
+        + '</ul><p><a href="../guide/benchmark.html">Benchmark guide</a></p></html>',
+        encoding="utf-8",
+    )
+
+
+def setup(app):
+    """Register the benchmark report renderer."""
+    app.connect("build-finished", _render_benchmark_reports)
+
 
 # -- API reference --------------------------------------------------------------------
 autodoc_member_order = "bysource"
