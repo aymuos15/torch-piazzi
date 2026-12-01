@@ -185,6 +185,35 @@ def test_iterates_stay_inside_the_box_and_the_counts_add_up(line_search):
     assert res.n_fun_grad >= res.n_iter
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=["float32", "float64"])
+def test_bounded_armijo_clips_the_trial_without_shortening_the_other_coordinate(dtype):
+    x0 = torch.zeros(2, dtype=dtype)
+    target = x0.new_tensor([3.0, 1.0])
+    trials, seen = [], []
+
+    def fun(x):
+        trials.append(x.detach().clone())
+        return 0.5 * (x - target).square().sum()
+
+    res = piazzi.lbfgs(
+        fun,
+        x0,
+        bounds=(None, x0.new_tensor([2.0, INF])),
+        line_search="armijo",
+        lr=1.5,
+        max_step=INF,
+        max_iter=2,
+        callback=seen.append,
+    )
+    # On the second trial, the first coordinate reaches its bound while the other can take the full step.
+    expected = x0.new_tensor([[0.0, 0.0], [0.75, 0.375], [2.0, 1.3125]])
+    torch.testing.assert_close(torch.stack(trials), expected)
+    assert torch.equal(torch.stack([info.x for info in seen]), torch.stack(trials[1:]))
+    assert [(info.accepted, info.n_fun_grad, info.n_fun) for info in seen] == [(True, 2, 0), (True, 3, 0)]
+    assert torch.equal(res.x, trials[-1])
+    assert res.message == "max_iter reached"
+
+
 def test_solution_on_a_bound_is_reached_exactly():
     res = piazzi.lbfgs(lambda x: ((x - 5.0) ** 2).sum(), t(0.5, 0.5), bounds=(0.0, 1.0))
     assert torch.equal(res.x, t(1.0, 1.0)) and res.converged
