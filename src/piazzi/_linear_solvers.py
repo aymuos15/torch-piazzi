@@ -20,6 +20,8 @@ import torch
 from ._sparse import Operator, diagonal, entries, is_sparse
 
 if TYPE_CHECKING:
+    from torchsparsegradutils.utils.linear_cg import CGInfo
+
     from ._local_quadratic_model import LocalQuadraticModel
 
 __all__ = ["LinearSolver", "cg_solver", "dense_solver", "lsmr_solver", "qr_solver", "schur_solver"]
@@ -144,7 +146,7 @@ def cg_solver(
             "or pass another linear_solver (for example piazzi.dense_solver)"
         ) from err
 
-    def solve(model, damping):
+    def solve(model, damping, report_iterations=None, tolerance=None):
         g = model.g
         precond: Callable | None
         if preconditioner == "jacobi":
@@ -169,18 +171,21 @@ def cg_solver(
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", "CG terminated", UserWarning)
             try:
-                # Without the optional outputs, linear_cg returns the solution alone.
-                return cast(
-                    torch.Tensor,
-                    linear_cg(
-                        matmul,
-                        -g,
-                        tolerance=tol,
-                        max_iter=max_iter,
-                        max_tridiag_iter=min(max_iter, 20),
-                        preconditioner=precond,
-                    ),
+                result = linear_cg(
+                    matmul,
+                    -g,
+                    tolerance=tol if tolerance is None else max(tol, tolerance),
+                    max_iter=max_iter,
+                    max_tridiag_iter=min(max_iter, 20),
+                    preconditioner=precond,
+                    return_info=report_iterations is not None,
                 )
+                if report_iterations is not None:
+                    # return_info=True with the default n_tridiag=0 gives (step, info).
+                    step, info = cast("tuple[torch.Tensor, CGInfo]", result)
+                    report_iterations(info.iterations)
+                    return step
+                return cast(torch.Tensor, result)
             except RuntimeError as err:
                 if "breakdown" not in str(err):
                     raise
@@ -190,6 +195,7 @@ def cg_solver(
     # What the model must give: products always, its diagonal for Jacobi, H itself for a callable preconditioner.
     needs = {"matvec", "diag"} if preconditioner == "jacobi" else {"matvec"} if preconditioner is None else {"H"}
     cast(Any, solve).requires = frozenset(needs)
+    cast(Any, solve)._solve_with_options = solve
     return solve
 
 
@@ -257,6 +263,9 @@ class _LSMRSolver:
         self.lsmr, self.atol, self.btol, self.conlim, self.max_iter = lsmr, atol, btol, conlim, max_iter
 
     def __call__(self, model: LocalQuadraticModel, damping: torch.Tensor) -> torch.Tensor:
+        return self._solve_with_options(model, damping)
+
+    def _solve_with_options(self, model, damping, report_iterations=None, tolerance=None):
         J, r = model.J, model.r
         assert J is not None and r is not None  # the model has the "J" capability: `requires` says so
         n = J.shape[1]
@@ -273,17 +282,19 @@ class _LSMRSolver:
             scale = damping.clamp(min=torch.finfo(damping.dtype).tiny).sqrt()
             damp = 1.0
             A, Armat = (lambda v: jv(v / scale)), (lambda u: jtu(u) / scale)
-        y, _ = self.lsmr(
+        y, iterations = self.lsmr(
             A,
             -r,
             Armat=Armat,
             n=n,
             damp=damp,
-            atol=self.atol,
-            btol=self.btol,
+            atol=self.atol if tolerance is None else max(self.atol, tolerance),
+            btol=self.btol if tolerance is None else max(self.btol, tolerance),
             conlim=self.conlim,
             maxiter=self.max_iter,
         )
+        if report_iterations is not None:
+            report_iterations(iterations)
         return y if scale is None else y / scale
 
 
@@ -519,6 +530,9 @@ class _IterativeSchurSolver:
         return blocks
 
     def __call__(self, model: LocalQuadraticModel, damping: torch.Tensor) -> torch.Tensor:
+        return self._solve_with_options(model, damping)
+
+    def _solve_with_options(self, model, damping, report_iterations=None, tolerance=None):
         U, W, Wt, V0, (pair_values, pair_block, pair_row) = self._blocks(model)
         n_r, n_p, b = U.shape[0], V0.shape[0], self.block_size
         g_c, g_p = model.g[:n_r], model.g[n_r:]
@@ -558,17 +572,20 @@ class _IterativeSchurSolver:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", "CG terminated", UserWarning)
             try:
-                d_c = cast(
-                    torch.Tensor,
-                    self.linear_cg(
-                        S,
-                        rhs,
-                        tolerance=self.tol,
-                        max_iter=self.max_iter,
-                        max_tridiag_iter=min(self.max_iter, 20),
-                        preconditioner=precond,
-                    ),
+                result = self.linear_cg(
+                    S,
+                    rhs,
+                    tolerance=self.tol if tolerance is None else max(self.tol, tolerance),
+                    max_iter=self.max_iter,
+                    max_tridiag_iter=min(self.max_iter, 20),
+                    preconditioner=precond,
+                    return_info=report_iterations is not None,
                 )
+                if report_iterations is not None:
+                    d_c, info = result
+                    report_iterations(info.iterations)
+                else:
+                    d_c = cast(torch.Tensor, result)
             except RuntimeError as err:
                 if "breakdown" not in str(err):
                     raise

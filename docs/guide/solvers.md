@@ -97,6 +97,18 @@ Steps of Gauss-Newton and Levenberg-Marquardt are capped so that no coordinate m
 
 ## Results and stopping
 
+For CG, iterative Schur and LSMR, `n_linear_iter` in the callback and result
+counts reported linear iterations, including work from rejected trials and
+convergence checks. It is separate from `n_system`: many linear iterations
+can reuse one system evaluation. Direct solvers and custom solvers without
+linear iteration statistics do not add to the count.
+
+With one of these iterative linear solvers, `inexact_linear=True` lets
+Gauss-Newton and Levenberg-Marquardt use looser tolerances far from the
+solution. The tolerance tightens as the gradient goes down. Tests of the
+distance to the minimiser use an undamped solve at the original tolerance
+and verify its normal-equation residual.
+
 Every solver returns an {class}`~piazzi.OptimizeResult` with `x`, `fun`, `aux`, evaluation counts, `converged` and `message`. `converged` means a minimiser was reached to working precision or a user-specified tolerance was met: the step fell below `step_tol`, the gradient is zero or below `gtol`, or another enabled tolerance was met. The step judged against `step_tol` is one that estimates the distance to the minimiser (the full Gauss-Newton or L-BFGS step, Levenberg-Marquardt's undamped Gauss-Newton step, or the dog-leg method's Gauss-Newton step), so heavy damping (a large `tau`) or a long backtracking line search cannot end a run early, and a step too small to change `x` at all is never accepted. HZCG instead uses the gradient criterion described above. In float32, Gauss-Newton, Levenberg-Marquardt, dog-leg and L-BFGS also recognise a minimiser once the predicted decrease falls below the rounding noise of the loss (for dog-leg, of a trial step below `step_tol`, which also ends runs whose Gauss-Newton step is no distance estimate because `H` is singular at the minimiser), or once a Newton-like step no longer moves `x` beyond a few units in the last place of each entry (message `step below the resolution of x`). The second rule catches minimisers near a zero residual, where the loss's rounding noise is absolute rather than relative to the loss.
 
 Three optional tolerances add stopping rules to {func}`~piazzi.gauss_newton` (and so {func}`~piazzi.least_squares`), {func}`~piazzi.dogleg`, {func}`~piazzi.lbfgs`, {func}`~piazzi.bfgs` and {func}`~piazzi.hzcg` (and so {func}`~piazzi.minimize`). The table shows the messages for these stopping rules:
