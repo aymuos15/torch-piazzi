@@ -64,6 +64,7 @@ notebooks = [
 ]
 docs = [
     "furo>=2024.8.6",
+    "matplotlib>=3.8.4",
     "myst-nb>=1.1",
     "myst-parser>=3",
     "pytorch-minimize>=0.1.0",
@@ -126,4 +127,8 @@ convention = "google"
 [tool.pyright]
 # Type-check the library loosely (not strict mode, not the tests): see AGENTS.md.
 include = ["src"]
+# The notebook helpers need matplotlib and IPython, which only the notebooks and docs groups install: leaving them
+# out of the dev group keeps the CI jobs that use it (including the lowest-versions one, where an old matplotlib
+# warns at import) free of them.
+exclude = ["src/piazzi/benchmark/notebook.py"]
 typeCheckingMode = "standard"

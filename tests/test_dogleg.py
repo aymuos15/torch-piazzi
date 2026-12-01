@@ -8,8 +8,6 @@ from problems import fun_rosenbrock
 
 import piazzi
 
-F64 = torch.float64
-
 
 def exp_problem(dtype):
     t = torch.linspace(0, 4, 40, dtype=dtype)
@@ -21,14 +19,18 @@ def exp_problem(dtype):
 @pytest.mark.parametrize("damping", ["identity", "marquardt"])
 def test_rosenbrock_converges(dogleg_type, damping):
     res = piazzi.least_squares(
-        fun_rosenbrock, torch.tensor([-1.2, 1.0], dtype=F64), method="dogleg", dogleg_type=dogleg_type, damping=damping
+        fun_rosenbrock,
+        torch.tensor([-1.2, 1.0], dtype=torch.float64),
+        method="dogleg",
+        dogleg_type=dogleg_type,
+        damping=damping,
     )
     assert res.converged, res.message
-    assert torch.allclose(res.x, torch.ones(2, dtype=F64), atol=1e-6)
+    assert torch.allclose(res.x, torch.ones(2, dtype=torch.float64), atol=1e-6)
 
 
 def test_counts_match_the_callback():
-    fun, x0 = exp_problem(F64)
+    fun, x0 = exp_problem(torch.float64)
     infos = []
     res = piazzi.least_squares(fun, x0, method="dogleg", callback=infos.append, initial_radius=0.1)
     assert res.converged, res.message
@@ -39,7 +41,7 @@ def run_counts(first_trial):
     infos = []
     res = piazzi.least_squares(
         fun_rosenbrock,
-        torch.tensor([-3.0, 2.0], dtype=F64),
+        torch.tensor([-3.0, 2.0], dtype=torch.float64),
         method="dogleg",
         initial_radius=1e4,
         first_trial=first_trial,
@@ -80,7 +82,7 @@ def test_a_rejected_trial_costs_no_linear_solve():
     infos = []
     res = piazzi.least_squares(
         fun_rosenbrock,
-        torch.tensor([-3.0, 2.0], dtype=F64),
+        torch.tensor([-3.0, 2.0], dtype=torch.float64),
         method="dogleg",
         linear_solver=counting,
         callback=infos.append,
@@ -100,21 +102,21 @@ def test_never_steps_uphill_with_an_indefinite_curvature():
         loss = (x**4 / 16 - x**2 / 2).sum()
         return loss, x**3 / 4 - x, torch.diag(0.75 * x**2 - 1.0)
 
-    x0 = torch.tensor([0.1, -0.2], dtype=F64)
+    x0 = torch.tensor([0.1, -0.2], dtype=torch.float64)
     steps = []
     res = piazzi.dogleg(system, x0, callback=steps.append, initial_radius=0.5)
     accepted = [i for i in steps if i.accepted]
     assert accepted
     assert all(i.fun <= i.fun_start for i in accepted)  # no accepted step goes uphill
     assert res.fun < system(x0)[0]
-    assert torch.allclose(res.x.abs(), torch.full((2,), 2.0, dtype=F64), atol=1e-3), res
+    assert torch.allclose(res.x.abs(), torch.full((2,), 2.0, dtype=torch.float64), atol=1e-3), res
 
 
 def test_zero_gradient_and_non_finite_start():
     system = piazzi.residual_model(lambda x: x * 0.0 + 1.0)
-    res = piazzi.dogleg(system, torch.zeros(2, dtype=F64))
+    res = piazzi.dogleg(system, torch.zeros(2, dtype=torch.float64))
     assert res.converged and res.message == "gradient is zero"
-    res = piazzi.least_squares(lambda x: x * math.nan, torch.ones(2, dtype=F64), method="dogleg")
+    res = piazzi.least_squares(lambda x: x * math.nan, torch.ones(2, dtype=torch.float64), method="dogleg")
     assert not res.converged and "not finite" in res.message
 
 
@@ -128,7 +130,7 @@ def test_float32_reports_convergence(dogleg_type):
 
 
 def test_objective_scale_does_not_matter():
-    fun, x0 = exp_problem(F64)
+    fun, x0 = exp_problem(torch.float64)
     ref = piazzi.least_squares(fun, x0, method="dogleg")
     scaled = piazzi.least_squares(lambda th: 1e-5 * fun(th), x0, method="dogleg")
     assert scaled.converged, scaled.message
@@ -137,7 +139,7 @@ def test_objective_scale_does_not_matter():
 
 def test_bad_arguments():
     system = piazzi.residual_model(lambda x: x)
-    x0 = torch.ones(1, dtype=F64)
+    x0 = torch.ones(1, dtype=torch.float64)
     with pytest.raises(ValueError, match="dogleg_type"):
         piazzi.dogleg(system, x0, dogleg_type="exact")
     with pytest.raises(ValueError, match="damping"):
@@ -156,7 +158,7 @@ def test_singular_minimiser_ends_converged(dogleg_type):
     """
     res = piazzi.least_squares(
         lambda x: x**2 + 5.0,
-        torch.tensor([2.0], dtype=F64),
+        torch.tensor([2.0], dtype=torch.float64),
         method="dogleg",
         dogleg_type=dogleg_type,
         step_tol=1e-8,

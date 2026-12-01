@@ -2544,6 +2544,7 @@ dev = [
 ]
 docs = [
     { name = "furo" },
+    { name = "matplotlib" },
     { name = "myst-nb" },
     { name = "myst-parser" },
     { name = "pypose" },
@@ -2594,6 +2595,7 @@ dev = [
 ]
 docs = [
     { name = "furo", specifier = ">=2024.8.6" },
+    { name = "matplotlib", specifier = ">=3.8.4" },
     { name = "myst-nb", specifier = ">=1.1" },
     { name = "myst-parser", specifier = ">=3" },
     { name = "pypose", specifier = ">=0.9" },

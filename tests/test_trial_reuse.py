@@ -12,12 +12,11 @@ import torch
 
 import piazzi
 
-F64 = torch.float64
 METHODS = ["lm", "gn", "dogleg", "trf"]
 
 
 def exp_problem():
-    t = torch.linspace(0, 4, 30, dtype=F64)
+    t = torch.linspace(0, 4, 30, dtype=torch.float64)
     y = 2.5 * torch.exp(-1.3 * t) + 0.01 * torch.sin(7 * t)
     return lambda th: th[0] * torch.exp(-th[1] * t) - y
 
@@ -38,7 +37,7 @@ class Counting:
         return self.base(x)
 
 
-X0 = torch.tensor([0.2, 3.0], dtype=F64)
+X0 = torch.tensor([0.2, 3.0], dtype=torch.float64)
 
 
 @pytest.mark.parametrize("method", METHODS)

@@ -9,13 +9,12 @@ from piazzi._local_quadratic_model import LocalQuadraticModel
 # What every model with a stored H gives a linear solver.
 BASIC = frozenset({"H", "matvec", "diag"})
 
-F64 = torch.float64
 METHODS = ["lm", "gn", "dogleg", "trf"]
 CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse (CSR|CSC|BSR|BSC) tensor support is in beta:UserWarning")
 
 
 def exp_problem():
-    t = torch.linspace(0, 4, 30, dtype=F64)
+    t = torch.linspace(0, 4, 30, dtype=torch.float64)
     y = 2.5 * torch.exp(-1.3 * t) + 0.01 * torch.sin(7 * t)
 
     def fun(th):
@@ -25,7 +24,7 @@ def exp_problem():
         e = torch.exp(-th[1] * t)
         return torch.stack([e, -th[0] * t * e], dim=1)
 
-    return fun, jac, torch.tensor([1.0, 0.5], dtype=F64)
+    return fun, jac, torch.tensor([1.0, 0.5], dtype=torch.float64)
 
 
 def cost_of(fun):
@@ -54,22 +53,22 @@ def test_a_residual_model_system_gives_the_same_run_as_least_squares(method):
 def test_a_hand_assembled_system_runs_with_every_method(method):
     """The use case: a fused kernel that gives J^T r and J^T J, here from a linear problem."""
     gen = torch.Generator().manual_seed(0)
-    A = torch.randn(40, 5, generator=gen, dtype=F64)
-    b = torch.randn(40, generator=gen, dtype=F64)
+    A = torch.randn(40, 5, generator=gen, dtype=torch.float64)
+    b = torch.randn(40, generator=gen, dtype=torch.float64)
 
     def system(x):
         r = A @ x - b
         return 0.5 * r @ r, A.T @ r, A.T @ A
 
     exact = torch.linalg.lstsq(A, b[:, None]).solution[:, 0]
-    res = piazzi.least_squares_system(system, torch.zeros(5, dtype=F64), method=method, step_tol=1e-12)
+    res = piazzi.least_squares_system(system, torch.zeros(5, dtype=torch.float64), method=method, step_tol=1e-12)
     torch.testing.assert_close(res.x, exact, rtol=1e-6, atol=1e-8)
 
 
 def test_without_value_fun_every_trial_costs_a_system_evaluation():
     fun, _, _ = exp_problem()
     x0 = torch.tensor(
-        [0.2, 3.0], dtype=F64
+        [0.2, 3.0], dtype=torch.float64
     )  # with an unlimited step, Levenberg-Marquardt rejects some trials from here
     calls = []
     base = piazzi.residual_model(fun)
@@ -130,12 +129,12 @@ def test_trf_with_bounds_on_a_system():
 @pytest.mark.parametrize("x_scale", [3.0, [10.0, 0.1]])
 def test_x_scale_on_a_system_follows_the_same_path_as_least_squares(method, x_scale):
     fun, _, x0 = exp_problem()
-    expected = piazzi.least_squares(fun, x0, method=method, x_scale=torch.tensor(x_scale, dtype=F64))
+    expected = piazzi.least_squares(fun, x0, method=method, x_scale=torch.tensor(x_scale, dtype=torch.float64))
     res = piazzi.least_squares_system(
         piazzi.residual_model(fun),
         x0,
         method=method,
-        x_scale=torch.tensor(x_scale, dtype=F64),
+        x_scale=torch.tensor(x_scale, dtype=torch.float64),
         value_fun=cost_of(fun),
     )
     torch.testing.assert_close(res.x, expected.x, rtol=1e-9, atol=1e-12)
@@ -153,19 +152,21 @@ def test_x_scale_changes_the_path_of_a_system_and_not_the_solution():
 
 def test_x_scale_on_a_system_with_a_manifold():
     gen = torch.Generator().manual_seed(3)
-    pts = torch.randn(30, 3, generator=gen, dtype=F64)
-    true = piazzi.SE3().plus(torch.eye(4, dtype=F64), torch.tensor([0.1, -0.2, 0.05, 0.02, 0.03, -0.01], dtype=F64))
+    pts = torch.randn(30, 3, generator=gen, dtype=torch.float64)
+    true = piazzi.SE3().plus(
+        torch.eye(4, dtype=torch.float64), torch.tensor([0.1, -0.2, 0.05, 0.02, 0.03, -0.01], dtype=torch.float64)
+    )
     target = pts @ true[:3, :3].T + true[:3, 3]
 
     def residuals(T):
         return (pts @ T[:3, :3].T + T[:3, 3] - target).reshape(-1)
 
-    scale = torch.tensor([1.0, 1.0, 1.0, 0.1, 0.1, 0.1], dtype=F64)
+    scale = torch.tensor([1.0, 1.0, 1.0, 0.1, 0.1, 0.1], dtype=torch.float64)
     manifold = piazzi.SE3()
-    expected = piazzi.least_squares(residuals, torch.eye(4, dtype=F64), manifold=manifold, x_scale=scale)
+    expected = piazzi.least_squares(residuals, torch.eye(4, dtype=torch.float64), manifold=manifold, x_scale=scale)
     res = piazzi.least_squares_system(
         piazzi.residual_model(residuals, manifold=manifold),
-        torch.eye(4, dtype=F64),
+        torch.eye(4, dtype=torch.float64),
         manifold=manifold,
         x_scale=scale,
         value_fun=cost_of(residuals),
@@ -239,8 +240,8 @@ def test_jac_with_x_scale_and_with_a_sparse_jacobian():
 
 def test_jac_with_has_aux_and_a_manifold():
     gen = torch.Generator().manual_seed(4)
-    pts = torch.randn(25, 3, generator=gen, dtype=F64)
-    target = pts + torch.tensor([0.3, -0.1, 0.2], dtype=F64)
+    pts = torch.randn(25, 3, generator=gen, dtype=torch.float64)
+    target = pts + torch.tensor([0.3, -0.1, 0.2], dtype=torch.float64)
     manifold = piazzi.SE3()
 
     def residuals(T):
@@ -248,10 +249,10 @@ def test_jac_with_has_aux_and_a_manifold():
         return r, {"mean": r.mean()}
 
     def jac(T):  # the Jacobian in the tangent coordinates, here by autodiff for the check
-        delta = torch.zeros(6, dtype=F64)
+        delta = torch.zeros(6, dtype=torch.float64)
         return torch.func.jacfwd(lambda d: residuals(manifold.plus(T, d))[0])(delta)
 
-    x0 = torch.eye(4, dtype=F64)
+    x0 = torch.eye(4, dtype=torch.float64)
     expected = piazzi.least_squares(residuals, x0, manifold=manifold, has_aux=True)
     res = piazzi.least_squares(residuals, x0, manifold=manifold, has_aux=True, jac=jac)
     torch.testing.assert_close(res.x, expected.x, rtol=1e-8, atol=1e-10)
@@ -268,7 +269,7 @@ def test_jac_of_the_wrong_shape_is_refused():
 
 
 def test_robust_weights_of_the_linear_loss_change_nothing():
-    r = torch.tensor([0.5, -2.0, 3.0], dtype=F64)
+    r = torch.tensor([0.5, -2.0, 3.0], dtype=torch.float64)
     cost, r_w, scale = piazzi.robust_weights(r)
     assert cost.item() == pytest.approx(0.5 * (0.25 + 4 + 9))
     assert torch.equal(r_w, r) and torch.equal(scale, torch.ones_like(r))
@@ -278,9 +279,9 @@ def test_robust_weights_of_the_linear_loss_change_nothing():
 @pytest.mark.parametrize("loss", ["huber", "soft_l1", "cauchy", "arctan", lambda z: torch.log1p(z)])
 def test_robust_weights_give_the_gradient_and_curvature_of_the_builder(loss, curvature):
     gen = torch.Generator().manual_seed(1)
-    J = torch.randn(20, 3, generator=gen, dtype=F64)
-    b = torch.randn(20, generator=gen, dtype=F64) * 2
-    x = torch.randn(3, generator=gen, dtype=F64)
+    J = torch.randn(20, 3, generator=gen, dtype=torch.float64)
+    b = torch.randn(20, generator=gen, dtype=torch.float64) * 2
+    x = torch.randn(3, generator=gen, dtype=torch.float64)
     expected = piazzi.residual_model(lambda x: J @ x - b, loss=loss, f_scale=0.7, curvature=curvature)(x)
     cost, r_w, scale = piazzi.robust_weights(J @ x - b, loss=loss, f_scale=0.7, curvature=curvature)
     model = LocalQuadraticModel.from_jacobian(cost, r_w, scale[:, None] * J)
@@ -306,9 +307,9 @@ def redescending(z):
 
 def linear_problem():
     gen = torch.Generator().manual_seed(1)
-    J = torch.randn(20, 3, generator=gen, dtype=F64)
-    b = torch.randn(20, generator=gen, dtype=F64) * 2
-    x = torch.randn(3, generator=gen, dtype=F64)
+    J = torch.randn(20, 3, generator=gen, dtype=torch.float64)
+    b = torch.randn(20, generator=gen, dtype=torch.float64) * 2
+    x = torch.randn(3, generator=gen, dtype=torch.float64)
     return J, b, x
 
 

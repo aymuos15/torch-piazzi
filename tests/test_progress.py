@@ -5,6 +5,7 @@ import math
 
 import pytest
 import torch
+from problems import fun_rosenbrock
 
 import piazzi
 
@@ -46,19 +47,15 @@ def test_rows_match_the_iterations():
         assert [int(v) for v in row[4:]] == [info.n_fun_grad, info.n_fun, info.n_system]
 
 
-def rosenbrock(x):
-    return torch.stack([10 * (x[1] - x[0] ** 2), 1 - x[0]])
-
-
 def test_every_and_rejected_steps():
     # On the Rosenbrock residuals from the classic start, Levenberg-Marquardt rejects some steps.
     x0 = torch.tensor([-1.2, 1.0], dtype=D)
     out = io.StringIO()
-    piazzi.least_squares(rosenbrock, x0, callback=piazzi.print_progress(file=out))
+    piazzi.least_squares(fun_rosenbrock, x0, callback=piazzi.print_progress(file=out))
     _, body = rows(out.getvalue())
     assert {r[3] for r in body} == {"accepted", "rejected"}
     out = io.StringIO()
-    piazzi.least_squares(rosenbrock, x0, callback=piazzi.print_progress(every=3, file=out))
+    piazzi.least_squares(fun_rosenbrock, x0, callback=piazzi.print_progress(every=3, file=out))
     _, every3 = rows(out.getvalue())
     assert [int(r[0]) for r in every3] == [int(r[0]) for r in body if int(r[0]) % 3 == 0]
 
@@ -159,7 +156,7 @@ def test_verbose_prints_the_same_table_as_print_progress(solver, capsys):
 def test_verbose_every_k_and_with_a_callback(capsys):
     """An integer verbose prints every k-th iteration; the user's callback still runs and can stop the run."""
     x0 = torch.tensor([-1.2, 1.0], dtype=D)
-    piazzi.least_squares(lambda x: torch.stack([10 * (x[1] - x[0] ** 2), 1 - x[0]]), x0, verbose=3)
+    piazzi.least_squares(fun_rosenbrock, x0, verbose=3)
     _, body = rows(capsys.readouterr().out)
     assert len(body) > 1 and all(int(r[0]) % 3 == 0 for r in body)
 

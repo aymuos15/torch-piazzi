@@ -13,7 +13,6 @@ from piazzi._sparse import column_sq_norms, diagonal, entries
 # What every model with a stored H gives a linear solver.
 BASIC = frozenset({"H", "matvec", "diag"})
 
-F64 = torch.float64
 CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse (CSR|CSC|BSR|BSC) tensor support is in beta:UserWarning")
 NEEDS_LSMR = pytest.mark.skipif(
     importlib.util.find_spec("torchsparsegradutils") is None, reason='lsmr_solver needs the "sparse" extra'
@@ -23,9 +22,9 @@ LAYOUTS = ["dense", "coo", "csr", "csc"]
 
 def random_problem(m, n, density=0.3, seed=0):
     gen = torch.Generator().manual_seed(seed)
-    J = torch.randn(m, n, generator=gen, dtype=F64) * (torch.rand(m, n, generator=gen) < density)
-    J += torch.eye(m, n, dtype=F64)  # full column rank
-    return J, torch.randn(m, generator=gen, dtype=F64)
+    J = torch.randn(m, n, generator=gen, dtype=torch.float64) * (torch.rand(m, n, generator=gen) < density)
+    J += torch.eye(m, n, dtype=torch.float64)  # full column rank
+    return J, torch.randn(m, generator=gen, dtype=torch.float64)
 
 
 def as_layout(J, layout):
@@ -46,7 +45,7 @@ def model_of(J, r):
 def test_a_jacobian_model_of_any_layout_matches_the_dense_one(layout):
     J, r = random_problem(40, 6)
     model = model_of(as_layout(J, layout), r)
-    v = torch.arange(6, dtype=F64)
+    v = torch.arange(6, dtype=torch.float64)
     assert torch.allclose(model.g, J.T @ r)
     assert torch.allclose(model.diag(), (J.T @ J).diagonal())
     assert torch.allclose(model.matvec(v), J.T @ J @ v)
@@ -67,9 +66,11 @@ def test_a_sparse_jacobian_model_survives_the_move_to_the_solve_dtype(layout):
 
 def test_column_norms_square_the_sum_of_duplicates_not_the_squares():
     indices = torch.tensor([[0, 0, 1], [0, 0, 1]])  # (0, 0) is stored twice: 1 + 2
-    J = torch.sparse_coo_tensor(indices, torch.tensor([1.0, 2.0, 5.0], dtype=F64), (2, 2), check_invariants=True)
+    J = torch.sparse_coo_tensor(
+        indices, torch.tensor([1.0, 2.0, 5.0], dtype=torch.float64), (2, 2), check_invariants=True
+    )
     assert not J.is_coalesced()
-    torch.testing.assert_close(column_sq_norms(J), torch.tensor([9.0, 25.0], dtype=F64))
+    torch.testing.assert_close(column_sq_norms(J), torch.tensor([9.0, 25.0], dtype=torch.float64))
 
 
 @CSR_BETA
@@ -90,7 +91,9 @@ def test_entries_cast_int32_indices_to_int64():
 def test_lsmr_solver_matches_the_normal_equations(layout, uniform):
     J, r = random_problem(60, 8)
     model = model_of(as_layout(J, layout), r)
-    damping = torch.full((8,), 0.3, dtype=F64) if uniform else torch.linspace(0.05, 2.0, 8, dtype=F64)
+    damping = (
+        torch.full((8,), 0.3, dtype=torch.float64) if uniform else torch.linspace(0.05, 2.0, 8, dtype=torch.float64)
+    )
     expected = torch.linalg.solve(J.T @ J + torch.diag(damping), -J.T @ r)
     solver = piazzi.lsmr_solver(atol=1e-14, btol=1e-14, max_iter=200)
     d = model._solve(damping, solver)
@@ -102,7 +105,7 @@ def test_lsmr_solver_matches_the_normal_equations(layout, uniform):
 def test_lsmr_solver_with_a_wide_jacobian():
     J, r = random_problem(4, 9)
     model = model_of(J, r)
-    damping = torch.full((9,), 0.5, dtype=F64)
+    damping = torch.full((9,), 0.5, dtype=torch.float64)
     expected = torch.linalg.solve(J.T @ J + torch.diag(damping), -J.T @ r)
     d = model._solve(damping, piazzi.lsmr_solver(atol=1e-14, btol=1e-14, max_iter=100))
     torch.testing.assert_close(d, expected, rtol=1e-8, atol=1e-10)
@@ -116,9 +119,9 @@ def test_lsmr_needs_the_jacobian():
 
 
 def exp_problem():
-    t = torch.linspace(0, 4, 30, dtype=F64)
+    t = torch.linspace(0, 4, 30, dtype=torch.float64)
     y = 2.5 * torch.exp(-1.3 * t) + 0.01 * torch.sin(7 * t)
-    return (lambda th: th[0] * torch.exp(-th[1] * t) - y), torch.tensor([1.0, 0.5], dtype=F64)
+    return (lambda th: th[0] * torch.exp(-th[1] * t) - y), torch.tensor([1.0, 0.5], dtype=torch.float64)
 
 
 @NEEDS_LSMR
@@ -146,7 +149,7 @@ def test_a_sparse_jacobian_system_with_lsmr_matches_the_normal_equations(layout,
         r = J @ x - b
         return LocalQuadraticModel.from_jacobian(0.5 * torch.dot(r, r), r, Js)
 
-    x0 = torch.zeros(10, dtype=F64)
+    x0 = torch.zeros(10, dtype=torch.float64)
     exact = torch.linalg.lstsq(J, b[:, None]).solution[:, 0]
     options = {"method": method, "step_tol": 1e-10, "max_iter": 50}
     via_lsmr = piazzi.gauss_newton(system, x0, linear_solver="lsmr", **options)
@@ -158,15 +161,15 @@ def test_a_sparse_jacobian_system_with_lsmr_matches_the_normal_equations(layout,
 @NEEDS_LSMR
 def test_lsmr_is_better_conditioned_than_the_normal_equations():
     """On the ill-conditioned Vandermonde fit (cond(J) about 1e8), LSMR ends closer to the solution."""
-    t = torch.linspace(0, 1, 40, dtype=F64)
+    t = torch.linspace(0, 1, 40, dtype=torch.float64)
     V = torch.stack([t**k for k in range(12)], dim=1)
-    y = V @ torch.ones(12, dtype=F64)
+    y = V @ torch.ones(12, dtype=torch.float64)
     exact = torch.linalg.lstsq(V, y[:, None], driver="gelsd").solution[:, 0]
 
     def fun(c):
         return V @ c - y
 
-    x0 = torch.zeros(12, dtype=F64)
+    x0 = torch.zeros(12, dtype=torch.float64)
     kwargs = {"method": "gn", "gn_ridge": 1e-14, "step_tol": 1e-14, "max_iter": 100}
     dense = piazzi.least_squares(fun, x0, **kwargs)
     lsmr = piazzi.least_squares(

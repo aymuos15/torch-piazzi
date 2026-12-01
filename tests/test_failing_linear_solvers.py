@@ -12,7 +12,6 @@ import torch
 
 import piazzi
 
-F64 = torch.float64
 METHODS = ["lm", "gn", "dogleg", "trf"]
 NEEDS_LSMR = pytest.mark.skipif(
     importlib.util.find_spec("torchsparsegradutils") is None, reason='lsmr_solver needs the "sparse" extra'
@@ -20,9 +19,9 @@ NEEDS_LSMR = pytest.mark.skipif(
 
 
 def exp_problem():
-    t = torch.linspace(0, 4, 30, dtype=F64)
+    t = torch.linspace(0, 4, 30, dtype=torch.float64)
     y = 2.5 * torch.exp(-1.3 * t) + 0.01 * torch.sin(7 * t)
-    return (lambda th: th[0] * torch.exp(-th[1] * t) - y), torch.tensor([1.0, 0.5], dtype=F64)
+    return (lambda th: th[0] * torch.exp(-th[1] * t) - y), torch.tensor([1.0, 0.5], dtype=torch.float64)
 
 
 def failing(kind):
@@ -80,13 +79,13 @@ def test_levenberg_marquardt_gives_up_on_a_solver_that_always_fails(kind):
 
 
 def rank_deficient_problem():
-    t = torch.linspace(0, 4, 30, dtype=F64)
+    t = torch.linspace(0, 4, 30, dtype=torch.float64)
     y = 2.5 * torch.exp(-1.3 * t)
 
     def fun(th):  # th[2] is not used (a zero column) and th[3] duplicates th[0]
         return (th[0] + th[3]) * torch.exp(-th[1] * t) - y
 
-    return fun, torch.tensor([1.0, 0.5, 3.0, 0.5], dtype=F64)
+    return fun, torch.tensor([1.0, 0.5, 3.0, 0.5], dtype=torch.float64)
 
 
 @pytest.mark.parametrize("method", ["lm", "gn"])

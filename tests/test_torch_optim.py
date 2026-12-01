@@ -4,7 +4,7 @@ import math
 
 import pytest
 import torch
-from problems import F64, SCALAR_PROBLEMS, rosen
+from problems import SCALAR_PROBLEMS, rosen
 
 import piazzi
 
@@ -32,7 +32,11 @@ def upstream_lbfgs(fun, x0, **options):
 
 @pytest.mark.parametrize(
     "x0",
-    [torch.tensor([-1.2, 1.0], dtype=F64), torch.tensor([1.0, 8.0], dtype=F64), torch.zeros(10, dtype=F64)],
+    [
+        torch.tensor([-1.2, 1.0], dtype=torch.float64),
+        torch.tensor([1.0, 8.0], dtype=torch.float64),
+        torch.zeros(10, dtype=torch.float64),
+    ],
     ids=["rosen_2d", "rosen_2d_far", "rosen_10d"],
 )
 @pytest.mark.parametrize(
@@ -72,7 +76,9 @@ def test_evaluations_are_counted_and_memoised():
         calls += 1
         return rosen(x)
 
-    res = piazzi.minimize(fun, torch.tensor([-1.2, 1.0], dtype=F64), method=torch.optim.LBFGS, options=STRONG_WOLFE)
+    res = piazzi.minimize(
+        fun, torch.tensor([-1.2, 1.0], dtype=torch.float64), method=torch.optim.LBFGS, options=STRONG_WOLFE
+    )
     assert res.n_fun_grad == calls and res.n_fun == 0
     # One evaluation per iteration at the very least, and no re-evaluation of accepted points.
     assert res.n_iter < calls < res.n_iter + 20
@@ -80,14 +86,14 @@ def test_evaluations_are_counted_and_memoised():
 
 def test_max_eval_is_a_budget_for_the_whole_run():
     res = piazzi.minimize(
-        rosen, torch.zeros(10, dtype=F64), method=torch.optim.LBFGS, options={"max_eval": 30, **STRONG_WOLFE}
+        rosen, torch.zeros(10, dtype=torch.float64), method=torch.optim.LBFGS, options={"max_eval": 30, **STRONG_WOLFE}
     )
     assert res.message == "max_eval reached" and not res.converged
     assert 30 <= res.n_fun_grad < 30 + 25  # the last line search may overrun, as upstream
 
 
 def test_gradient_below_tolerance_at_x0():
-    res = piazzi.minimize(rosen, torch.ones(4, dtype=F64), method=torch.optim.LBFGS, options=STRONG_WOLFE)
+    res = piazzi.minimize(rosen, torch.ones(4, dtype=torch.float64), method=torch.optim.LBFGS, options=STRONG_WOLFE)
     assert res.converged and res.n_iter == 0 and res.n_fun_grad == 1
 
 
@@ -96,7 +102,7 @@ def test_gradient_below_tolerance_at_x0():
     [(torch.optim.Adam, {"lr": 0.1}), (torch.optim.SGD, {"lr": 0.1, "momentum": 0.5}), (torch.optim.Rprop, {})],
 )
 def test_first_order_optimizers(optimizer, options):
-    target = torch.tensor([[1.0, -2.0], [0.5, 3.0]], dtype=F64)
+    target = torch.tensor([[1.0, -2.0], [0.5, 3.0]], dtype=torch.float64)
     seen = []
 
     def fun(x):
@@ -104,7 +110,7 @@ def test_first_order_optimizers(optimizer, options):
 
     res = piazzi.minimize(
         fun,
-        torch.zeros(2, 2, dtype=F64),
+        torch.zeros(2, 2, dtype=torch.float64),
         method=optimizer,
         callback=lambda info: seen.append(info.x),
         options={"max_iter": 500, **options},
@@ -145,7 +151,10 @@ def test_aux_float32_and_stop_by_callback(optimizer):
 
 def test_step_tol():
     res = piazzi.minimize(
-        lambda x: (x**2).sum(), torch.ones(3, dtype=F64), method=torch.optim.SGD, options={"lr": 0.1, "step_tol": 1e-3}
+        lambda x: (x**2).sum(),
+        torch.ones(3, dtype=torch.float64),
+        method=torch.optim.SGD,
+        options={"lr": 0.1, "step_tol": 1e-3},
     )
     assert res.converged and res.message == "step below step_tol"
 
@@ -154,14 +163,17 @@ def test_step_tol_at_the_turn_of_an_oscillation_is_not_convergence():
     # Adam overshoots and turns round with a tiny step at a point 70 times worse than one it evaluated:
     # a step below step_tol there is no minimiser, and the result (the best point) must not claim one.
     res = piazzi.minimize(
-        lambda x: (x**2).sum(), torch.ones(3, dtype=F64), method=torch.optim.Adam, options={"lr": 0.1, "step_tol": 1e-3}
+        lambda x: (x**2).sum(),
+        torch.ones(3, dtype=torch.float64),
+        method=torch.optim.Adam,
+        options={"lr": 0.1, "step_tol": 1e-3},
     )
     assert not res.converged and res.message.startswith("step below step_tol")
     assert res.fun.item() < 1e-3
 
 
 def test_non_finite_values():
-    res = piazzi.minimize(lambda x: x.sum() * math.nan, torch.ones(2, dtype=F64), method=torch.optim.Adam)
+    res = piazzi.minimize(lambda x: x.sum() * math.nan, torch.ones(2, dtype=torch.float64), method=torch.optim.Adam)
     assert not res.converged and res.n_iter == 0 and res.message == "objective is not finite at x0"
 
     def fun(x):  # NaN beyond x = 1, minimiser at x = 3
@@ -169,25 +181,25 @@ def test_non_finite_values():
 
     seen = []
     res = piazzi.minimize(
-        fun, torch.zeros(1, dtype=F64), method=torch.optim.SGD, callback=seen.append, options={"lr": 0.5}
+        fun, torch.zeros(1, dtype=torch.float64), method=torch.optim.SGD, callback=seen.append, options={"lr": 0.5}
     )
     # The step to x = 3 gives NaN: the run stops at the last finite point, and the callback
     # sees that iteration as rejected, with the NaN evaluation counted.
     assert res.message == "non-finite value" and not res.converged
-    assert torch.equal(res.x, torch.zeros(1, dtype=F64)) and res.fun.item() == 9.0
+    assert torch.equal(res.x, torch.zeros(1, dtype=torch.float64)) and res.fun.item() == 9.0
     assert len(seen) == res.n_iter == 1 and not seen[0].accepted
     assert torch.equal(seen[0].x, res.x) and seen[0].n_fun_grad == res.n_fun_grad == 2
 
 
 def test_method_must_be_a_name_or_an_optimizer_class():
-    x = torch.zeros(2, dtype=F64, requires_grad=True)
+    x = torch.zeros(2, dtype=torch.float64, requires_grad=True)
     with pytest.raises(TypeError, match="not an instance"):
-        piazzi.minimize(rosen, torch.zeros(2, dtype=F64), method=torch.optim.LBFGS([x]))
+        piazzi.minimize(rosen, torch.zeros(2, dtype=torch.float64), method=torch.optim.LBFGS([x]))
 
 
 def test_max_eval_needs_lbfgs():
     with pytest.raises(ValueError, match="max_eval"):
-        piazzi.minimize(rosen, torch.zeros(2, dtype=F64), method=torch.optim.Adam, options={"max_eval": 10})
+        piazzi.minimize(rosen, torch.zeros(2, dtype=torch.float64), method=torch.optim.Adam, options={"max_eval": 10})
 
 
 @pytest.mark.parametrize("lr", [0.5, 1.2, 3.0])
@@ -200,7 +212,7 @@ def test_result_is_the_best_point_evaluated(lr):
         pts.append(info.x)
         bests.append(info.best_fun.item())
 
-    x0 = torch.tensor([1.0, -2.0], dtype=F64)
+    x0 = torch.tensor([1.0, -2.0], dtype=torch.float64)
     res = piazzi.minimize(
         lambda x: (x**2).sum(), x0, torch.optim.Adam, options={"lr": lr, "max_iter": 40}, callback=callback
     )
@@ -222,14 +234,18 @@ def test_best_point_returns_its_aux():
         return (x**2).sum(), x * 10  # aux is a function of the point it came from
 
     res = piazzi.minimize(
-        fun, torch.tensor([1.0, -2.0], dtype=F64), torch.optim.Adam, has_aux=True, options={"lr": 1.2, "max_iter": 40}
+        fun,
+        torch.tensor([1.0, -2.0], dtype=torch.float64),
+        torch.optim.Adam,
+        has_aux=True,
+        options={"lr": 1.2, "max_iter": 40},
     )
     assert torch.equal(res.aux, res.x * 10)
 
 
 def test_best_fun_defaults_to_fun_for_monotone_solvers():
     seen = []
-    piazzi.lbfgs(rosen, torch.tensor([-1.2, 1.0], dtype=F64), max_iter=5, callback=seen.append)
+    piazzi.lbfgs(rosen, torch.tensor([-1.2, 1.0], dtype=torch.float64), max_iter=5, callback=seen.append)
     assert seen and all(torch.equal(i.best_fun, i.fun) for i in seen)
 
 
@@ -243,13 +259,13 @@ class Scripted(torch.optim.Optimizer):
     def step(self, closure=None):
         loss = closure() if closure is not None else None
         with torch.no_grad():
-            self.param_groups[0]["params"][0].copy_(torch.tensor(next(self.points), dtype=F64))
+            self.param_groups[0]["params"][0].copy_(torch.tensor(next(self.points), dtype=torch.float64))
         return loss
 
 
 def test_converged_is_not_reported_away_from_the_tested_point():
     """A step test judged at the last iterate vouches for the best point only if it is within step_tol (#63)."""
-    x0 = torch.tensor([5.0], dtype=F64)
+    x0 = torch.tensor([5.0], dtype=torch.float64)
 
     def run(points):
         return piazzi.minimize(
@@ -283,7 +299,7 @@ def undefined_far_away(kind):
 @pytest.mark.parametrize("lr", [10.0, 3.0, 1.0])
 def test_lbfgs_strong_wolfe_survives_a_non_finite_trial_point(kind, lr):
     """torch's strong Wolfe search raises an IndexError on NaN; piazzi ends the run cleanly (#62)."""
-    fun, x0 = undefined_far_away(kind), torch.tensor([1.0], dtype=F64)
+    fun, x0 = undefined_far_away(kind), torch.tensor([1.0], dtype=torch.float64)
     res = piazzi.minimize(fun, x0, torch.optim.LBFGS, options={"line_search_fn": "strong_wolfe", "lr": lr})
     assert torch.isfinite(res.x).all() and torch.isfinite(res.fun)
     assert res.fun <= fun(x0)
@@ -297,7 +313,7 @@ def test_lbfgs_strong_wolfe_survives_a_non_finite_trial_point(kind, lr):
 def test_lbfgs_strong_wolfe_recovers_from_an_undefined_first_trial():
     res = piazzi.minimize(
         undefined_far_away("nan"),
-        torch.tensor([1.0], dtype=F64),
+        torch.tensor([1.0], dtype=torch.float64),
         torch.optim.LBFGS,
         options={"line_search_fn": "strong_wolfe", "lr": 10.0},
     )
@@ -312,7 +328,7 @@ def test_lbfgs_strong_wolfe_failed_search_is_not_convergence():
         return v if x.item() == 1.0 else v * math.nan
 
     res = piazzi.minimize(
-        fun, torch.tensor([1.0], dtype=F64), torch.optim.LBFGS, options={"line_search_fn": "strong_wolfe"}
+        fun, torch.tensor([1.0], dtype=torch.float64), torch.optim.LBFGS, options={"line_search_fn": "strong_wolfe"}
     )
     assert not res.converged and res.message == "line search failed: non-finite value"
     assert res.x.item() == 1.0
@@ -321,7 +337,7 @@ def test_lbfgs_strong_wolfe_failed_search_is_not_convergence():
 @pytest.mark.parametrize("kind", ["nan", "inf", "nan_gradient"])
 def test_first_order_optimisers_step_onto_a_non_finite_point(kind):
     res = piazzi.minimize(
-        undefined_far_away(kind), torch.tensor([1.0], dtype=F64), torch.optim.SGD, options={"lr": 5.0}
+        undefined_far_away(kind), torch.tensor([1.0], dtype=torch.float64), torch.optim.SGD, options={"lr": 5.0}
     )
     assert not res.converged and res.message == "non-finite value"
     assert torch.isfinite(res.x).all() and res.x.item() == 1.0
@@ -358,7 +374,7 @@ def nan_below_one(x):
 
 def test_an_exception_from_the_optimiser_after_a_non_finite_point_ends_the_run_at_the_best_point():
     res = piazzi.minimize(
-        nan_below_one, torch.tensor([4.0], dtype=F64), Failing, options={"bad_point": 0.5, "max_iter": 10}
+        nan_below_one, torch.tensor([4.0], dtype=torch.float64), Failing, options={"bad_point": 0.5, "max_iter": 10}
     )
     assert not res.converged and res.message == "optimiser raised RuntimeError: boom"
     assert res.x.item() == 2.0 and res.fun.item() == 4.0  # the best point evaluated, after one halving
@@ -367,7 +383,7 @@ def test_an_exception_from_the_optimiser_after_a_non_finite_point_ends_the_run_a
 def test_an_exception_from_the_optimiser_with_no_non_finite_point_propagates():
     # A bug or a wrong option of the optimiser is the caller's to see, not a result at x0.
     with pytest.raises(RuntimeError, match="boom"):
-        piazzi.minimize(lambda x: (x**2).sum(), torch.tensor([4.0], dtype=F64), Failing)
+        piazzi.minimize(lambda x: (x**2).sum(), torch.tensor([4.0], dtype=torch.float64), Failing)
 
 
 def test_an_exception_from_fun_propagates():
@@ -377,7 +393,7 @@ def test_an_exception_from_fun_propagates():
         return (x**2).sum()
 
     with pytest.raises(ValueError, match="bad point"):
-        piazzi.minimize(fun, torch.tensor([4.0], dtype=F64), Failing)
+        piazzi.minimize(fun, torch.tensor([4.0], dtype=torch.float64), Failing)
 
 
 def test_fun_is_never_called_at_a_non_finite_point_and_the_budget_is_kept():
@@ -388,7 +404,10 @@ def test_fun_is_never_called_at_a_non_finite_point_and_the_budget_is_kept():
         return undefined_far_away("nan")(x)
 
     res = piazzi.minimize(
-        fun, torch.tensor([1.0], dtype=F64), torch.optim.LBFGS, options={"line_search_fn": "strong_wolfe", "lr": 10.0}
+        fun,
+        torch.tensor([1.0], dtype=torch.float64),
+        torch.optim.LBFGS,
+        options={"line_search_fn": "strong_wolfe", "lr": 10.0},
     )
     assert all(torch.isfinite(x).all() for x in seen)
     assert res.n_fun_grad == len(seen) and res.n_fun_grad < 30  # torch's own budget is 125 here
@@ -405,7 +424,7 @@ def test_a_tiny_step_after_non_finite_trials_is_not_convergence():
 
     res = piazzi.minimize(
         fun,
-        torch.tensor([x0], dtype=F64),
+        torch.tensor([x0], dtype=torch.float64),
         torch.optim.LBFGS,
         options={"line_search_fn": "strong_wolfe", "tolerance_change": 1e-6},
     )
@@ -417,7 +436,7 @@ def test_nan_gradient_point_reports_its_true_value_to_the_callback():
     values = []
     piazzi.minimize(
         undefined_far_away("nan_gradient"),
-        torch.tensor([1.0], dtype=F64),
+        torch.tensor([1.0], dtype=torch.float64),
         torch.optim.SGD,
         options={"lr": 5.0},
         callback=lambda info: values.append(info.fun.item()),

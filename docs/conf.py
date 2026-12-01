@@ -71,6 +71,8 @@ napoleon_type_aliases = {
     "Callable": ":class:`~collections.abc.Callable`",
     "Any": ":data:`~typing.Any`",
     "Manifold": ":class:`piazzi.Manifold`",
+    "ResidualBlocks": ":class:`piazzi.ResidualBlocks`",
+    "BenchmarkProblem": ":class:`piazzi.benchmark.BenchmarkProblem`",
     "OptimizeResult": ":class:`piazzi.OptimizeResult`",
     "LinearSolver": ":data:`piazzi.LinearSolver`",
     "torch.dtype": ":class:`torch.dtype`",

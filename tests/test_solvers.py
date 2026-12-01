@@ -1,11 +1,8 @@
 import pytest
 import torch
+from problems import fun_rosenbrock, rosen
 
 import piazzi
-
-
-def rosenbrock(x):
-    return (1 - x[0]) ** 2 + 100 * (x[1] - x[0] ** 2) ** 2
 
 
 def exp_residuals(theta, t, y):
@@ -21,7 +18,7 @@ def exp_data():
 
 def test_lbfgs_rosenbrock():
     x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
-    res = piazzi.lbfgs(rosenbrock, x0, max_iter=500, step_tol=1e-10)
+    res = piazzi.lbfgs(rosen, x0, max_iter=500, step_tol=1e-10)
     assert torch.allclose(res.x, torch.ones(2, dtype=torch.float64), atol=1e-4)
     assert res.n_fun_grad > 0
 
@@ -48,7 +45,7 @@ def test_lbfgs_keeps_shape_aux_and_callback():
 
 
 def test_lbfgs_callback_stop():
-    res = piazzi.lbfgs(rosenbrock, torch.tensor([-1.2, 1.0]), max_iter=100, callback=lambda info: True)
+    res = piazzi.lbfgs(rosen, torch.tensor([-1.2, 1.0]), max_iter=100, callback=lambda info: True)
     assert res.n_iter == 1 and res.message == "stopped by callback"
 
 
@@ -107,15 +104,11 @@ def test_bad_method():
 # --- Regression tests from the code review of the solvers ----------------------------------
 
 
-def rosen_nd(x):
-    return (100 * (x[1:] - x[:-1] ** 2) ** 2 + (1 - x[:-1]) ** 2).sum()
-
-
 @pytest.mark.parametrize("scale", [1.0, 1e-3, 1e-6, 1e-9])
 def test_lbfgs_is_scale_invariant(scale):
     """Absolute thresholds made tiny objectives stall (1e-6) or stop at x0 as converged (1e-9)."""
     x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
-    res = piazzi.lbfgs(lambda x: scale * rosen_nd(x), x0, max_iter=500, step_tol=1e-9)
+    res = piazzi.lbfgs(lambda x: scale * rosen(x), x0, max_iter=500, step_tol=1e-9)
     assert res.converged, res.message
     assert torch.allclose(res.x, torch.ones(2, dtype=torch.float64), atol=1e-5)
 
@@ -146,14 +139,14 @@ def test_lbfgs_does_not_repeat_a_failed_steepest_descent_search():
 
 
 def test_lbfgs_at_the_minimiser_evaluates_once():
-    res = piazzi.lbfgs(rosen_nd, torch.ones(3, dtype=torch.float64))
+    res = piazzi.lbfgs(rosen, torch.ones(3, dtype=torch.float64))
     assert res.converged and res.message == "gradient is zero" and res.n_fun_grad == 1
 
 
 @pytest.mark.parametrize("n", [2, 5, 10])
 def test_lbfgs_float32_reports_convergence(n):
     x0 = torch.tensor([-1.2, 1.0]).repeat(n // 2) if n % 2 == 0 else torch.zeros(n)
-    res = piazzi.lbfgs(rosen_nd, x0, max_iter=1000)
+    res = piazzi.lbfgs(rosen, x0, max_iter=1000)
     assert res.converged, res.message
     assert torch.allclose(res.x, torch.ones(n), atol=1e-4)
 
@@ -253,8 +246,8 @@ FLOAT32_ROSEN_STARTS = {
 @pytest.mark.parametrize("start", FLOAT32_ROSEN_STARTS, ids=list(FLOAT32_ROSEN_STARTS))
 def test_lbfgs_float32_converges_at_the_minimiser(start):
     x0 = torch.tensor(FLOAT32_ROSEN_STARTS[start])
-    res = piazzi.lbfgs(rosen_nd, x0, max_iter=3000)
-    ref = piazzi.lbfgs(rosen_nd, x0.double(), max_iter=3000, step_tol=1e-12)
+    res = piazzi.lbfgs(rosen, x0, max_iter=3000)
+    ref = piazzi.lbfgs(rosen, x0.double(), max_iter=3000, step_tol=1e-12)
     assert res.converged, res.message
     # A minimiser is determined to about sqrt(eps) of the dtype.
     assert torch.allclose(res.x.double(), ref.x, atol=3 * torch.finfo(torch.float32).eps ** 0.5)
@@ -378,14 +371,10 @@ def test_lbfgs_stall_verdict_does_not_survive_real_progress(monkeypatch):
 # --- Issue #29: a step shortened by damping or backtracking is not convergence -------------
 
 
-def rosenbrock_residuals(x):
-    return torch.cat([10 * (x[1:] - x[:-1] ** 2), 1 - x[:-1]])
-
-
 def test_heavy_lm_damping_does_not_stop_the_run_at_x0():
     """With tau = 1e6 the first steps are ~1e-7: short, but only because of the damping."""
     x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
-    res = piazzi.least_squares(rosenbrock_residuals, x0, tau=1e6)
+    res = piazzi.least_squares(fun_rosenbrock, x0, tau=1e6)
     assert res.converged, res.message
     assert torch.allclose(res.x, torch.ones(2, dtype=torch.float64), atol=1e-6), res.x
 
@@ -394,7 +383,7 @@ def test_lm_step_that_cannot_move_x_is_not_convergence():
     """With tau = 1e20 the trial step rounds away entirely: x + d == x, which used to be accepted
     as a step below step_tol (or a decrease below rounding noise) at x0."""
     x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
-    res = piazzi.least_squares(rosenbrock_residuals, x0, tau=1e20)
+    res = piazzi.least_squares(fun_rosenbrock, x0, tau=1e20)
     assert not res.converged and torch.equal(res.x, x0), res.message
 
 
@@ -466,5 +455,5 @@ def test_large_gn_ridge_step_is_no_distance_estimate():
     distance to the minimiser, so neither step_tol nor the resolution of x may count it as
     convergence (the run creeps along until max_iter instead)."""
     x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
-    res = piazzi.least_squares(rosenbrock_residuals, x0, method="gn", gn_ridge=1e12, max_iter=20)
+    res = piazzi.least_squares(fun_rosenbrock, x0, method="gn", gn_ridge=1e12, max_iter=20)
     assert not res.converged, res.message

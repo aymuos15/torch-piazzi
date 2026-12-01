@@ -1,10 +1,10 @@
 """Bound-constrained tests ported from Ceres Solver, run on :func:`piazzi.trf` and on bounded :func:`piazzi.lbfgs`.
 
-Sources (ceres-solver, master; the licence is in ``problems_mgh.py``):
+Sources (ceres-solver, master; the licence is in ``piazzi/benchmark/_mgh.py``):
 
 - ``examples/more_garbow_hillstrom.cc``: the bounded Moré-Garbow-Hillstrom problems, with Ceres's success rule
   (``-log10`` of the relative error of ``2 * cost`` against the constrained optimum is at least 4) and its three
-  starting points per problem (``10**trial * x0``). See ``problems_mgh.py``.
+  starting points per problem (``10**trial * x0``). See ``piazzi/benchmark/_mgh.py``.
 - ``internal/ceres/trust_region_minimizer_test.cc``: ``GradientToleranceConvergenceUpdatesStep``, where the
   solution lies on a bound.
 - ``internal/ceres/program_test.cc``: ``InfeasibleParameterBlock`` (a lower bound above the upper one is
@@ -26,16 +26,11 @@ import math
 
 import pytest
 import torch
-from problems_mgh import F64, MGH, log_relative_error
 
 import piazzi
+import piazzi.benchmark
 
 SOLVERS = ["trf-exact", "trf-subspace", "lbfgs"]
-
-
-def projected_start(p, trial):
-    lb, ub = torch.tensor(p.lb, dtype=F64), torch.tensor(p.ub, dtype=F64)
-    return torch.minimum(torch.maximum(torch.tensor(p.x0, dtype=F64) * 10.0**trial, lb), ub), (lb, ub)
 
 
 def solve(solver, fun, x0, bounds):
@@ -61,38 +56,43 @@ GULF = "Gulf (as Ceres writes the residual): every solver here stops in a local 
 WOOD = "Wood: L-BFGS-B with an Armijo search ends in another local minimum (SciPy's, with a Wolfe search, does not)"
 POWELL = "Powell badly scaled from a start on the bounds: SciPy's L-BFGS-B also stops far from the optimum"
 XFAIL = {
-    ("trf-exact", 11): GULF,
-    ("trf-subspace", 11): GULF,
-    ("lbfgs", 11): GULF,
-    ("lbfgs", 14): WOOD,
+    ("trf-exact", "mgh.pb11"): GULF,
+    ("trf-subspace", "mgh.pb11"): GULF,
+    ("lbfgs", "mgh.pb11"): GULF,
+    ("lbfgs", "mgh.pb14"): WOOD,
 }
-XFAIL_TRIAL0 = {("lbfgs", 3): POWELL}
+XFAIL_TRIAL0 = {("lbfgs", "mgh.pb3"): POWELL}
+
+
+# The bounded problems of the family: the unbounded Rosenbrock problem (an alias of mgh.pb1) is not one of them.
+BOUNDED = [n for n in piazzi.benchmark.list_problems("mgh") if piazzi.benchmark.get_problem(n).bounds is not None]
 
 
 def cases():
     for solver in SOLVERS:
-        for p in MGH:
+        for name in BOUNDED:
             for trial in (0, 1, 2):
-                reason = XFAIL.get((solver, p.number)) or (XFAIL_TRIAL0.get((solver, p.number)) if trial == 0 else None)
+                reason = XFAIL.get((solver, name)) or (XFAIL_TRIAL0.get((solver, name)) if trial == 0 else None)
                 marks = [pytest.mark.xfail(reason=reason, raises=AssertionError, strict=True)] if reason else []
-                yield pytest.param(solver, p, trial, id=f"{solver}-{p.number}-{p.name}-t{trial}", marks=marks)
+                yield pytest.param(solver, name, trial, id=f"{solver}-{name}-t{trial}", marks=marks)
 
 
-@pytest.mark.parametrize(("solver", "problem", "trial"), list(cases()))
-def test_more_garbow_hillstrom_with_bounds(solver, problem, trial):
+@pytest.mark.parametrize(("solver", "name", "trial"), list(cases()))
+def test_more_garbow_hillstrom_with_bounds(solver, name, trial):
     """Ceres: examples/more_garbow_hillstrom.cc, the constrained problems (solved at 4 correct digits)."""
-    x0, bounds = projected_start(problem, trial)
-    res = solve(solver, problem.fun, x0, bounds)
-    assert log_relative_error(2.0 * res.fun.item(), problem.optimal) >= 4.0, (res.message, res.fun.item())
-    assert ((res.x >= bounds[0]) & (res.x <= bounds[1])).all()
+    problem = piazzi.benchmark.get_problem(name)
+    assert problem.bounds is not None
+    res = solve(solver, problem.fun, problem.starts[trial], problem.bounds)
+    assert problem.log_relative_error(res.fun.item()) >= 4.0, (res.message, res.fun.item())
+    assert ((res.x >= problem.bounds[0]) & (res.x <= problem.bounds[1])).all()
 
 
 @pytest.mark.parametrize("solver", SOLVERS)
 def test_gradient_tolerance_convergence_updates_step(solver):
     """Ceres: TrustRegionMinimizer.GradientToleranceConvergenceUpdatesStep. The residual 10 - exp(x) has its
     minimiser at ln 10 < 3, so with a lower bound of 3 the solution is on the bound."""
-    x0 = torch.tensor([5.0], dtype=F64)
-    bounds = (torch.tensor([3.0], dtype=F64), torch.tensor([math.inf], dtype=F64))
+    x0 = torch.tensor([5.0], dtype=torch.float64)
+    bounds = (torch.tensor([3.0], dtype=torch.float64), torch.tensor([math.inf], dtype=torch.float64))
     res = solve(solver, lambda x: 10.0 - torch.exp(x), x0, bounds)
     expected_cost = 0.5 * (10.0 - math.exp(3.0)) ** 2
     assert res.converged, res.message
@@ -105,7 +105,7 @@ def test_gradient_tolerance_convergence_updates_step(solver):
 @pytest.mark.parametrize("solver", SOLVERS)
 def test_infeasible_bounds_are_rejected(solver):
     """Ceres: Program.InfeasibleParameterBlock (lower 2 above upper 1)."""
-    x0 = torch.zeros(2, dtype=F64)
-    bounds = (torch.tensor([2.0, -1.0], dtype=F64), torch.tensor([1.0, 1.0], dtype=F64))
+    x0 = torch.zeros(2, dtype=torch.float64)
+    bounds = (torch.tensor([2.0, -1.0], dtype=torch.float64), torch.tensor([1.0, 1.0], dtype=torch.float64))
     with pytest.raises(ValueError, match="bound"):
         solve(solver, lambda x: x, x0, bounds)
