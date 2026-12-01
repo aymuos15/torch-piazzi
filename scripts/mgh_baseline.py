@@ -40,7 +40,7 @@ def main() -> int:
         print(f"removed   {k}")
     print(f"{changes} other runs changed in digits, convergence flag, evaluations or error")
     bench.write_baseline(new)
-    default = sum(bench.in_default_run(k.split("|")[0], v) for k, v in new.items())
+    default = sum(bench.in_default_run(k, v) for k, v in new.items())
     solved = sum(v["lre"] >= bench.SOLVED for v in new.values())
     print(f"wrote {len(new)} runs: {solved} solved, {default} in the default test")
     return 0

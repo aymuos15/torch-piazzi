@@ -56,6 +56,11 @@ SOLVERS = {
 }
 DEFAULT_SOLVERS = ("trf", "lm", "lbfgs")  # the solvers whose solved runs are in the fast test
 
+# Runs whose path depends abruptly on rounding: another platform's last bits send them to another end (CI's Linux
+# runners stop L-BFGS on Box three-dimensional from 10 x0 at 1.8 digits where macOS reaches 12). They are out of the
+# fast test, and a failure in the slow test is an xfail, not a regression.
+PLATFORM_SENSITIVE = {"lbfgs|mgh.pb12|2"}
+
 
 def run(solver: str, problem: str, start: int) -> dict:
     """Solve ``problem`` from start ``start`` (0, 1 or 2) with ``solver``."""
@@ -83,9 +88,9 @@ def all_keys() -> list[str]:
     return [key(s, p, st) for s in SOLVERS for p in PROBLEMS for st in STARTS]
 
 
-def in_default_run(solver: str, entry: dict) -> bool:
+def in_default_run(run_key: str, entry: dict) -> bool:
     """Whether the fast test runs this baseline entry."""
-    return solver in DEFAULT_SOLVERS and entry["lre"] >= MARGIN
+    return run_key.split("|")[0] in DEFAULT_SOLVERS and entry["lre"] >= MARGIN and run_key not in PLATFORM_SENSITIVE
 
 
 def read_baseline() -> dict[str, dict]:

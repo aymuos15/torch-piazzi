@@ -37,13 +37,17 @@ def test_baseline_covers_the_benchmark():
 def test_the_default_run_has_runs_for_every_default_solver():
     """A default solver without a run in the fast test (a stale or empty baseline) would not be tested at all."""
     for solver in bench.DEFAULT_SOLVERS:
-        assert any(bench.in_default_run(k.split("|")[0], v) for k, v in BASELINE.items() if k.startswith(solver + "|"))
+        assert any(bench.in_default_run(k, v) for k, v in BASELINE.items() if k.startswith(solver + "|"))
 
 
-RUNS = [
-    pytest.param(k, id=k, marks=[] if bench.in_default_run(k.split("|")[0], BASELINE[k]) else pytest.mark.slow)
-    for k in sorted(BASELINE)
-]
+def marks(run_key):
+    found = [] if bench.in_default_run(run_key, BASELINE[run_key]) else [pytest.mark.slow]
+    if run_key in bench.PLATFORM_SENSITIVE:
+        found.append(pytest.mark.xfail(strict=False, reason="the path depends abruptly on rounding"))
+    return found
+
+
+RUNS = [pytest.param(k, id=k, marks=marks(k)) for k in sorted(BASELINE)]
 
 
 @pytest.mark.parametrize("run_key", RUNS)
