@@ -80,9 +80,9 @@ class OptimizeResult:
         n_system (int): evaluations of second-order information: the normal equations of
             Gauss-Newton / Levenberg-Marquardt, or SciPy's Hessian or Hessian-vector
             products.
-        converged (bool): whether the run stopped at a minimiser to working precision: on a
+        converged (bool): whether the run stopped at a minimiser to working precision or an enabled tolerance: on a
             step or decrease below tolerance (``step_tol``, rounding noise, or an
-            optimiser's own tolerances), at a zero gradient, or with no free parameters.
+            optimiser's own tolerances), at a zero gradient or one below ``gtol``, or with no free parameters.
         message (str): why the run stopped.
         raw (Any): the backend's own result object for third-party wrappers
             (:mod:`piazzi.scipy`), or the optimiser for :class:`torch.optim.Optimizer`
