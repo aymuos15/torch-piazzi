@@ -38,3 +38,15 @@ The diagonal of `H` is the one thing that costs `n` products for an operator, so
 
 The estimate and the products of CG and LSMR are not counted in the result (`n_system` and `n_fun` count evaluations of your `system`, not products; a counter for them is #77).
 
+## Block preconditioning
+
+For related consecutive variables, set `preconditioner="block-jacobi"`
+on {func}`piazzi.cg_solver`, or `preconditioner="schur-jacobi"` on
+{func}`piazzi.iterative_schur_solver`. Choose `preconditioner_block_size`
+to match the layout of the variables (the retained camera variables in
+Schur). The Schur variant factors only the diagonal blocks of the reduced
+system and never forms the full reduced matrix.
+
+For a matrix-free system, a {class}`piazzi.ModelPreconditioner` can apply a
+custom inverse using `model.matvec` and, if requested, `model.diag()`.
+Declare the capabilities it needs and implement `prepare(model, damping)`.
