@@ -207,10 +207,10 @@ def _dispatch(
         if manifold is not None:
             raise ValueError("method='trf' does not support a manifold")
         return trf(system, x0, bounds=bounds, has_aux=has_aux, **kwargs)
-    if bounds is not None:
-        raise ValueError(f"bounds need method='trf', got method={method!r}")
     if method == "dogleg":
-        return dogleg(system, x0, has_aux=has_aux, manifold=manifold, **kwargs)
+        return dogleg(system, x0, has_aux=has_aux, manifold=manifold, bounds=bounds, **kwargs)
+    if bounds is not None:
+        raise ValueError(f"bounds need method='trf' or method='dogleg' with region='box', got method={method!r}")
     return gauss_newton(system, x0, method=method, has_aux=has_aux, manifold=manifold, **kwargs)
 
 
@@ -244,7 +244,7 @@ def least_squares_system(
 
     Keyword Args:
         method (str, optional): ``"lm"`` (Levenberg-Marquardt), ``"gn"`` (Gauss-Newton), ``"dogleg"``
-            (:func:`piazzi.dogleg`) or ``"trf"`` (:func:`piazzi.trf`, the only method that accepts ``bounds``).
+            (:func:`piazzi.dogleg`) or ``"trf"`` (:func:`piazzi.trf`).
             Default: ``"lm"``
         has_aux (bool, optional): whether ``system`` also gives an auxiliary output, returned detached in
             ``result.aux`` and ``info.aux``. Default: ``False``
@@ -254,7 +254,8 @@ def least_squares_system(
             :func:`piazzi.least_squares`. ``system`` stays in the variables ``x``: ``g``, ``H`` and ``J`` are
             rescaled for the solver, which makes new tensors (another copy of ``J`` or ``H``). Not supported by
             ``method="trf"``. Default: ``None``
-        bounds (tuple, optional): ``(lb, ub)`` for ``method="trf"``, see :func:`piazzi.trf`. Default: ``None``
+        bounds (tuple, optional): ``(lb, ub)`` for ``method="trf"`` or ``method="dogleg", region="box"``.
+            See :func:`piazzi.trf` and :func:`piazzi.dogleg`. Default: ``None``
         value_fun (Callable, optional): ``value_fun(x) -> loss``, the loss alone, which the solvers use for the
             trial points that they only need to compare (a rejected trial of Levenberg-Marquardt, a line-search
             step), counted in ``n_fun``. Without it every such trial is a full evaluation of ``system``, counted in
@@ -332,7 +333,7 @@ def least_squares(
             units of ``r``. Default: ``1.0``
         method (str, optional): ``"lm"`` (Levenberg-Marquardt), ``"gn"`` (Gauss-Newton),
             ``"dogleg"`` (Powell's dog-leg trust region, :func:`piazzi.dogleg`) or ``"trf"`` (Trust
-            Region Reflective, :func:`piazzi.trf`, the only method that accepts ``bounds``).
+            Region Reflective, :func:`piazzi.trf`).
             Default: ``"lm"``
         has_aux (bool, optional): whether ``fun`` also returns an auxiliary output (any tree
             of tensors), returned detached in ``result.aux`` and ``info.aux``.
@@ -353,8 +354,8 @@ def least_squares(
             ``max_step`` are measured in the scaled coordinates. Not supported by ``method="trf"``, which scales its
             variables by itself (see ``damping``). Default: ``None``
         bounds (tuple, optional): ``(lb, ub)``, each a float or a tensor of the shape of ``x0``
-            (``-inf`` / ``inf`` for none), for ``method="trf"``; see :func:`piazzi.trf`. Other methods
-            raise a :class:`ValueError`. Default: ``None``
+            (``-inf`` / ``inf`` for none), for ``method="trf"`` or ``method="dogleg", region="box"``;
+            see :func:`piazzi.trf` and :func:`piazzi.dogleg`. Default: ``None``
         jac (Callable, optional): ``jac(x) -> J``, the Jacobian of ``fun`` at ``x`` of shape ``(m, n)``, in place of
             autodiff, as in :func:`scipy.optimize.least_squares` (with a ``manifold``, in tangent coordinates, see
             :func:`piazzi.residual_model`). ``fun`` is still called for the residuals. Default: ``None``

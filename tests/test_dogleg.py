@@ -37,6 +37,69 @@ def test_counts_match_the_callback():
     assert infos[-1].n_system == res.n_system and infos[-1].n_fun == res.n_fun
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable"))],
+)
+def test_box_dogleg_hits_the_rosenbrock_bound(dtype, device):
+    scipy = pytest.importorskip("scipy.optimize")
+    x0 = torch.tensor([-1.2, 1.0], dtype=dtype, device=device)
+    ub = torch.tensor([0.8, math.inf], dtype=dtype, device=device)
+    seen = []
+
+    def residual(x):
+        assert bool((x <= ub).all())
+        seen.append(x.clone())
+        return fun_rosenbrock(x)
+
+    res = piazzi.least_squares(residual, x0, method="dogleg", region="box", bounds=(-math.inf, ub))
+    ref = scipy.least_squares(
+        lambda x: fun_rosenbrock(torch.from_numpy(x)).numpy(),
+        x0.cpu().double().numpy(),
+        bounds=(-math.inf, ub.cpu().double().numpy()),
+        method="dogbox",
+    )
+    assert res.converged, res.message
+    assert res.x[0] == ub[0]
+    torch.testing.assert_close(res.x, x0.new_tensor(ref.x), atol=2e-5, rtol=0)
+    assert len(seen) == res.n_system + res.n_fun
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_box_dogleg_reduces_rank_deficient_normal_equations(sparse):
+    dtype = torch.float64
+    x0 = torch.tensor([0.0, 1.0, 0.0, 0.0], dtype=dtype)
+    lower = x0.new_tensor([0.0, -math.inf, -math.inf, -math.inf])
+    upper = x0.new_tensor([0.0, 4.0, math.inf, math.inf])
+    j = x0.new_tensor([[1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 1.0]])
+    H = j.T @ j
+    if sparse:
+        H = H.to_sparse_coo()
+    calls = []
+
+    def system(x):
+        calls.append(x.clone())
+        r = j @ x - x.new_tensor([5.0, 2.0])
+        return 0.5 * (r @ r), j.T @ r, H
+
+    seen = []
+
+    def solve(model, damping):
+        assert model.H.layout == H.layout
+        assert model.g.numel() < x0.numel()
+        seen.append(model.g.numel())
+        dense = model if not sparse else piazzi.LocalQuadraticModel.from_normal(model.loss, model.g, model.H.to_dense())
+        return piazzi.dense_solver(dense, damping)
+
+    res = piazzi.dogleg(system, x0, region="box", bounds=(lower, upper), linear_solver=solve)
+    assert res.converged, res.message
+    assert res.x[0] == lower[0] and res.x[1] == upper[1]
+    torch.testing.assert_close(res.x[2:].sum(), x0.new_tensor(2.0))
+    assert seen and len(calls) == res.n_system
+    assert len({tuple(point.tolist()) for point in calls}) == len(calls)
+
+
 def run_counts(first_trial):
     infos = []
     res = piazzi.least_squares(
