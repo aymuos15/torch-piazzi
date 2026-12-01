@@ -5,11 +5,11 @@ import weakref
 
 import pytest
 import torch
-from problems import F64, fun_rosenbrock, rosen
+from problems import fun_rosenbrock, rosen
 
 import piazzi
 
-X0 = torch.tensor([-1.2, 1.0], dtype=F64)
+X0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
 
 RUNS = {
     "lbfgs": (rosen, lambda f, cb: piazzi.minimize(f, X0, callback=cb, options={"max_iter": 200})),

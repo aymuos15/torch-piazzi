@@ -1,0 +1,80 @@
+# Benchmark problems
+
+`piazzi.benchmark` has named problems with known solutions, to test a solver, to compare solvers, or to see how a method behaves on a hard case. `import piazzi` does not load it; `import piazzi.benchmark` does.
+
+```python
+import torch
+import piazzi
+import piazzi.benchmark
+
+pb = piazzi.benchmark.get_problem("nist.strd.MGH09")
+res = piazzi.least_squares(pb.fun, pb.starts[1])  # NIST's start 2
+print(res.converged, f"{pb.parameter_digits(res.x):.1f} correct digits")
+```
+
+{func}`piazzi.benchmark.get_problem` returns a {class}`~piazzi.benchmark.BenchmarkProblem`, and {func}`piazzi.benchmark.list_problems` lists the names. The tensors of a problem are on the device and in the dtype that you ask for (`get_problem(name, dtype=torch.float32, device="mps")`), and its functions follow the dtype and device of their argument.
+
+## Names
+
+A problem is named `"<family>.<problem>"`:
+
+| Family | Problems | Data |
+|---|---|---|
+| `mgh` | the ten bounded Moré-Garbow-Hillstrom problems of Ceres Solver (`"mgh.pb3"`, `"mgh.pb12"`, ...) | none |
+| `nist.strd` | the 27 NIST StRD nonlinear regression problems, by NIST's names (`"nist.strd.Thurber"`), with certified values | downloaded |
+| `bal` | bundle adjustment on SE(3) cameras from Bundle Adjustment in the Large (`"bal.ladybug_49"`) | downloaded |
+| `scipy` | problems from SciPy's test suite: `"scipy.rosen"`, `"scipy.bvp"`, `"scipy.broyden_tridiagonal"`, `"scipy.entropy"`, and small ones (`"scipy.trivial"`, `"scipy.trivial_2d"`, `"scipy.rosen_cropped"`, `"scipy.square"`) | none |
+
+A name can have **aliases**: other names for the same problem. `list_problems()` returns each canonical name with its aliases, and `list_problems("mgh")` the problems of a family, found by their canonical name or an alias.
+
+```python
+print(piazzi.benchmark.list_problems("mgh")["scipy.rosen"])  # ('mgh.pb1',)
+```
+
+Rosenbrock from (-1.2, 1) is problem 1 of Moré, Garbow and Hillstrom, so `"mgh.pb1"` is `"scipy.rosen"` with its default size. Some problems have **parameters**, given as keyword arguments: `get_problem("scipy.rosen", n=10)` is the 10-dimensional chain, and it records `n` in `pb.metadata["parameters"]`, because the name alone does not say which size it is. An alias stands for one problem, so one that fixes parameters takes none: `get_problem("mgh.pb1", n=10)` raises an error instead of returning a different problem under the name of problem 1.
+
+## What a problem holds
+
+| Attribute | Contents |
+|---|---|
+| `name`, `title`, `reference` | the canonical name, a title, and where the problem and its optimum come from |
+| `fun` | the residuals `r(x)`, shape `(m,)`, for the least-squares solvers (`None` for a scalar function) |
+| `objective(x)` | the scalar objective for the minimisers: the cost `0.5 * ‖r‖²`, or the literature's own function when it differs (`scipy.rosen`) |
+| `starts`, `x0` | the starting points, the first being `x0`: the Moré-Garbow-Hillstrom problems have `x0`, `10 * x0` and `100 * x0` (projected onto the bounds), the NIST problems their start 1 and start 2 |
+| `bounds` | lower and upper bounds, or `None` |
+| `x_star`, `optimal_cost` | the known minimiser (the certified parameters of NIST) and the minimum of `0.5 * ‖r‖²`, where known |
+| `manifold`, `blocks` | for bundle adjustment, the manifold of the parameters and the {class}`piazzi.ResidualBlocks` with the sparse normal equations |
+| `metadata` | what else the family says: the NIST difficulty level and data, the sizes of a bundle adjustment, the parameters of the problem |
+
+## Running and scoring
+
+```python
+pb = piazzi.benchmark.get_problem("mgh.pb12")  # Box three-dimensional, with bounds
+res = piazzi.least_squares(pb.fun, pb.starts[1], method="trf", bounds=pb.bounds)
+print(f"{pb.log_relative_error(res.fun.item()):.1f} correct digits of the cost")  # Ceres counts 4 as solved
+
+pb = piazzi.benchmark.get_problem("scipy.rosen", n=10)
+res = piazzi.minimize(pb.objective, pb.x0)  # a minimiser takes the scalar objective
+```
+
+Two measures count correct digits, as the original benchmarks do. {meth}`~piazzi.benchmark.BenchmarkProblem.log_relative_error` compares a cost with `optimal_cost`, as Ceres Solver does. {meth}`~piazzi.benchmark.BenchmarkProblem.parameter_digits` compares the parameters with `x_star`, as NIST does: the number of correct digits of the least accurate parameter, at most 11, with the interchangeable terms of the Lanczos and Gauss models put in order first.
+
+A bundle adjustment is solved from its blocks on its manifold, as in the {doc}`bundle adjustment notebook <../examples/bundle_adjustment>`:
+
+```python
+pb = piazzi.benchmark.get_problem("bal.ladybug_49")
+res = piazzi.least_squares_system(
+    pb.blocks.system,
+    pb.x0,
+    method="lm",
+    manifold=pb.blocks.manifold,
+    value_fun=pb.blocks.value,
+    damping="marquardt",
+    max_step=1e3,
+    linear_solver=piazzi.schur_solver(n_eliminate=3 * pb.metadata["n_points"], block_size=3),
+)
+```
+
+## Data
+
+The NIST and BAL files are downloaded the first time that a problem needs them, and kept. They go to `PIAZZI_DATA_DIR` if that environment variable is set; otherwise to `data/downloads/` of the repository, when piazzi runs from a clone of it; otherwise to a per-user cache folder (`~/.cache/piazzi/downloads`, `~/Library/Caches/piazzi/downloads` or `%LOCALAPPDATA%\piazzi\downloads`). piazzi never writes into the folder that you started Python from. The sources, sizes and terms of use are in [`data/README.md`](https://github.com/cai4cai/torch-piazzi/blob/main/data/README.md).

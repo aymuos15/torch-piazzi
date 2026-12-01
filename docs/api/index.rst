@@ -4,7 +4,7 @@ API reference
 .. currentmodule:: piazzi
 
 Everything below is importable from ``piazzi``, except the optional backends in
-``piazzi.scipy``, ``piazzi.pypose`` and ``piazzi.torchmin``. Start with the high-level interfaces; the method-specific solvers are the
+``piazzi.scipy``, ``piazzi.pypose``, ``piazzi.torchmin`` and ``piazzi.benchmark``. Start with the high-level interfaces; the method-specific solvers are the
 algorithms they run, for when you need a method's full control.
 
 :doc:`High-level interfaces <interfaces>`
@@ -151,6 +151,20 @@ Requires the ``piazzi[torchmin]`` extra.
 
    minimize
 
+:doc:`Benchmark problems <benchmark>`
+-------------------------------------
+
+Named test problems with their starting points, bounds and known optima.
+
+.. currentmodule:: piazzi.benchmark
+
+.. autosummary::
+   :nosignatures:
+
+   get_problem
+   list_problems
+   BenchmarkProblem
+
 .. toctree::
    :hidden:
 
@@ -164,3 +178,4 @@ Requires the ``piazzi[torchmin]`` extra.
    scipy
    pypose
    torchmin
+   benchmark

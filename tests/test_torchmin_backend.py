@@ -6,7 +6,7 @@ import sys
 
 import pytest
 import torch
-from problems import F64, SCALAR_PROBLEMS, entropy, rosen
+from problems import SCALAR_PROBLEMS, entropy, rosen
 
 import piazzi
 
@@ -55,7 +55,7 @@ def test_counts_are_the_calls_made(method):
         calls.append(x.detach().clone())
         return rosen(x)
 
-    res = pzt.minimize(fun, torch.tensor([-1.2, 1.0], dtype=F64), method)
+    res = pzt.minimize(fun, torch.tensor([-1.2, 1.0], dtype=torch.float64), method)
     assert res.n_fun_grad == len(calls) == res.raw.nfev
     assert res.n_fun == 0 and res.n_system == 0
     repeats = len(calls) - len({tuple(c.tolist()) for c in calls})
@@ -70,7 +70,7 @@ def test_counts_are_the_calls_made(method):
 @pytest.mark.parametrize("method", ["l-bfgs", "trust-exact", "newton-cg"])
 def test_callback_info_and_aux(method):
     infos = []
-    x0 = torch.tensor([-1.2, 1.0], dtype=F64)
+    x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
     res = pzt.minimize(
         lambda x: (rosen(x), {"x0": x[0]}),
         x0,
@@ -98,7 +98,7 @@ def test_callback_stops_and_reports_the_stopping_point():
         seen.append(info)
         return info.iteration == 2
 
-    res = pzt.minimize(rosen, torch.tensor([-1.2, 1.0], dtype=F64), "bfgs", callback=callback)
+    res = pzt.minimize(rosen, torch.tensor([-1.2, 1.0], dtype=torch.float64), "bfgs", callback=callback)
     assert len(seen) == res.n_iter == 3
     assert not res.converged and "callback" in res.message
     assert torch.equal(res.x, seen[-1].x) and torch.allclose(res.fun, rosen(res.x))
@@ -107,7 +107,7 @@ def test_callback_stops_and_reports_the_stopping_point():
 @needs_torchmin
 def test_rejected_trust_region_step_is_not_accepted():
     infos = []
-    pzt.minimize(rosen, torch.tensor([-1.2, 1.0], dtype=F64), "trust-exact", callback=infos.append)
+    pzt.minimize(rosen, torch.tensor([-1.2, 1.0], dtype=torch.float64), "trust-exact", callback=infos.append)
     rejected = [i for i in infos if not i.accepted]
     assert rejected  # this start has rejected steps
     for a, b in itertools.pairwise(infos):
@@ -117,7 +117,7 @@ def test_rejected_trust_region_step_is_not_accepted():
 
 @needs_torchmin
 def test_x0_is_not_modified_or_aliased():
-    x0 = torch.tensor([-1.2, 1.0], dtype=F64)
+    x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
     keep = x0.clone()
     points = []
     res = pzt.minimize(lambda x: (points.append(x), rosen(x))[1], x0, "bfgs")
@@ -136,19 +136,19 @@ def test_float32():
 
 @needs_torchmin
 def test_x_of_any_shape():
-    res = pzt.minimize(lambda x: ((x - 3.0) ** 2).sum(), torch.zeros(2, 3, dtype=F64), "trust-exact")
-    assert res.x.shape == (2, 3) and torch.allclose(res.x, torch.full((2, 3), 3.0, dtype=F64))
+    res = pzt.minimize(lambda x: ((x - 3.0) ** 2).sum(), torch.zeros(2, 3, dtype=torch.float64), "trust-exact")
+    assert res.x.shape == (2, 3) and torch.allclose(res.x, torch.full((2, 3), 3.0, dtype=torch.float64))
 
 
 @needs_torchmin
 def test_manifold_is_rejected():
     with pytest.raises(ValueError, match="manifold"):
-        pzt.minimize(rosen, torch.zeros(3, dtype=F64), manifold=piazzi.Euclidean())
+        pzt.minimize(rosen, torch.zeros(3, dtype=torch.float64), manifold=piazzi.Euclidean())
 
 
 @needs_torchmin
 def test_bad_arguments():
-    x0 = torch.zeros(2, dtype=F64)
+    x0 = torch.zeros(2, dtype=torch.float64)
     with pytest.raises(ValueError, match="method"):
         pzt.minimize(rosen, x0, "nelder-mead")
     with pytest.raises(ValueError, match="callback"):
@@ -163,13 +163,13 @@ def test_bad_arguments():
 
 @needs_torchmin
 def test_nonfinite_value_is_not_converged():
-    res = pzt.minimize(lambda x: x.sum() * torch.nan, torch.ones(2, dtype=F64), "l-bfgs")
+    res = pzt.minimize(lambda x: x.sum() * torch.nan, torch.ones(2, dtype=torch.float64), "l-bfgs")
     assert not res.converged
 
 
 @needs_torchmin
 def test_registered_in_minimize_methods():
-    x0 = torch.tensor([-1.2, 1.0], dtype=F64)
+    x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
     res = piazzi.minimize(rosen, x0, method="torchmin-trust-exact", options={"gtol": 1e-8})
     ref = pzt.minimize(rosen, x0, "trust-exact", options={"gtol": 1e-8})
     assert torch.equal(res.x, ref.x) and res.n_fun_grad == ref.n_fun_grad
@@ -180,7 +180,7 @@ def test_registered_in_minimize_methods():
 
 @needs_torchmin
 def test_entropy_matches_native_value():
-    x0 = torch.zeros(3, dtype=F64)
+    x0 = torch.zeros(3, dtype=torch.float64)
     res = pzt.minimize(entropy, x0, "trust-exact")
     ref = piazzi.minimize(entropy, x0, options={"max_iter": 2000, "step_tol": 1e-10})
     assert res.fun.item() == pytest.approx(ref.fun.item(), abs=1e-8)
@@ -190,14 +190,14 @@ def test_entropy_matches_native_value():
 def test_trust_krylov_upstream_failure():
     """torchmin 0.1.0's trust-krylov raises when its Lanczos process breaks down; piazzi does not hide it."""
     with pytest.raises(RuntimeError, match="reducible"):
-        pzt.minimize(rosen, torch.tensor([-1.2, 1.0], dtype=F64), "trust-krylov")
+        pzt.minimize(rosen, torch.tensor([-1.2, 1.0], dtype=torch.float64), "trust-krylov")
 
 
 @needs_torchmin
 @pytest.mark.parametrize("method", ["bfgs", "l-bfgs", "newton-exact"])
 def test_xtol_stall_at_a_large_gradient_is_not_converged(method):
     options = {"xtol": 0.5}  # torchmin then reports success after a step or a decrease below 0.5
-    res = pzt.minimize(rosen, torch.tensor([-1.2, 1.0], dtype=F64), method, options=options)
+    res = pzt.minimize(rosen, torch.tensor([-1.2, 1.0], dtype=torch.float64), method, options=options)
     assert res.raw.success and res.raw.grad.abs().max() > 1e-2
     assert not res.converged and "not a minimiser" in res.message
 
@@ -205,7 +205,9 @@ def test_xtol_stall_at_a_large_gradient_is_not_converged(method):
 @needs_torchmin
 def test_converged_scale_invariant():
     scale = 1e-9
-    res = pzt.minimize(lambda x: scale * rosen(x), torch.tensor([-1.2, 1.0], dtype=F64), "bfgs", options={"xtol": 0.5})
+    res = pzt.minimize(
+        lambda x: scale * rosen(x), torch.tensor([-1.2, 1.0], dtype=torch.float64), "bfgs", options={"xtol": 0.5}
+    )
     assert not res.converged
 
 
@@ -214,7 +216,9 @@ def test_callback_stop_without_a_recorded_evaluation_evaluates_again(monkeypatch
     from piazzi.torchmin import _minimize
 
     monkeypatch.setattr(_minimize, "_HISTORY", 0)  # every lookup misses
-    res = pzt.minimize(rosen, torch.tensor([-1.2, 1.0], dtype=F64), "bfgs", callback=lambda info: info.iteration == 1)
+    res = pzt.minimize(
+        rosen, torch.tensor([-1.2, 1.0], dtype=torch.float64), "bfgs", callback=lambda info: info.iteration == 1
+    )
     assert torch.isfinite(res.fun) and torch.allclose(res.fun, rosen(res.x))
     assert res.n_fun_grad == res.raw.nfev + 1
 
@@ -229,7 +233,7 @@ def test_aux_is_not_shared_between_callback_and_result():
 
     res = pzt.minimize(
         lambda x: (rosen(x), {"r": x.detach() * 1.0}),
-        torch.tensor([-1.2, 1.0], dtype=F64),
+        torch.tensor([-1.2, 1.0], dtype=torch.float64),
         "bfgs",
         has_aux=True,
         callback=callback,

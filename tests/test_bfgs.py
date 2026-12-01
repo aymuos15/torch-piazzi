@@ -2,15 +2,12 @@
 
 import pytest
 import torch
+from problems import rosen
 
 import piazzi
 from piazzi._lbfgs import DenseMemory, LimitedMemory
 
 LINE_SEARCHES = ["armijo", "strong_wolfe", "hager_zhang"]
-
-
-def rosenbrock(x):
-    return (100 * (x[1:] - x[:-1] ** 2) ** 2 + (1 - x[:-1]) ** 2).sum()
 
 
 def ill_conditioned_quadratic(n=20):
@@ -24,7 +21,7 @@ def ill_conditioned_quadratic(n=20):
 
 @pytest.mark.parametrize("line_search", LINE_SEARCHES)
 def test_bfgs_minimises_rosenbrock(line_search):
-    res = piazzi.bfgs(rosenbrock, torch.tensor([-1.2, 1.0], dtype=torch.float64), line_search=line_search)
+    res = piazzi.bfgs(rosen, torch.tensor([-1.2, 1.0], dtype=torch.float64), line_search=line_search)
     assert res.converged
     assert torch.allclose(res.x, torch.ones(2, dtype=torch.float64), atol=1e-4)
 
@@ -75,12 +72,12 @@ def test_bfgs_needs_no_more_iterations_than_lbfgs_on_an_ill_conditioned_quadrati
 
 @pytest.mark.parametrize("scale", [1e-9, 1.0, 1e9])
 def test_bfgs_is_scale_invariant(scale):
-    res = piazzi.bfgs(lambda x: scale * rosenbrock(x), torch.tensor([-1.2, 1.0], dtype=torch.float64), max_iter=500)
+    res = piazzi.bfgs(lambda x: scale * rosen(x), torch.tensor([-1.2, 1.0], dtype=torch.float64), max_iter=500)
     assert torch.allclose(res.x, torch.ones(2, dtype=torch.float64), atol=1e-4)
 
 
 def test_bfgs_float32_converges():
-    res = piazzi.bfgs(rosenbrock, torch.tensor([-1.2, 1.0]), max_iter=200)
+    res = piazzi.bfgs(rosen, torch.tensor([-1.2, 1.0]), max_iter=200)
     assert res.converged
     assert torch.allclose(res.x, torch.ones(2), atol=1e-3)
 
@@ -99,7 +96,7 @@ def test_bfgs_on_a_manifold_with_x_scale():
 
 
 def test_bfgs_reports_counts():
-    res = piazzi.bfgs(rosenbrock, torch.tensor([-1.2, 1.0], dtype=torch.float64), max_iter=500)
+    res = piazzi.bfgs(rosen, torch.tensor([-1.2, 1.0], dtype=torch.float64), max_iter=500)
     assert res.n_fun_grad > 0 and res.n_fun >= 0
     assert res.n_system == 0
 
@@ -114,7 +111,7 @@ def test_a_failed_line_search_discards_the_matrix_and_the_run_recovers(line_sear
     def fun(x):
         evaluations.append(1)
         # Every trial of one line search (up to max_backtracks + 1 = 11) is not finite, a few iterations in.
-        return rosenbrock(x) * float("inf") if 6 <= len(evaluations) <= 20 else rosenbrock(x)
+        return rosen(x) * float("inf") if 6 <= len(evaluations) <= 20 else rosen(x)
 
     seen = []
     res = piazzi.bfgs(
@@ -133,7 +130,7 @@ def test_a_non_finite_start_stops_at_once():
 def test_bfgs_callback_sees_every_iteration_and_can_stop():
     seen = []
     res = piazzi.bfgs(
-        rosenbrock,
+        rosen,
         torch.tensor([-1.2, 1.0], dtype=torch.float64),
         callback=lambda info: seen.append(info) or len(seen) == 3,
     )
@@ -142,20 +139,20 @@ def test_bfgs_callback_sees_every_iteration_and_can_stop():
 
 def test_minimize_runs_bfgs_with_x_scale_and_rejects_bounds():
     x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
-    res = piazzi.minimize(rosenbrock, x0, "bfgs", x_scale=1.0, options={"max_iter": 200})
+    res = piazzi.minimize(rosen, x0, "bfgs", x_scale=1.0, options={"max_iter": 200})
     assert res.converged
     assert "bfgs" in piazzi.MINIMIZE_METHODS
     with pytest.raises(ValueError, match="bounds"):
-        piazzi.minimize(rosenbrock, x0, "bfgs", bounds=(-2.0, 2.0))
+        piazzi.minimize(rosen, x0, "bfgs", bounds=(-2.0, 2.0))
 
 
 @pytest.mark.parametrize("history_size", [0, -1])
 def test_lbfgs_rejects_a_history_size_below_one(history_size):
     with pytest.raises(ValueError, match="history_size"):
-        piazzi.lbfgs(rosenbrock, torch.zeros(2), history_size=history_size)
+        piazzi.lbfgs(rosen, torch.zeros(2), history_size=history_size)
 
 
 @pytest.mark.parametrize("bounds", [None, (-2.0, 2.0)])
 def test_lbfgs_rejects_history_size_none_instead_of_running_bfgs(bounds):
     with pytest.raises(TypeError, match=r"piazzi\.bfgs"):
-        piazzi.lbfgs(rosenbrock, torch.zeros(2), history_size=None, bounds=bounds)
+        piazzi.lbfgs(rosen, torch.zeros(2), history_size=None, bounds=bounds)

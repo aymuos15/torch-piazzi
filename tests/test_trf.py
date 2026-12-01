@@ -17,7 +17,7 @@ import math
 
 import pytest
 import torch
-from problems import F64, fun_2d_trivial, fun_broyden_tridiagonal, fun_rosenbrock, fun_trivial
+from problems import fun_2d_trivial, fun_broyden_tridiagonal, fun_rosenbrock, fun_trivial
 
 import piazzi
 from piazzi._trf import _cl_scaling, _default_radius, _make_strictly_feasible
@@ -30,13 +30,18 @@ NEEDS_CG = pytest.mark.skipif(
 
 
 def t(*values):
-    return torch.tensor(values, dtype=F64)
+    return torch.tensor(values, dtype=torch.float64)
 
 
 def optimality(fun, x, lb, ub):
     """SciPy's optimality for ``trf``: the max-norm of the scaled gradient ``v * g``."""
     g = piazzi.residual_model(fun)(x).g
-    v, _ = _cl_scaling(x, g, torch.as_tensor(lb, dtype=F64).expand_as(x), torch.as_tensor(ub, dtype=F64).expand_as(x))
+    v, _ = _cl_scaling(
+        x,
+        g,
+        torch.as_tensor(lb, dtype=torch.float64).expand_as(x),
+        torch.as_tensor(ub, dtype=torch.float64).expand_as(x),
+    )
     return (v * g).abs().max().item()
 
 
@@ -123,7 +128,7 @@ def test_bounds_shape(tr_solver):
 )
 def test_rosenbrock_bounds(x0, lb, ub, tr_solver, damping):
     """SciPy: test_rosenbrock_bounds (x_scale 'jac' is damping='marquardt')."""
-    bounds = (torch.as_tensor(lb, dtype=F64), torch.as_tensor(ub, dtype=F64))
+    bounds = (torch.as_tensor(lb, dtype=torch.float64), torch.as_tensor(ub, dtype=torch.float64))
     bounds = tuple(b.expand(2).clone() if b.dim() == 0 else b for b in bounds)
     # SciPy's xtol is 1e-8: piazzi's step_tol (absolute, 1e-5 by default) is tightened to match.
     res = run(fun_rosenbrock, t(*x0), bounds, tr_solver=tr_solver, damping=damping, gtol=1e-8, step_tol=1e-10)
@@ -134,10 +139,10 @@ def test_rosenbrock_bounds(x0, lb, ub, tr_solver, damping):
 def broyden_with_bounds(n=100, seed=123440):
     """SciPy's BroydenTridiagonal with random bounds around x0 = -1 (from a ``torch.Generator``)."""
     g = torch.Generator().manual_seed(seed)
-    noise = lambda: 0.1 * torch.randn(n, generator=g, dtype=F64)  # noqa: E731
-    lb = torch.linspace(-2, -1.5, n, dtype=F64) + noise()
-    ub = torch.linspace(-0.8, 0.0, n, dtype=F64) + noise()
-    x0 = -torch.ones(n, dtype=F64) + noise()
+    noise = lambda: 0.1 * torch.randn(n, generator=g, dtype=torch.float64)  # noqa: E731
+    lb = torch.linspace(-2, -1.5, n, dtype=torch.float64) + noise()
+    ub = torch.linspace(-0.8, 0.0, n, dtype=torch.float64) + noise()
+    x0 = -torch.ones(n, dtype=torch.float64) + noise()
     return _make_strictly_feasible(x0, lb, ub, rstep=1e-10), lb, ub
 
 
@@ -169,7 +174,7 @@ def test_gh_19103():
     y = torch.cat([y, t(4, 4, 6, 9, 7, 2, 7, 8, 2, 13, 9, 8, 11, 10, 13, 14, 19, 11, 15, 18, 26, 19, 32, 29)])
     y = torch.cat([y, t(28, 36, 32, 35, 36, 43, 52, 32, 58, 56, 52, 67, 53, 72, 88, 77, 95, 94, 84, 86, 101)])
     y = torch.cat([y, t(107, 108, 118, 96, 115, 138, 137)])
-    xdata = torch.arange(y.numel(), dtype=F64) * 0.1
+    xdata = torch.arange(y.numel(), dtype=torch.float64) * 0.1
 
     def exponential(p):
         a, b, x0 = p
@@ -188,11 +193,11 @@ def test_gh_19103():
 def test_unbounded_rosenbrock_converges(tr_solver, damping):
     res = run(fun_rosenbrock, t(-1.2, 1.0), tr_solver=tr_solver, damping=damping)
     assert res.converged, res.message
-    assert torch.allclose(res.x, torch.ones(2, dtype=F64), atol=1e-6)
+    assert torch.allclose(res.x, torch.ones(2, dtype=torch.float64), atol=1e-6)
 
 
 def test_exact_and_subspace_agree_on_a_bounded_fit():
-    tt = torch.linspace(0, 1, 20, dtype=F64)
+    tt = torch.linspace(0, 1, 20, dtype=torch.float64)
     y = 2 * torch.exp(-3 * tt)
 
     def fun(p):
@@ -224,7 +229,7 @@ def test_float32_bounded_fit_matches_float64_and_stays_inside():
             bounds=bounds,
         )
 
-    res, ref = fit(torch.float32), fit(F64)
+    res, ref = fit(torch.float32), fit(torch.float64)
     assert res.converged and ref.converged, (res.message, ref.message)
     assert res.x.dtype == torch.float32 and 0 < res.x[0] < 2.0 and ref.x[0] < 2.0
     assert torch.allclose(res.x.double(), ref.x, atol=2e-3)
@@ -284,7 +289,7 @@ def test_sparse_h_with_the_subspace_solver_matches_the_dense_run():
     assert ((sparse.x > lb) & (sparse.x < ub)).all()
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, F64])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_start_on_a_bound_reaches_the_minimiser(dtype):
     """x0 on a bound is moved just inside it, so SciPy's initial radius is about 1e-10. In float32 the tiny first
     steps used to pass for a collapsed trust region ('predicted decrease below rounding noise', x = 1.9e-6)."""
@@ -319,13 +324,11 @@ def test_default_radius_follows_the_marquardt_scaling():
 def test_a_singular_h_in_the_subspace_solver_does_not_crash():
     """Ceres's Gulf problem from a scaled start made the linear solve of the subspace solver singular, which raised
     LinAlgError instead of falling back to a ridged solve or the Cauchy step."""
-    from problems_mgh import MGH
+    import piazzi.benchmark
 
-    gulf = next(p for p in MGH if p.number == 11)
-    bounds = (torch.tensor(gulf.lb, dtype=F64), torch.tensor(gulf.ub, dtype=F64))
+    gulf = piazzi.benchmark.get_problem("mgh.pb11")
     for trial in (1, 2):
-        x0 = torch.minimum(torch.maximum(torch.tensor(gulf.x0, dtype=F64) * 10.0**trial, bounds[0]), bounds[1])
-        res = run(gulf.fun, x0, bounds, tr_solver="subspace", step_tol=1e-12, max_iter=1000)
+        res = run(gulf.fun, gulf.starts[trial], gulf.bounds, tr_solver="subspace", step_tol=1e-12, max_iter=1000)
         assert torch.isfinite(res.fun), res.message
 
 

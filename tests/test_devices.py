@@ -11,6 +11,7 @@ to the objective's own device and dtype.
 
 import pytest
 import torch
+from problems import rosen
 
 import piazzi
 
@@ -78,10 +79,6 @@ def test_batched_least_squares(device, dtype, placement):
     assert res.converged.device == targets.device
     assert res.n_system.device == targets.device
     assert res.converged.all(), res.message
-
-
-def rosen(x):
-    return (100 * (x[1:] - x[:-1] ** 2) ** 2 + (1 - x[:-1]) ** 2).sum()
 
 
 @device_dtype

@@ -4,6 +4,7 @@ import sys
 
 import pytest
 import torch
+from problems import fun_rosenbrock
 
 import piazzi
 
@@ -23,10 +24,6 @@ def exp_fit(dtype=torch.float64):
     t = torch.linspace(0, 4, 40, dtype=dtype)
     y = (THETA.to(dtype)[0] * torch.exp(-THETA.to(dtype)[1] * t)) + 0.01 * torch.sin(7 * t)
     return (lambda th: th[0] * torch.exp(-th[1] * t) - y), torch.tensor([2.0, 1.0], dtype=dtype)
-
-
-def rosenbrock_residuals(x):
-    return torch.stack([10 * (x[1] - x[0] ** 2), 1 - x[0]])
 
 
 def test_import_piazzi_does_not_load_pypose():
@@ -128,22 +125,20 @@ def test_accepts_pypose_objects():
 def test_gauss_newton_uphill_step_is_not_taken():
     # PyPose's Gauss-Newton has no line search: the first full step from here raises the cost.
     x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
-    res = pzp.least_squares(rosenbrock_residuals, x0, method="gn")
+    res = pzp.least_squares(fun_rosenbrock, x0, method="gn")
     assert not res.converged and "did not decrease" in res.message
     assert torch.equal(res.x, x0)
-    assert float(res.fun) == pytest.approx(0.5 * float(rosenbrock_residuals(x0).square().sum()))
+    assert float(res.fun) == pytest.approx(0.5 * float(fun_rosenbrock(x0).square().sum()))
 
 
 @needs_pypose
 def test_levenberg_marquardt_never_returns_a_worse_point():
     x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
-    f0 = 0.5 * float(rosenbrock_residuals(x0).square().sum())
-    res = pzp.least_squares(
-        rosenbrock_residuals, x0, strategy="constant", strategy_options={"damping": 1e-3}, solver="lstsq"
-    )
+    f0 = 0.5 * float(fun_rosenbrock(x0).square().sum())
+    res = pzp.least_squares(fun_rosenbrock, x0, strategy="constant", strategy_options={"damping": 1e-3}, solver="lstsq")
     assert float(res.fun) <= f0
-    assert float(res.fun) == pytest.approx(0.5 * float(rosenbrock_residuals(res.x).square().sum()))
-    res = pzp.least_squares(rosenbrock_residuals, x0, strategy="adaptive")
+    assert float(res.fun) == pytest.approx(0.5 * float(fun_rosenbrock(res.x).square().sum()))
+    res = pzp.least_squares(fun_rosenbrock, x0, strategy="adaptive")
     assert res.converged, res.message
     assert torch.allclose(res.x, torch.ones(2, dtype=torch.float64), atol=1e-6)
 

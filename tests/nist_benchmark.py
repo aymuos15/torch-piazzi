@@ -1,8 +1,9 @@
 """The NIST StRD benchmark of ``notebooks/nist_strd.ipynb``, for the slow regression test.
 
-The notebook is the single source of the problems, the scoring and the solver settings: the cells
-tagged ``nist-definitions``, ``nist-loader``, ``nist-scoring`` and ``nist-solvers`` are executed
-here, so a change to a model or a solver setting in the notebook is a change to the benchmark.
+The problems are those of ``piazzi.benchmark`` (``nist.strd.*``), and the notebook is the single source of
+the scoring and the solver settings: the cells tagged ``nist-definitions``, ``nist-loader``, ``nist-scoring``
+and ``nist-solvers`` are executed here, so a change to a solver setting in the notebook is a change to the
+benchmark.
 Only piazzi's own solvers are benchmarked (the notebook's SciPy runs are left out).
 
 The baseline, ``tests/nist_baseline.json``, holds for every run (solver, problem, start) the
@@ -27,10 +28,10 @@ from pathlib import Path
 import torch
 
 import piazzi
+import piazzi.benchmark
 
 ROOT = Path(__file__).resolve().parent.parent
 NOTEBOOK = ROOT / "notebooks" / "nist_strd.ipynb"
-DATA = ROOT / "data" / "downloads" / "nist"  # the notebook's cache of the NIST files, ignored by git
 BASELINE = Path(__file__).with_name("nist_baseline.json")
 TAGS = ("nist-definitions", "nist-loader", "nist-scoring", "nist-solvers")
 
@@ -59,7 +60,6 @@ class Benchmark:
         }
         with contextlib.redirect_stdout(io.StringIO()):  # the loader cell prints a table
             exec(source["nist-definitions"], self.namespace)
-            self.namespace["CACHE"] = DATA
             exec(source["nist-loader"], self.namespace)
             exec(source["nist-scoring"], self.namespace)
             exec(source["nist-solvers"], self.namespace)

@@ -1,5 +1,6 @@
 import pytest
 import torch
+from problems import rosen
 
 import piazzi
 
@@ -15,10 +16,6 @@ needs_scipy = pytest.mark.skipif(pzs is None, reason="SciPy is not installed")
 ONES = torch.ones(2, dtype=torch.float64)
 
 
-def rosenbrock(x):
-    return (1 - x[0]) ** 2 + 100 * (x[1] - x[0] ** 2) ** 2
-
-
 @pytest.fixture
 def x0():
     return torch.tensor([-1.2, 1.0], dtype=torch.float64)
@@ -29,17 +26,17 @@ def x0():
 
 def test_minimize_dispatches_to_lbfgs(x0):
     options = {"max_iter": 500, "step_tol": 1e-10}
-    res = piazzi.minimize(rosenbrock, x0, options=options)
-    ref = piazzi.lbfgs(rosenbrock, x0, **options)
+    res = piazzi.minimize(rosen, x0, options=options)
+    ref = piazzi.lbfgs(rosen, x0, **options)
     assert torch.equal(res.x, ref.x) and res.n_fun_grad == ref.n_fun_grad
     assert torch.allclose(res.x, ONES, atol=1e-4)
-    assert torch.equal(piazzi.minimize(rosenbrock, x0, method="LBFGS", options=options).x, ref.x)
+    assert torch.equal(piazzi.minimize(rosen, x0, method="LBFGS", options=options).x, ref.x)
 
 
 def test_minimize_aux_and_callback(x0):
     seen = []
     res = piazzi.minimize(
-        lambda x: (rosenbrock(x), {"x0": x[0]}),
+        lambda x: (rosen(x), {"x0": x[0]}),
         x0,
         has_aux=True,
         callback=lambda info: seen.append(info.iteration),
@@ -50,7 +47,7 @@ def test_minimize_aux_and_callback(x0):
 
 def test_minimize_unknown_method(x0):
     with pytest.raises(ValueError, match="lbfgs"):
-        piazzi.minimize(rosenbrock, x0, method="newton")
+        piazzi.minimize(rosen, x0, method="newton")
 
 
 # piazzi.scipy.minimize
@@ -59,7 +56,7 @@ def test_minimize_unknown_method(x0):
 @needs_scipy
 @pytest.mark.parametrize("method", [None, "BFGS", "L-BFGS-B", "CG"])
 def test_scipy_first_order_methods(method, x0):
-    res = pzs.minimize(rosenbrock, x0, method=method, options={"gtol": 1e-9} if method != "L-BFGS-B" else None)
+    res = pzs.minimize(rosen, x0, method=method, options={"gtol": 1e-9} if method != "L-BFGS-B" else None)
     assert res.converged, res.message
     assert torch.allclose(res.x, ONES, atol=1e-4)
     assert res.fun.item() == pytest.approx(res.raw.fun)
@@ -77,7 +74,7 @@ def test_scipy_first_order_methods(method, x0):
     ],
 )
 def test_scipy_second_order_methods(method, kw, x0):
-    res = pzs.minimize(rosenbrock, x0, method=method, **kw)
+    res = pzs.minimize(rosen, x0, method=method, **kw)
     assert torch.allclose(res.x, ONES, atol=1e-4), res.message
 
 
@@ -90,15 +87,15 @@ def test_scipy_callable_derivatives_match_autodiff(x0):
         H = torch.tensor([[1200 * x[0] ** 2 - 400 * x[1] + 2, -400 * x[0]], [-400 * x[0], 200.0]], dtype=x.dtype)
         return H @ p
 
-    a = pzs.minimize(rosenbrock, x0, method="trust-ncg", jac=grad, hessp=hessp)
-    b = pzs.minimize(rosenbrock, x0, method="trust-ncg", hessp="autodiff")
+    a = pzs.minimize(rosen, x0, method="trust-ncg", jac=grad, hessp=hessp)
+    b = pzs.minimize(rosen, x0, method="trust-ncg", hessp="autodiff")
     assert torch.allclose(a.x, b.x, atol=1e-10)
     assert a.n_fun == a.raw.nfev and a.n_fun_grad == a.raw.njev
 
 
 @needs_scipy
 def test_scipy_finite_difference_jac(x0):
-    res = pzs.minimize(rosenbrock, x0, method="BFGS", jac="2-point")
+    res = pzs.minimize(rosen, x0, method="BFGS", jac="2-point")
     assert torch.allclose(res.x, ONES, atol=1e-3)
     assert res.n_fun == res.raw.nfev
 
@@ -124,8 +121,8 @@ def test_scipy_keeps_shape_dtype_aux_and_converts_bounds():
 
 @needs_scipy
 def test_scipy_matches_native_minimize(x0):
-    ref = piazzi.minimize(rosenbrock, x0, options={"max_iter": 500, "step_tol": 1e-12})
-    res = pzs.minimize(rosenbrock, x0, method="BFGS", options={"gtol": 1e-10})
+    ref = piazzi.minimize(rosen, x0, options={"max_iter": 500, "step_tol": 1e-12})
+    res = pzs.minimize(rosen, x0, method="BFGS", options={"gtol": 1e-10})
     assert torch.allclose(res.x, ref.x, atol=1e-5)
 
 
@@ -153,9 +150,9 @@ def test_scipy_args_are_bound():
 @needs_scipy
 def test_scipy_rejects_complex_step(x0):
     with pytest.raises(ValueError, match="complex-step"):
-        pzs.minimize(rosenbrock, x0, jac="cs")
+        pzs.minimize(rosen, x0, jac="cs")
     with pytest.raises(ValueError, match="complex-step"):
-        pzs.minimize(rosenbrock, x0, method="trust-constr", hess="cs")
+        pzs.minimize(rosen, x0, method="trust-constr", hess="cs")
 
 
 @needs_scipy
@@ -181,7 +178,7 @@ def test_scipy_gradient_free_methods_get_no_gradient(method, x0):
 
     def fun(x):
         calls.append(x.requires_grad)
-        return rosenbrock(x)
+        return rosen(x)
 
     res = pzs.minimize(fun, x0, method=method)  # SciPy would warn about an unused gradient
     assert res.n_fun_grad == 0 and res.n_fun in (len(calls), len(calls) - 1)  # final re-evaluation not counted
@@ -197,14 +194,14 @@ def test_scipy_counts_hessian_evaluations(method, kind, x0):
 
     def hess(x):
         calls.append(None)
-        return torch.autograd.functional.hessian(rosenbrock, x)
+        return torch.autograd.functional.hessian(rosen, x)
 
     def hessp(x, p):
         return hess(x) @ p
 
-    res = pzs.minimize(rosenbrock, x0, method=method, **{kind: hess if kind == "hess" else hessp})
+    res = pzs.minimize(rosen, x0, method=method, **{kind: hess if kind == "hess" else hessp})
     assert res.n_system == len(calls) > 0
-    ref = pzs.minimize(rosenbrock, x0, method=method, **{kind: "autodiff"})
+    ref = pzs.minimize(rosen, x0, method=method, **{kind: "autodiff"})
     assert ref.n_system == res.n_system  # the same path, so the same count with autodiff
 
 
@@ -215,7 +212,7 @@ def test_scipy_finite_differences_are_value_only_calls(jac, x0):
 
     def fun(x):
         calls.append(None)
-        return rosenbrock(x)
+        return rosen(x)
 
     res = pzs.minimize(fun, x0, method="BFGS", jac=jac)
     assert res.n_fun_grad == 0
@@ -230,10 +227,10 @@ def test_scipy_callback_gets_iteration_info_and_can_stop(x0):
         seen.append(info)
         return info.iteration == 4
 
-    res = pzs.minimize(lambda x: (rosenbrock(x), {"x0": x[0] * 1}), x0, method="BFGS", has_aux=True, callback=callback)
+    res = pzs.minimize(lambda x: (rosen(x), {"x0": x[0] * 1}), x0, method="BFGS", has_aux=True, callback=callback)
     assert len(seen) == 5 and res.n_iter == 5 and not res.converged
     assert all(isinstance(info, piazzi.IterationInfo) for info in seen)
-    assert seen[0].fun_start.item() == pytest.approx(rosenbrock(x0).item())
+    assert seen[0].fun_start.item() == pytest.approx(rosen(x0).item())
     assert seen[-1].aux is not None and torch.equal(seen[-1].aux["x0"], seen[-1].x[0])
     assert torch.equal(seen[-1].x, res.x)
 
@@ -260,8 +257,8 @@ def test_scipy_hessians_default_to_autodiff(method, x0):
 @needs_scipy
 def test_scipy_newton_cg_default_needs_no_extra_gradients(x0):
     """SciPy's default would approximate ``H p`` by finite differences of the gradient, calling ``jac`` more."""
-    auto = pzs.minimize(rosenbrock, x0, method="Newton-CG")
-    fd = pzs.minimize(rosenbrock, x0, method="Newton-CG", hess=None)
+    auto = pzs.minimize(rosen, x0, method="Newton-CG")
+    fd = pzs.minimize(rosen, x0, method="Newton-CG", hess=None)
     assert auto.n_system > 0 and fd.n_system == 0
     assert auto.n_fun_grad < fd.n_fun_grad
 
@@ -269,13 +266,13 @@ def test_scipy_newton_cg_default_needs_no_extra_gradients(x0):
 @needs_scipy
 def test_scipy_explicit_hessian_choices_are_respected(x0):
     with pytest.raises(ValueError, match="Hessian"):
-        pzs.minimize(rosenbrock, x0, method="trust-exact", hess=None)  # SciPy's behaviour, on request
+        pzs.minimize(rosen, x0, method="trust-exact", hess=None)  # SciPy's behaviour, on request
     # Giving one of the two leaves the other to SciPy, not to autodiff
-    res = pzs.minimize(rosenbrock, x0, method="trust-constr", hess=scipy.optimize.BFGS())
+    res = pzs.minimize(rosen, x0, method="trust-constr", hess=scipy.optimize.BFGS())
     assert res.converged and res.n_system == 0
-    res = pzs.minimize(rosenbrock, x0, method="Newton-CG", hess="autodiff")
+    res = pzs.minimize(rosen, x0, method="Newton-CG", hess="autodiff")
     assert res.n_system > 0
-    assert pzs.minimize(rosenbrock, x0, method="BFGS").n_system == 0
+    assert pzs.minimize(rosen, x0, method="BFGS").n_system == 0
 
 
 @needs_scipy
@@ -285,7 +282,7 @@ def test_scipy_autodiff_hessp_reuses_the_gradient_graph(x0):
 
     def fun(x):
         calls.append(None)
-        return rosenbrock(x)
+        return rosen(x)
 
     res = pzs.minimize(fun, x0, method="Newton-CG")
     assert res.converged and res.n_system > 0
@@ -295,7 +292,7 @@ def test_scipy_autodiff_hessp_reuses_the_gradient_graph(x0):
 @needs_scipy
 def test_scipy_hessian_defaults_with_args_float32_and_callable_method(x0):
     def fun(x, c):
-        return rosenbrock(x) * c
+        return rosen(x) * c
 
     res = pzs.minimize(fun, x0, method="trust-ncg", args=(2.0,))
     assert res.converged and res.n_system > 0
@@ -308,7 +305,7 @@ def test_scipy_hessian_defaults_with_args_float32_and_callable_method(x0):
         received.update(hess=hess, hessp=hessp)
         return scipy.optimize.OptimizeResult(x=x0, fun=fun(x0), success=True, message="", nit=0)
 
-    pzs.minimize(rosenbrock, x0, method=custom)
+    pzs.minimize(rosen, x0, method=custom)
     assert received == {"hess": None, "hessp": None}  # a callable method gets SciPy's default
 
 
@@ -316,4 +313,4 @@ def test_scipy_hessian_defaults_with_args_float32_and_callable_method(x0):
 @pytest.mark.parametrize("method", ["trust-exact", "dogleg"])
 def test_scipy_matrix_methods_reject_hessp_only(method, x0):
     with pytest.raises(ValueError, match="Hessian matrix"):
-        pzs.minimize(rosenbrock, x0, method=method, hessp="autodiff")
+        pzs.minimize(rosen, x0, method=method, hessp="autodiff")
