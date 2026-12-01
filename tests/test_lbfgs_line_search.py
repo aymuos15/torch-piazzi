@@ -51,6 +51,7 @@ import torch
 from problems import SCALAR_PROBLEMS, rosen
 
 import piazzi
+from piazzi import _line_search
 
 SEARCHES = ["armijo", "strong_wolfe", "hager_zhang"]
 OPTIONS = {"max_iter": 500, "step_tol": 1e-12}
@@ -87,6 +88,41 @@ def test_strong_wolfe_rejects_inconsistent_constants(c1, c2):
 def test_unknown_line_search():
     with pytest.raises(ValueError, match="line_search"):
         piazzi.lbfgs(rosen, torch.zeros(2, dtype=torch.float64), line_search="exact")
+
+
+@pytest.mark.parametrize(
+    ("losses", "expected_ok", "checked_trial"),
+    [((0.1,), True, []), ((2.0, 0.0), True, []), ((2.0, 3.0), False, [1.0]), ((math.nan, 3.0), False, [])],
+)
+def test_armijo_checks_first_trial_resolution_only_on_failure(monkeypatch, losses, expected_ok, checked_trial):
+    checked = []
+    values = iter(losses)
+
+    def check_resolution(manifold, x, trial):
+        checked.append(trial.item())
+        return True
+
+    monkeypatch.setattr(_line_search, "unmoved", check_resolution)
+    *_, first_unmoved, search_ok = _line_search.armijo_search(
+        x=torch.zeros(1),
+        f_val=1.0,
+        d=torch.ones(1),
+        t=1.0,
+        gtd=-1.0,
+        used_memory=True,
+        manifold=None,
+        c1=1e-4,
+        max_backtracks=1,
+        eval_trial=lambda x: (x.new_tensor(next(values)), None, x),
+        eval_value=None,
+        accept=lambda pending: pending,
+        reject=lambda pending: None,
+        retract=lambda manifold, x, step: x + step,
+        value_fun=None,
+    )
+    assert search_ok is expected_ok
+    assert checked == checked_trial
+    assert first_unmoved is bool(checked)
 
 
 def test_strong_wolfe_counts_every_evaluation_as_value_and_gradient():

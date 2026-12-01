@@ -56,6 +56,8 @@ class LimitedMemory:
         self.size = size
         self.S: list[torch.Tensor] = []
         self.Y: list[torch.Tensor] = []
+        self._rho: list[torch.Tensor] = []
+        self._scale: torch.Tensor | None = None
 
     def __bool__(self) -> bool:
         return bool(self.S)
@@ -63,26 +65,37 @@ class LimitedMemory:
     def clear(self) -> None:
         self.S.clear()
         self.Y.clear()
+        self._rho.clear()
+        self._scale = None
 
     def update(self, s: torch.Tensor, y: torch.Tensor) -> None:
         self.S.append(s)
         self.Y.append(y)
+        self._scale = None
         if len(self.S) > self.size:
             self.S.pop(0)
             self.Y.pop(0)
+            if self._rho:
+                self._rho.pop(0)
 
     def direction(self, g: torch.Tensor) -> torch.Tensor:
         """``-H g`` for the inverse Hessian ``H`` of the stored pairs, with ``H = (s.y / y.y) I`` before them."""
+        # Fill the cache lazily: L-BFGS-B reads the pairs directly and does not use these coefficients.
+        for i in range(len(self._rho), len(self.S)):
+            self._rho.append(1.0 / torch.dot(self.Y[i], self.S[i]))
+        pairs = list(zip(self.S, self.Y, self._rho, strict=True))
         qv = -g
         alphas = []
-        for s_, y_ in reversed(list(zip(self.S, self.Y, strict=True))):
-            rho = 1.0 / torch.dot(y_, s_)
+        for s_, y_, rho in reversed(pairs):
             a = rho * torch.dot(s_, qv)
             qv = qv - a * y_
-            alphas.append((rho, a))
-        if self.S:
-            qv = qv * (torch.dot(self.S[-1], self.Y[-1]) / torch.dot(self.Y[-1], self.Y[-1]))
-        for (s_, y_), (rho, a) in zip(zip(self.S, self.Y, strict=True), reversed(alphas), strict=True):
+            alphas.append(a)
+        if pairs:
+            if self._scale is None:
+                s, y, _ = pairs[-1]
+                self._scale = torch.dot(s, y) / torch.dot(y, y)
+            qv = qv * self._scale
+        for (s_, y_, rho), a in zip(pairs, reversed(alphas), strict=True):
             b = rho * torch.dot(y_, qv)
             qv = qv + s_ * (a - b)
         return qv
@@ -268,15 +281,16 @@ def quasi_newton(
             mem.clear()
             d = box_direction(False) if bounded else -g
             gtd = torch.dot(g, d).item()
-        t = lr if mem else lr * min(1.0, 1.0 / max(g.abs().sum().item(), 1e-12))
-        t = min(t, max_step / max(d.abs().max().item(), 1e-12))
         used_memory = bool(mem)
+        t = lr if used_memory else lr * min(1.0, 1.0 / max(g.abs().sum().item(), 1e-12))
+        d_max = d.abs().max().item()
+        t_cap = max_step / max(d_max, 1e-12)
+        t = min(t, t_cap)
         # The extrapolating searches may not step past max_step, nor (as in L-BFGS-B, after the first
         # iteration) past the box along d: a step of 1 reaches the boundary of the Cauchy-subspace point.
-        t_cap = max_step / max(d.abs().max().item(), 1e-12)
-        if bounded and it > 0:
+        if bounded and it > 0 and line_search != "armijo":
             t_cap = min(t_cap, feasible_step(x, d, lb, ub))
-        pred, step0 = -t * gtd, t * d.abs().max().item()
+        pred, step0 = -t * gtd, t * d_max
         step0_small = step0 < step_tol or (xtol > 0 and relative_step_small(xtol, x, retract(manifold, x, t * d)))
 
         # ---- line search ----
@@ -347,14 +361,16 @@ def quasi_newton(
             # prediction say nothing about the distance to the minimiser, keep the verdict of the
             # last such failure, even across a steepest-descent step that succeeded on noise.
             noise = 8 * torch.finfo(f.dtype).eps * abs(f_val)
-            flat = math.isfinite(f_new.item()) and f_new.item() <= f_val + noise
             verdict = None
             if first_unmoved:
                 verdict = "step below the resolution of x"
-            elif flat and step0_small:
-                verdict = "step below step_tol"
-            elif flat and pred <= noise:
-                verdict = "predicted decrease below rounding noise"
+            else:
+                f_new_value = f_new.item()
+                if math.isfinite(f_new_value) and f_new_value <= f_val + noise:
+                    if step0_small:
+                        verdict = "step below step_tol"
+                    elif pred <= noise:
+                        verdict = "predicted decrease below rounding noise"
             if used_memory or stalled is None:
                 stalled, x_stalled = verdict, x
             if fails >= 2 or not used_memory:
@@ -418,16 +434,16 @@ def quasi_newton(
         # where the loss's absolute noise makes backtracked steps succeed on noise, the full
         # steps measured 0.25 to 171 ulps), or if it made no measurable progress (at a minimiser
         # the Armijo bound can round to the loss itself, so a step that changes nothing passes).
-        step = s_vec.abs().max().item()
-        no_progress = f_start.item() - f.item() <= 8 * torch.finfo(f.dtype).eps * abs(f_start.item())
-        full_near = within(manifold, x_prev, x_first, NEAR_ULPS * torch.finfo(x.dtype).eps)
-        step_small = step < step_tol or relative_step_small(xtol, x_prev, x)
-        if used_memory and step_small and (step0_small or full_near or no_progress):
-            return mk_result(it + 1, True, "step below step_tol")
-        # Like step_tol, only a step from the L-BFGS memory counts: the unscaled steepest-descent step of
-        # the first iteration is tiny wherever the gradient is large, and says nothing about convergence.
-        if used_memory and function_change_small(ftol, f_start.item(), f.item()):
-            return mk_result(it + 1, True, "function change below ftol")
+        if used_memory:
+            step_small = (step_tol > 0 and s_vec.abs().max().item() < step_tol) or relative_step_small(xtol, x_prev, x)
+            if step_small and (step0_small or within(manifold, x_prev, x_first, NEAR_ULPS * torch.finfo(x.dtype).eps)):
+                return mk_result(it + 1, True, "step below step_tol")
+            if step_small or ftol > 0:
+                f_start_value, f_value = f_start.item(), f.item()
+                if step_small and f_start_value - f_value <= 8 * torch.finfo(f.dtype).eps * abs(f_start_value):
+                    return mk_result(it + 1, True, "step below step_tol")
+                if function_change_small(ftol, f_start_value, f_value):
+                    return mk_result(it + 1, True, "function change below ftol")
         if stop:
             return mk_result(it + 1, False, "stopped by callback")
     return mk_result(max_iter, False, "max_iter reached")
