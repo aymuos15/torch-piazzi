@@ -8,6 +8,7 @@ from typing import Any, cast
 import numpy as np
 import scipy.optimize
 import torch
+from torch.utils._pytree import tree_map_only
 
 from .._common import OptimizeResult, check_x0, detach_tree, split_aux
 from .._progress import with_progress
@@ -52,6 +53,10 @@ def minimize(
     The result is SciPy's: ``x`` is the point the method ends at, which is its best point for the
     monotone methods (line-search and trust-region ones; Nelder-Mead returns its best vertex) but not
     guaranteed otherwise. To be sure of the best point evaluated, track it in ``callback``.
+
+    Nelder-Mead, Powell, COBYLA and COBYQA evaluate the objective under ``torch.no_grad()``.
+    If SciPy requests an already evaluated point, including the final point, the wrapper
+    reuses the saved value and auxiliary output. Only actual objective calls count in ``n_fun``.
 
     Second-order information defaults to autograd, as the gradient does. With ``hess`` and
     ``hessp`` both left at ``"auto"``, ``"Newton-CG"``, ``"trust-ncg"`` and ``"trust-krylov"``
@@ -122,9 +127,10 @@ def minimize(
         or calls to a callable ``jac``, ``n_fun`` value-only ones (including
         finite-difference ones), and ``n_system`` Hessian or Hessian-vector product
         evaluations. ``converged`` is SciPy's ``success``, and ``raw`` is SciPy's own
-        result. ``fun`` and ``aux`` come from the last evaluation at SciPy's final ``x``; if
-        SciPy did not evaluate there last, the wrapper evaluates ``fun`` once more, which
-        the counts do not include.
+        result. ``fun`` and ``aux`` correspond to SciPy's final ``x``. For derivative-free
+        methods a saved evaluation is reused when available. For other methods, if SciPy did
+        not evaluate there last, the wrapper evaluates ``fun`` once more, which the counts
+        do not include.
 
     See Also:
         - :func:`piazzi.minimize`: the native interface with the same calling convention.
@@ -162,6 +168,7 @@ def minimize(
     last: dict[str, Any] = {}
     counts = {"fg": 0, "f": 0, "sys": 0}
     graph: dict[str, Any] = {}  # the last gradient with its graph, when Hessian-vector products will need it
+    gradient_free = isinstance(method, str) and method.lower() in GRADIENT_FREE
 
     def to_torch(xn):
         return n2t(xn, like).reshape(shape)
@@ -176,6 +183,38 @@ def minimize(
         record(xn, loss, aux)
         counts["f"] += count
         return loss.item()
+
+    def memoised_evaluation():
+        cpu_like = torch.empty(0, dtype=like.dtype, device="cpu")
+        saved_values: dict[bytes, tuple[float, torch.Tensor, Any]] = {}
+
+        def evaluate(xn):
+            # Key the point in the dtype the objective sees, before transferring it to the device.
+            point = None if like.dtype == torch.float64 else n2t(xn, cpu_like)
+            key = (
+                np.asarray(xn, dtype=np.float64).tobytes()
+                if point is None
+                else point.view(torch.uint8).numpy().tobytes()
+            )
+            if key not in saved_values:
+                x = to_torch(xn) if point is None else point.to(like.device).reshape(shape)
+                with torch.no_grad():
+                    loss, aux = split_aux(fun(x), has_aux)
+                stored_aux = tree_map_only(torch.Tensor, torch.Tensor.clone, detach_tree(aux))
+                saved_values[key] = loss.item(), loss.detach().clone(), stored_aux
+                counts["f"] += 1
+            return saved_values[key]
+
+        return evaluate
+
+    evaluate_value = memoised_evaluation() if gradient_free else None
+
+    def derivative_free_value(xn):
+        assert evaluate_value is not None
+        scalar_value, loss, aux = evaluate_value(xn)
+        if callback is not None:
+            record(xn, loss.clone(), tree_map_only(torch.Tensor, torch.Tensor.clone, aux))
+        return scalar_value
 
     def value_and_grad(xn):
         xg = to_torch(xn).requires_grad_(True)
@@ -192,11 +231,10 @@ def minimize(
         return split_aux(fun(x), has_aux)[0]
 
     # What SciPy gets for fun, jac, hess and hessp: callables, or values it understands.
-    scipy_fun: Callable = value
+    scipy_fun: Callable = derivative_free_value if gradient_free else value
     scipy_jac: Any = jac
     scipy_hess: Any = hess
     scipy_hessp: Any = hessp
-    gradient_free = isinstance(method, str) and method.lower() in GRADIENT_FREE
     if gradient_free and jac == "autodiff":
         scipy_jac = None
     elif jac == "autodiff":
@@ -274,7 +312,10 @@ def minimize(
         **kwargs,
     )
     # SciPy's final x is usually the last point evaluated; otherwise evaluate it once more.
-    if "x" not in last or not np.array_equal(last["x"], res.x):
+    if evaluate_value is not None:
+        _, loss, aux = evaluate_value(res.x)
+        record(res.x, loss, aux)
+    elif "x" not in last or not np.array_equal(last["x"], res.x):
         value(res.x, count=False)
     return OptimizeResult(
         x=to_torch(res.x),

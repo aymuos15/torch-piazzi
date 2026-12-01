@@ -177,12 +177,35 @@ def test_scipy_gradient_free_methods_get_no_gradient(method, x0):
     calls = []
 
     def fun(x):
-        calls.append(x.requires_grad)
+        assert not torch.is_grad_enabled() and not x.requires_grad
+        calls.append(tuple(x.tolist()))
         return rosen(x)
 
     res = pzs.minimize(fun, x0, method=method)  # SciPy would warn about an unused gradient
-    assert res.n_fun_grad == 0 and res.n_fun in (len(calls), len(calls) - 1)  # final re-evaluation not counted
-    assert not any(calls)
+    assert res.n_fun_grad == 0 and res.n_fun == len(calls) == len(set(calls))
+
+
+@needs_scipy
+def test_scipy_powell_reuses_aux_and_counts_for_the_returned_point():
+    calls, seen = [], []
+    aux_buffer = torch.empty(2, dtype=torch.float64)
+    target = torch.full_like(aux_buffer, 2)
+
+    def fun(x):
+        calls.append(tuple(x.tolist()))
+        aux_buffer.copy_(x)
+        return (x - target).square().sum(), {"point": aux_buffer}
+
+    def callback(info):
+        seen.append(info.n_fun)
+        assert info.n_fun == len(calls)
+        if info.aux is not None:
+            info.aux["point"].zero_()
+
+    res = pzs.minimize(fun, torch.zeros_like(target), method="Powell", has_aux=True, callback=callback)
+    assert res.converged and seen == sorted(seen)
+    assert res.n_fun == len(calls) == len(set(calls))
+    assert torch.equal(res.aux["point"], res.x)
 
 
 @needs_scipy

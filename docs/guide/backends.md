@@ -35,7 +35,7 @@ res = piazzi.minimize(cost, x0, method="torchmin-trust-exact")  # the same, by n
 - `callback(info)` gets an {class}`~piazzi.IterationInfo` and can stop the run by returning `True`, and `verbose=True` prints a table of the run as for the native solvers.
 - `bounds` may hold tensors, and other keyword arguments (`tol`, `constraints`, ...) go to SciPy, with SciPy's `options`.
 
-The wrappers count the calls they make rather than relaying SciPy's `nfev` / `njev` / `nhev`, so finite-difference evaluations are included in `n_fun`, and Hessian (or Hessian-vector product) evaluations appear in `n_system`.
+The wrappers count the calls they make rather than relaying SciPy's `nfev` / `njev` / `nhev`, so finite-difference evaluations are included in `n_fun`, and Hessian (or Hessian-vector product) evaluations appear in `n_system`. Derivative-free minimisers run the objective under `torch.no_grad()` and count each evaluated point in `n_fun`. Repeated requests for a point, including the final point, use its saved loss and auxiliary output.
 
 SciPy works in float64 on the CPU; the wrappers convert at each call, and `fun` runs in the dtype and on the device of `x0`. The SciPy wrappers do not support `manifold=`.
 

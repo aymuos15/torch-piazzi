@@ -430,6 +430,21 @@ def test_scipy_wrappers_return_to_the_device(device, dtype):
     assert_result(res, device, dtype, EXP_SOLUTION)
     res = piazzi.scipy.minimize(rosen, tensor([-1.2, 1.0], device, dtype), method="BFGS")
     assert_result(res, device, dtype, torch.ones(2, dtype=torch.float64))
+    calls = []
+
+    def objective(x):
+        assert x.device.type == device and x.dtype == dtype
+        calls.append(tuple(x.tolist()))
+        return (x - 1).square().sum()
+
+    res = piazzi.scipy.minimize(
+        objective,
+        tensor([0.5, 1.5], device, dtype),
+        method="Nelder-Mead",
+        options={"xatol": 1e-7, "fatol": 1e-12},
+    )
+    assert_result(res, device, dtype, torch.ones(2, dtype=torch.float64))
+    assert res.n_fun == len(calls) == len(set(calls))
 
 
 @device_dtype
