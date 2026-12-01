@@ -2533,8 +2533,6 @@ torchmin = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "ipython" },
-    { name = "matplotlib" },
     { name = "pypose" },
     { name = "pyright", extra = ["nodejs"] },
     { name = "pytest" },
@@ -2587,8 +2585,6 @@ provides-extras = ["pypose", "scipy", "sparse", "torchmin"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "ipython", specifier = ">=8" },
-    { name = "matplotlib", specifier = ">=3.8.4" },
     { name = "pypose", specifier = ">=0.9" },
     { name = "pyright", extras = ["nodejs"], specifier = "==1.1.414" },
     { name = "pytest", specifier = ">=8" },

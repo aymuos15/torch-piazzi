@@ -49,7 +49,7 @@ Repository = "https://github.com/cai4cai/torch-piazzi"
 Issues = "https://github.com/cai4cai/torch-piazzi/issues"
 
 [dependency-groups]
-dev = ["ipython>=8", "matplotlib>=3.8.4", "pyright[nodejs]==1.1.414", "pypose>=0.9", "pytest>=8", "pytorch-minimize>=0.1.0", "ruff==0.17.6", "scipy>=1.11", "torchsparsegradutils>=0.2.7"]
+dev = ["pyright[nodejs]==1.1.414", "pypose>=0.9", "pytest>=8", "pytorch-minimize>=0.1.0", "ruff==0.17.6", "scipy>=1.11", "torchsparsegradutils>=0.2.7"]
 notebooks = [
     "ipywidgets>=8",
     "jupyterlab>=4",
@@ -127,4 +127,8 @@ convention = "google"
 [tool.pyright]
 # Type-check the library loosely (not strict mode, not the tests): see AGENTS.md.
 include = ["src"]
+# The notebook helpers need matplotlib and IPython, which only the notebooks and docs groups install: leaving them
+# out of the dev group keeps the CI jobs that use it (including the lowest-versions one, where an old matplotlib
+# warns at import) free of them.
+exclude = ["src/piazzi/benchmark/notebook.py"]
 typeCheckingMode = "standard"
