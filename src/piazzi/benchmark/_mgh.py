@@ -60,7 +60,8 @@ from ._problem import BenchmarkProblem, Builder
 
 REFERENCE = "Moré, Garbow and Hillstrom, Testing unconstrained optimization software, ACM Trans. Math. Softw. 7 (1981)"
 BOUNDS_REFERENCE = (
-    "bounds and constrained optimum of Gay (1984), as in Ceres Solver's examples/more_garbow_hillstrom.cc"
+    "the bounds are Gay's (1984); the constrained optimum is that of Ceres Solver's examples/more_garbow_hillstrom.cc "
+    "(3 residuals for Box three-dimensional and Gulf), and of Gay's table A.II for his own sizes"
 )
 
 Fun = Callable[[Tensor], Tensor]
@@ -104,9 +105,14 @@ def jennrich_sampson(m: int) -> Fun:
 
 
 def helical_valley(x: Tensor) -> Tensor:
-    # theta = arctan(x2 / x1) / (2 pi), plus 1/2 where x1 < 0
-    theta = torch.atan(x[1] / x[0]) / (2 * math.pi) + torch.where(
-        x[0] > 0, torch.zeros_like(x[0]), torch.full_like(x[0], 0.5)
+    # theta = arctan(x2 / x1) / (2 pi), plus 1/2 where x1 < 0, as in the paper. On x1 = 0 the paper does not define it:
+    # it is the limit from x1 > 0, 1/4 times the sign of x2. The quotient uses a safe denominator there, so that the
+    # branch that is not taken does not put a NaN in the gradient.
+    on_axis = x[0] == 0
+    q = x[1] / torch.where(on_axis, torch.ones_like(x[0]), x[0])
+    theta = torch.atan(q) / (2 * math.pi) + torch.where(x[0] < 0, torch.full_like(x[0], 0.5), torch.zeros_like(x[0]))
+    theta = torch.where(
+        on_axis, torch.where(x[1] >= 0, torch.full_like(x[0], 0.25), torch.full_like(x[0], -0.25)), theta
     )
     return torch.stack([10 * (x[2] - 10 * theta), 10 * (torch.sqrt(x[0] ** 2 + x[1] ** 2) - 1), x[2]])
 
@@ -771,10 +777,15 @@ def _build(
     spec: _Spec, dtype: torch.dtype, device: torch.device | str | None, bounded: bool = False, **parameters: int
 ) -> BenchmarkProblem:
     name = f"mgh.pb{spec.number}"
+    if not isinstance(bounded, bool):
+        raise TypeError(f"bounded must be True or False, not {bounded!r}")
     unknown = sorted(set(parameters) - set(spec.defaults))
     if unknown:
         known = ", ".join(spec.defaults) or "none"
         raise TypeError(f"{name} has no parameter {', '.join(unknown)} (its parameters: {known})")
+    for key, value in parameters.items():
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise TypeError(f"{name}: {key} must be an integer, not {value!r}")
     if bounded and spec.gay is None:
         raise ValueError(f"{name} has no bounds in the literature")
     given = {**spec.defaults, **parameters}

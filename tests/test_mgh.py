@@ -255,3 +255,45 @@ def test_the_nist_problems_named_after_mgh_are_the_same_problems():
         for _ in range(5):
             x = b.x0 * (1 + 0.1 * torch.randn(b.n, generator=gen, dtype=torch.float64))
             assert torch.allclose(a.fun(x).abs(), b.fun(x).abs(), rtol=1e-9, atol=1e-12), nist  # up to the sign
+
+
+# Regression tests of the review of the full set
+
+
+def test_the_helical_valley_is_defined_on_the_axis_x1_equals_0():
+    """The paper leaves theta undefined at x1 = 0 (atan(x2 / 0)): the value there is the limit from x1 > 0, 1/4 times
+    the sign of x2, so the residual is finite (it was NaN at the origin) and so is its Jacobian."""
+    pb = get_problem("mgh.pb7")
+    assert pb.fun is not None
+    f = torch.float64
+    assert pb.fun(torch.tensor([0.0, 0.0, 0.0], dtype=f)).tolist() == [-25.0, -10.0, 0.0]  # theta = 1/4
+    assert pb.fun(torch.tensor([0.0, -1.0, 0.0], dtype=f)).tolist() == [25.0, 0.0, 0.0]  # theta = -1/4
+    # (not at the origin: sqrt(x1^2 + x2^2) has a cone point there, and no Jacobian)
+    for x2 in (1.0, -1.0):
+        jacobian = torch.func.jacrev(pb.fun)(torch.tensor([0.0, x2, 0.5], dtype=f))
+        assert torch.isfinite(jacobian).all(), x2
+    # Elsewhere it is the paper's: continuous across x1 = 0 for x2 > 0, and the same as before at the start
+    near = pb.fun(torch.tensor([1e-9, 1.0, 0.0], dtype=f))
+    assert torch.allclose(near, pb.fun(torch.tensor([0.0, 1.0, 0.0], dtype=f)), atol=1e-6)
+    assert cost2(pb, pb.x0) == pytest.approx(F_AT_X0[7], rel=1e-9)
+
+
+def test_bounded_must_be_a_bool():
+    for value in ("no", 0, 1, None):
+        with pytest.raises(TypeError, match="bounded must be True or False"):
+            get_problem("mgh.pb3", bounded=value)
+    assert get_problem("mgh.pb3", bounded=False).bounds is None
+    assert get_problem("mgh.pb3", bounded=True).bounds is not None
+
+
+@pytest.mark.parametrize(("k", "parameters"), [(20, {"n": 6.0}), (11, {"m": 3.5}), (35, {"n": 5, "m": True})])
+def test_the_sizes_must_be_integers(k, parameters):
+    with pytest.raises(TypeError, match="must be an integer"):
+        get_problem(f"mgh.pb{k}", **parameters)
+
+
+def test_the_references_name_the_source_of_the_bounds_and_of_each_optimum():
+    pb = get_problem("mgh.pb12", bounded=True)
+    assert "Gay" in pb.reference
+    assert "Ceres" in pb.reference
+    assert "Gay's (1984)" in pb.reference and "table A.II" in pb.reference
