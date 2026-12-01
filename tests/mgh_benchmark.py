@@ -6,7 +6,7 @@ digits of the final cost (:meth:`piazzi.benchmark.BenchmarkProblem.log_relative_
 ``SOLVED`` digits.
 
 The baseline, ``tests/mgh_baseline.json``, holds for every run (solver, problem, start) the correct digits, whether the
-solver reported convergence, and the evaluations used; a run that raised has the name of the exception as ``error``.
+solver reported convergence, and the evaluations used; a run that raised a ``LinAlgError`` has its name as ``error``.
 Regenerate it with ``uv run python scripts/mgh_baseline.py`` and review the diff.
 The default (fast) test runs the runs that the baseline lists as solved with a margin, by the ``DEFAULT_SOLVERS``;
 everything else runs only in slow mode (see ``test_mgh_benchmark.py``).
@@ -70,7 +70,7 @@ def run(solver: str, problem: str, start: int) -> dict:
         warnings.simplefilter("ignore")
         try:
             result = SOLVERS[solver](pb, pb.starts[start].clone())
-        except (RuntimeError, ValueError, ArithmeticError) as err:  # e.g. torch.linalg.LinAlgError (issue 97)
+        except torch.linalg.LinAlgError as err:  # singular normal equations of lm (issue 97); any other error is a bug
             return {"lre": 0.0, "converged": False, "evals": 0, "error": type(err).__name__}
     cost = result.fun.item()
     lre = min(pb.log_relative_error(cost), MAX_DIGITS) if math.isfinite(cost) else 0.0

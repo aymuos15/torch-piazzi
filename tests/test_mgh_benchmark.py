@@ -3,7 +3,8 @@
 Each (solver, problem, start) run is compared with ``tests/mgh_baseline.json``:
 
 - a run that solved the problem (4 correct digits of the cost, as Ceres counts) must not lose more than one digit
-  (platforms differ in rounding), so it stays solved unless it was close to the threshold;
+  (platforms differ in rounding), so it stays solved unless it was close to the threshold, and a run with more than
+  ``MARGIN`` digits must keep ``MARGIN`` of them;
 - it must not need many more evaluations: evaluations are what piazzi saves;
 - a run that did not solve the problem must not newly claim ``converged=True`` or newly raise.
 
@@ -56,8 +57,10 @@ def test_no_regression(run_key):
     before = BASELINE[run_key]
     after = bench.run(solver, problem, int(start) - 1)
     if before["lre"] >= bench.SOLVED:
-        # No separate "still solved" test: a run just above the threshold may lose a digit on another platform.
-        assert after["lre"] >= before["lre"] - DIGITS_SLACK, (
+        # No separate "still solved" test: a run just above the threshold may lose a digit on another platform. A run
+        # with many digits may lose more of them (the digits of a zero optimum are -log10 of a tiny cost, which
+        # differs by orders of magnitude between platforms), but must keep MARGIN digits, so it stays solved.
+        assert after["lre"] >= min(before["lre"] - DIGITS_SLACK, bench.MARGIN), (
             f"{run_key} lost digits or is no longer solved: {before} -> {after}"
         )
         factor, extra = EVALS_SLACK

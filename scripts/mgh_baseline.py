@@ -2,7 +2,7 @@
 
 Usage: uv run python scripts/mgh_baseline.py
 
-Runs every solver of tests/mgh_benchmark.py on the 35 problems from the paper's three starts (about 40 seconds), writes
+Runs every solver of tests/mgh_benchmark.py on the 35 problems from the paper's three starts (about a minute), writes
 the baseline, and prints what changed compared with the previous one. Review the changes before committing: a run that
 is no longer solved (BROKEN) is a regression to explain in the commit message, and a confirmed improvement (FIXED, more
 digits, fewer evaluations) is to be recorded by committing the new baseline (see AGENTS.md).
