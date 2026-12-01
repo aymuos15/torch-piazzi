@@ -36,9 +36,8 @@ class IterationInfo:
         best_fun (Tensor): the lowest finite objective value evaluated so far (a scalar tensor),
             which :class:`piazzi.OptimizeResult` reports if the run stops now, for the
             :class:`torch.optim.Optimizer` methods of :func:`piazzi.minimize`, which are not
-            monotone. Every other solver and wrapper just reports ``fun`` here (the native
-            solvers are monotone, up to ``hz_epsilon`` for Hager-Zhang; SciPy's methods are not
-            all, so track the minimum in the callback to be sure). It is ``fun`` unless set.
+            monotone. GLL and Zhang-Hager backtracking report their best accepted loss.
+            Other solvers and wrappers report ``fun`` (some SciPy methods can be non-monotone).
     """
 
     iteration: int
@@ -62,11 +61,11 @@ class OptimizeResult:
     """Outcome of a solver run, returned by every solver and wrapper.
 
     Attributes:
-        x (Tensor): the solution, with the shape, dtype and device of ``x0``: the best point
-            evaluated. The native solvers are monotone, so it is their last iterate (up to the
-            ``hz_epsilon`` tolerance of Hager-Zhang); for the non-monotone
-            :class:`torch.optim.Optimizer` methods of :func:`piazzi.minimize` (Adam, SGD, Rprop,
-            ...) it may be an earlier one. The SciPy wrappers return SciPy's own result.
+        x (Tensor): the solution, with the shape, dtype and device of ``x0``. GLL and Zhang-Hager
+            backtracking return the best accepted point. The :class:`torch.optim.Optimizer`
+            methods of :func:`piazzi.minimize` return the best point evaluated, which may also
+            be an earlier iterate. The other native solvers return the last iterate, and the
+            SciPy wrappers return SciPy's own result.
         fun (Tensor): the objective value at ``x`` (for least squares, the cost, not the
             residuals).
         aux (Any): the auxiliary output at ``x`` with ``has_aux=True``, detached, else
@@ -109,14 +108,14 @@ def split_aux(out, has_aux: bool):
     return out, None
 
 
-def detach_tree(aux):
-    """Detach every tensor in a (nested) dict / list / tuple."""
+def detach_tree(aux, *, clone=False):
+    """Detach every tensor in a (nested) dict / list / tuple, optionally copying it."""
     if isinstance(aux, torch.Tensor):
-        return aux.detach()
+        return aux.detach().clone() if clone else aux.detach()
     if isinstance(aux, dict):
-        return {k: detach_tree(v) for k, v in aux.items()}
+        return {k: detach_tree(v, clone=clone) for k, v in aux.items()}
     if isinstance(aux, (list, tuple)):
-        return type(aux)(detach_tree(v) for v in aux)
+        return type(aux)(detach_tree(v, clone=clone) for v in aux)
     return aux
 
 

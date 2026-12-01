@@ -58,7 +58,8 @@ def minimize(
     default, since some optimisers, such as Rprop, skip steps) and, for LBFGS,
     ``max_eval``. Each iteration is one optimiser step, ``callback`` is called after each,
     and every evaluation computes the value and gradient together.
-    The result is the best point evaluated: the native methods are monotone, so it is their last
+    GLL and Zhang-Hager backtracking return the best accepted point, as documented by
+    :func:`piazzi.lbfgs`. With ordinary Armijo or strong Wolfe, the best point is the last
     iterate (up to ``hz_epsilon`` for Hager-Zhang), but a non-monotone :class:`torch.optim.Optimizer`
     such as Adam or SGD may have passed through a better point than the one it ends at, and that one
     is returned.

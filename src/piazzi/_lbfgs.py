@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -28,6 +29,8 @@ from ._lbfgsb import bounded_direction, parse_bounds, projected_gradient_norm
 from ._line_search import armijo_search, hager_zhang_search, wolfe_search
 from ._manifolds import Manifold, XScale, scaled_manifold
 from ._progress import with_progress
+
+LineSearch = Literal["armijo", "gll", "zh_average", "strong_wolfe", "hager_zhang"]
 
 __all__ = ["bfgs", "lbfgs", "quasi_newton"]
 
@@ -150,10 +153,12 @@ def quasi_newton(
     max_iter: int = 100,
     lr: float = 1.0,
     history_size: int | None = 10,
-    line_search: Literal["armijo", "strong_wolfe", "hager_zhang"] = "armijo",
+    line_search: LineSearch = "armijo",
     c1: float = 1e-4,
     c2: float = 0.9,
     hz_epsilon: float = 1e-6,
+    gll_memory: int = 10,
+    zh_eta: float = 0.85,
     max_backtracks: int = 10,
     max_step: float = 1.0,
     step_tol: float = 1e-5,
@@ -169,10 +174,15 @@ def quasi_newton(
     """
     if history_size is not None and history_size < 1:
         raise ValueError(f"history_size must be at least 1, got {history_size!r}")
-    if line_search not in ("armijo", "strong_wolfe", "hager_zhang"):
-        raise ValueError(f"line_search must be 'armijo', 'strong_wolfe' or 'hager_zhang', got {line_search!r}")
-    if line_search != "armijo" and not 0 < c1 < c2 < 1:
+    if line_search not in ("armijo", "gll", "zh_average", "strong_wolfe", "hager_zhang"):
+        raise ValueError(f"unknown line_search: {line_search!r}")
+    backtracking = line_search in ("armijo", "gll", "zh_average")
+    if not backtracking and not 0 < c1 < c2 < 1:
         raise ValueError(f"{line_search} needs 0 < c1 < c2 < 1, got c1={c1!r}, c2={c2!r}")
+    if line_search == "gll" and (not isinstance(gll_memory, int) or gll_memory < 1):
+        raise ValueError("gll_memory must be a positive integer")
+    if line_search == "zh_average" and not 0 <= zh_eta < 1:
+        raise ValueError("zh_eta must be in [0, 1)")
     if line_search == "hager_zhang" and not (c1 < 0.5 and hz_epsilon >= 0):
         raise ValueError(f"hager_zhang needs c1 < 1/2 and hz_epsilon >= 0, got c1={c1!r}, hz_epsilon={hz_epsilon!r}")
     check_tolerances(ftol, gtol, xtol)
@@ -234,11 +244,17 @@ def quasi_newton(
         counts["f"] += 1
         return loss.detach()
 
+    best = None
+
     def mk_result(n_iter, converged, message):
+        bx, bf, baux = (x, f, aux) if best is None else best
+        if converged and best is not None and not torch.equal(bx, x):
+            converged = False
+            message = f"{message} at the last iterate, which is not the best accepted point"
         return OptimizeResult(
-            x=x.reshape(shape),
-            fun=f,
-            aux=aux,
+            x=bx.reshape(shape),
+            fun=bf,
+            aux=baux,
             n_iter=n_iter,
             n_fun_grad=counts["fg"],
             n_fun=counts["f"],
@@ -252,6 +268,31 @@ def quasi_newton(
     if g.numel() == 0:  # a manifold with no degrees of freedom (e.g. Subset with every entry fixed)
         return mk_result(0, True, "no free parameters")
     mem: LimitedMemory | DenseMemory = DenseMemory() if history_size is None else LimitedMemory(history_size)
+    recent = deque([f.item()], maxlen=gll_memory) if line_search == "gll" and gll_memory > 1 else None
+    average = f.item() if line_search == "zh_average" and zh_eta > 0 else None
+    weight = 1.0
+    if recent is not None or average is not None:
+        best = x.clone(), f.clone(), detach_tree(aux, clone=True)
+
+    def notify(it, start, accepted):
+        if callback is None:
+            return False
+        point = x.reshape(shape)
+        if best is None:
+            return callback(IterationInfo(it, point, f, start, aux, accepted, counts["fg"], counts["f"]))
+        return callback(
+            IterationInfo(
+                it,
+                point.clone(),
+                f.clone(),
+                start.clone(),
+                detach_tree(aux, clone=True),
+                accepted,
+                counts["fg"],
+                counts["f"],
+                best_fun=best[1].clone(),
+            )
+        )
 
     def retract_ls(manifold_, xv, dv):
         # Inside the box, as a step of at most 1 along the L-BFGS-B direction is, up to rounding.
@@ -295,13 +336,14 @@ def quasi_newton(
         # Armijo only backtracks from t and does not use t_cap; retract_ls clips each trial to the box.
         # The extrapolating searches need the cap: they may not step past max_step or (after the first
         # iteration in L-BFGS-B) past the box along d.
-        if bounded and it > 0 and line_search != "armijo":
+        if bounded and it > 0 and not backtracking:
             t_cap = min(t_cap, feasible_step(x, d, lb, ub))
         pred, step0 = -t * gtd, t * d_max
         step0_small = step0 < step_tol or (xtol > 0 and relative_step_small(xtol, x, retract(manifold, x, t * d)))
 
         # ---- line search ----
-        if line_search == "armijo":
+        reference = max(recent) if recent is not None else average
+        if backtracking:
             x_new, f_new, aux_new, g_new, t, x_first, first_unmoved, search_ok = armijo_search(
                 x,
                 f_val,
@@ -318,6 +360,7 @@ def quasi_newton(
                 reject,
                 retract_ls,
                 value_fun,
+                f_ref=reference,
             )
         elif line_search == "hager_zhang":
             x_new, f_new, aux_new, g_new, t, x_first, first_unmoved, search_ok = hager_zhang_search(
@@ -360,9 +403,7 @@ def quasi_newton(
         if not search_ok:  # no sufficient decrease found
             mem.clear()
             fails += 1
-            stop = callback is not None and callback(
-                IterationInfo(it, x.reshape(shape), f, f, aux, False, counts["fg"], counts["f"])
-            )
+            stop = notify(it, f, False)
             # Whether this failure shows a minimiser to working precision. A failure from the
             # L-BFGS memory gives the verdict; steepest-descent attempts, whose unscaled step and
             # prediction say nothing about the distance to the minimiser, keep the verdict of the
@@ -394,8 +435,7 @@ def quasi_newton(
             # stationary point to working precision when the model predicts no measurable decrease (a gradient of
             # rounding size, not exactly zero, at a minimiser).
             at_noise = pred <= 8 * torch.finfo(f.dtype).eps * abs(f_val)
-            if callback is not None:
-                callback(IterationInfo(it, x.reshape(shape), f, f, aux, False, counts["fg"], counts["f"]))
+            notify(it, f, False)
             if at_noise:
                 return mk_result(it + 1, True, "predicted decrease below rounding noise")
             return mk_result(it + 1, False, "step does not change x")
@@ -413,11 +453,16 @@ def quasi_newton(
             stalled = None
         if g_new is None:  # Armijo accepted on a value_fun evaluation: need a full eval for g
             f_new, aux_new, g_new = eval_full(x_new)
+            if reference is not None and not (math.isfinite(f_new.item()) and f_new.item() <= reference + c1 * t * gtd):
+                notify(it, f, False)
+                return mk_result(it + 1, False, "value_fun disagrees with objective at accepted trial")
         if not torch.isfinite(g_new).all():  # the value decreased, but the gradient is unusable
+            if best is not None:
+                notify(it, f, False)
+                return mk_result(it + 1, False, "gradient is not finite")
             f_start = f
             x, f, aux = x_new, f_new, aux_new
-            if callback is not None:
-                callback(IterationInfo(it, x.reshape(shape), f, f_start, aux, True, counts["fg"], counts["f"]))
+            notify(it, f_start, True)
             return mk_result(it + 1, False, "gradient is not finite")
         s_vec, y_vec = t * d, g_new - g  # tangent step (equals x_new - x without a manifold)
         if bounded:
@@ -430,9 +475,17 @@ def quasi_newton(
             mem.update(s_vec, y_vec)
         f_start, x_prev = f, x
         x, f, aux, g = x_new, f_new, aux_new, g_new
-        stop = callback is not None and callback(
-            IterationInfo(it, x.reshape(shape), f, f_start, aux, True, counts["fg"], counts["f"])
-        )
+        if best is not None:
+            fn = f.item()
+            if fn <= best[1].item():
+                best = x.clone(), f.clone(), detach_tree(aux, clone=True)
+            if recent is not None:
+                recent.append(fn)
+            if average is not None:
+                old_weight = zh_eta * weight
+                weight = old_weight + 1.0
+                average = (old_weight / weight) * average + fn / weight
+        stop = notify(it, f_start, True)
         # An unscaled steepest-descent step (no curvature pairs yet) says nothing about
         # convergence: with a tiny gradient it is tiny too.
         # A backtracked step is short without the minimiser being any closer: it counts only if
@@ -447,7 +500,10 @@ def quasi_newton(
                 return mk_result(it + 1, True, "step below step_tol")
             if step_small or ftol > 0:
                 f_start_value, f_value = f_start.item(), f.item()
-                if step_small and f_start_value - f_value <= 8 * torch.finfo(f.dtype).eps * abs(f_start_value):
+                decrease = f_start_value - f_value
+                if best is not None:
+                    decrease = abs(decrease)
+                if step_small and decrease <= 8 * torch.finfo(f.dtype).eps * abs(f_start_value):
                     return mk_result(it + 1, True, "step below step_tol")
                 if function_change_small(ftol, f_start_value, f_value):
                     return mk_result(it + 1, True, "function change below ftol")
@@ -468,10 +524,12 @@ def lbfgs(
     max_iter: int = 100,
     lr: float = 1.0,
     history_size: int = 10,
-    line_search: Literal["armijo", "strong_wolfe", "hager_zhang"] = "armijo",
+    line_search: LineSearch = "armijo",
     c1: float = 1e-4,
     c2: float = 0.9,
     hz_epsilon: float = 1e-6,
+    gll_memory: int = 10,
+    zh_eta: float = 0.85,
     max_backtracks: int = 10,
     max_step: float = 1.0,
     step_tol: float = 1e-5,
@@ -539,9 +597,15 @@ def lbfgs(
     keeps the loss from rising), a non-finite trial shrinks the step instead of failing the
     search, and the interpolation is by secant steps on the slope, not cubic.
 
-    **Monotone:** a trial point is accepted only if its value is finite and satisfies the line search's
-    decrease condition, so the result is the best point evaluated, except that Hager-Zhang may accept a rise
-    of at most ``hz_epsilon * |loss|`` per step.
+    **Non-monotone Armijo backtracking** (``line_search="gll"`` or ``"zh_average"``):
+    accept a finite trial when ``f_trial <= C + c1 * t * g^T d``. GLL (Grippo, Lampariello
+    and Lucidi) uses the maximum of the last ``gll_memory`` accepted losses, including
+    the current loss. Zhang-Hager uses a running average, initially ``C = f(x0)``,
+    ``Q = 1``; after acceptance set ``Q_new = 1 + zh_eta * Q``,
+    ``C_new = (zh_eta * Q * C + f_trial) / Q_new``. Both bounds may allow a loss increase.
+    ``gll_memory=1`` and ``zh_eta=0`` give ordinary Armijo. The result holds the lowest
+    accepted loss and its point and auxiliary output. If the stopping test is satisfied
+    only at a different iterate, the result reports ``converged=False``.
 
     **Convergence** (every line search): curvature pairs with ``s·y ≤ 0`` are skipped
     (the strong Wolfe curvature condition rules them out when it holds). If no sufficient
@@ -603,21 +667,24 @@ def lbfgs(
         lr (float, optional): initial step length along the L-BFGS direction.
             Default: ``1.0``
         history_size (int, optional): number of curvature pairs kept. Default: ``10``
-        line_search (str, optional): ``"armijo"`` for cheap Armijo backtracking (one
-            forward pass per rejected trial), ``"strong_wolfe"`` for the bracketing and
+        line_search (str, optional): ``"armijo"``, ``"gll"`` or ``"zh_average"`` for Armijo
+            backtracking (one forward pass per rejected trial), ``"strong_wolfe"`` for the bracketing and
             zoom method with cubic interpolation, or ``"hager_zhang"`` for the CG_DESCENT
             search (one value-and-gradient evaluation per trial for both).
             Default: ``"armijo"``
         c1 (float, optional): sufficient-decrease (Armijo) constant, used by every line
             search; ``"hager_zhang"`` needs ``c1 < 1/2`` (its ``delta``). Default: ``1e-4``
         c2 (float, optional): curvature constant of the Wolfe conditions; must satisfy
-            ``c1 < c2 < 1`` (checked unless ``line_search="armijo"``, which ignores it).
+            ``c1 < c2 < 1`` for strong Wolfe or Hager-Zhang; ignored by backtracking.
             Default: ``0.9``
         hz_epsilon (float, optional): relative tolerance of the approximate Wolfe conditions of
             ``"hager_zhang"``: they apply to points whose loss is at most
             ``loss + hz_epsilon * |loss|``, so a step may raise the loss by that much; ``0`` keeps
             every step monotone. Ignored by the other line searches.
             Default: ``1e-6``
+        gll_memory (int, optional): number of accepted losses in the GLL window. Default: ``10``
+        zh_eta (float, optional): weight in ``[0, 1)`` of prior losses for Zhang-Hager.
+            Default: ``0.85``
         max_backtracks (int, optional): maximum number of trial points in one line search
             after the first one (step reductions for Armijo, bracketing and zoom trials for
             strong Wolfe, evaluations for Hager-Zhang), so a search makes at most ``max_backtracks + 1`` evaluations.
@@ -696,6 +763,8 @@ def lbfgs(
         c1=c1,
         c2=c2,
         hz_epsilon=hz_epsilon,
+        gll_memory=gll_memory,
+        zh_eta=zh_eta,
         max_backtracks=max_backtracks,
         max_step=max_step,
         step_tol=step_tol,
@@ -717,10 +786,12 @@ def bfgs(
     value_fun: Callable | None = None,
     max_iter: int = 100,
     lr: float = 1.0,
-    line_search: Literal["armijo", "strong_wolfe", "hager_zhang"] = "armijo",
+    line_search: LineSearch = "armijo",
     c1: float = 1e-4,
     c2: float = 0.9,
     hz_epsilon: float = 1e-6,
+    gll_memory: int = 10,
+    zh_eta: float = 0.85,
     max_backtracks: int = 10,
     max_step: float = 1.0,
     step_tol: float = 1e-5,
@@ -743,7 +814,7 @@ def bfgs(
     6-variable X-ray registration example, where a run takes about 25 iterations). For more than a few hundred
     variables, use :func:`piazzi.lbfgs`.
 
-    The line searches (``"armijo"``, ``"strong_wolfe"`` and ``"hager_zhang"``), the evaluation counts, the
+    The line searches, the evaluation counts, the
     treatment of non-finite values, the curvature-pair test (pairs with ``s^T y <= 0`` are skipped), the reset to
     steepest descent after a failed line search (which also discards the matrix), the stopping rules and the
     messages are those of :func:`piazzi.lbfgs`, which documents them. There are no bounds. The matrix is kept on the
@@ -768,13 +839,16 @@ def bfgs(
             evaluations; see :func:`piazzi.lbfgs`. Default: ``None``
         max_iter (int, optional): maximum number of iterations. Default: ``100``
         lr (float, optional): initial step length along the BFGS direction. Default: ``1.0``
-        line_search (str, optional): ``"armijo"``, ``"strong_wolfe"`` or ``"hager_zhang"``; see
-            :func:`piazzi.lbfgs`. Default: ``"armijo"``
+        line_search (str, optional): ``"armijo"``, ``"gll"``, ``"zh_average"``, ``"strong_wolfe"``
+            or ``"hager_zhang"``; see :func:`piazzi.lbfgs`. Default: ``"armijo"``
         c1 (float, optional): sufficient-decrease (Armijo) constant. Default: ``1e-4``
         c2 (float, optional): curvature constant of the Wolfe conditions, ``c1 < c2 < 1``.
             Default: ``0.9``
         hz_epsilon (float, optional): relative tolerance of the approximate Wolfe conditions of
             ``"hager_zhang"``; ``0`` keeps every step monotone. Default: ``1e-6``
+        gll_memory (int, optional): number of accepted losses in the GLL window. Default: ``10``
+        zh_eta (float, optional): weight in ``[0, 1)`` of prior losses for Zhang-Hager.
+            Default: ``0.85``
         max_backtracks (int, optional): maximum number of trial points in one line search after the
             first one. Default: ``10``
         max_step (float, optional): largest change of any coordinate in one step (in the units of ``x``,
@@ -823,6 +897,8 @@ def bfgs(
         c1=c1,
         c2=c2,
         hz_epsilon=hz_epsilon,
+        gll_memory=gll_memory,
+        zh_eta=zh_eta,
         max_backtracks=max_backtracks,
         max_step=max_step,
         step_tol=step_tol,

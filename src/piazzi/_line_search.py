@@ -124,6 +124,8 @@ def armijo_search(
     reject,
     retract,
     value_fun,
+    *,
+    f_ref: float | None = None,
 ):
     """Armijo backtracking line search.
 
@@ -148,6 +150,8 @@ def armijo_search(
         reject: ``reject(pending)``; counts the rejected forward pass.
         retract: ``retract(manifold, x, delta)`` → ``x_new``.
         value_fun: the value-only callable, or ``None``.
+        f_ref (float, optional): reference loss for sufficient decrease. Interpolation still uses
+            the current loss ``f_val``. Default: ``None``, which uses ``f_val``.
 
     Returns:
         tuple: ``(x_new, f_new, aux_new, g_new_or_None, t, x_first, first_unmoved, search_ok)``.
@@ -158,7 +162,8 @@ def armijo_search(
     f_new_value = first_value = f_new.item()
     x_first = x_new
     n_bt = 0
-    while not _armijo_ok(f_new_value, f_val + c1 * t * gtd) and n_bt < max_backtracks:
+    reference = f_val if f_ref is None else f_ref
+    while not _armijo_ok(f_new_value, reference + c1 * t * gtd) and n_bt < max_backtracks:
         reject(pending)
         pending = None  # free the rejected trial's graph before the next forward pass
         denom = 2.0 * (f_new_value - f_val - gtd * t)
@@ -171,7 +176,7 @@ def armijo_search(
             f_new, pending = eval_value(x_new), None
         f_new_value = f_new.item()
         n_bt += 1
-    if not _armijo_ok(f_new_value, f_val + c1 * t * gtd):  # no sufficient decrease found
+    if not _armijo_ok(f_new_value, reference + c1 * t * gtd):  # no sufficient decrease found
         first_unmoved = used_memory and math.isfinite(first_value) and unmoved(manifold, x, x_first)
         reject(pending)
         return x_new, f_new, aux_new, None, t, x_first, first_unmoved, False

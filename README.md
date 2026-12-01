@@ -37,7 +37,7 @@ print(res.x, res.message)  # tensor([2.5026, 1.3005]) step below step_tol; loss=
 
 ## Features
 
-- **[Solvers](https://cai4cai.github.io/torch-piazzi/guide/solvers.html):** L-BFGS (and dense BFGS for problems with few variables) with an Armijo, strong Wolfe or Hager-Zhang line search that counts every evaluation, Gauss-Newton, Levenberg-Marquardt and Powell's dog-leg trust region (Ceres's traditional and subspace variants), Trust Region Reflective with bound constraints for `least_squares` and L-BFGS-B for `minimize`, and SciPy-style `least_squares` and `minimize`.
+- **[Solvers](https://cai4cai.github.io/torch-piazzi/guide/solvers.html):** L-BFGS and dense BFGS with Armijo, GLL, Zhang-Hager, strong Wolfe and Hager-Zhang line searches, Gauss-Newton, Levenberg-Marquardt, Powell's dog-leg trust region, Trust Region Reflective for bounded least squares, and L-BFGS-B for bounded minimisation.
 - **[Robust losses](https://cai4cai.github.io/torch-piazzi/guide/least-squares.html):** SciPy's losses or any PyTorch `rho(z)`, with IRLS or SciPy curvature.
 - **[Separable problems](https://cai4cai.github.io/torch-piazzi/guide/separable.html):** variable projection eliminates the parameters a model is linear in, and correlation maximisation an unknown gain and offset, as residuals for `least_squares`.
 - **[Black-box objectives](https://cai4cai.github.io/torch-piazzi/guide/least-squares.html):** `finite_difference` makes a function that autograd cannot see through usable by every solver.
