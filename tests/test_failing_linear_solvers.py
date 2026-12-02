@@ -177,11 +177,9 @@ def test_lm_recovers_from_solve_failures_after_accepted_steps():
     assert (attempts[2][1] < attempts[3][1]).all() and (attempts[3][1] < attempts[4][1]).all()
 
 
-@pytest.mark.parametrize("initial_eps", [0.5, 2.0])
 @pytest.mark.parametrize("damping", ["identity", "marquardt"])
-def test_lm_damping_stops_decreasing_at_solve_precision(initial_eps, damping):
-    x0 = torch.ones(1, dtype=torch.float64)
-    eps = torch.finfo(torch.float64).eps
+def test_lm_damping_has_no_floor_until_a_solve_fails(damping):
+    """A fixed floor would over-damp the small-curvature coordinates of badly scaled problems (mgh.pb3)."""
     strengths = []
 
     def record(model, damping_vector):
@@ -189,41 +187,45 @@ def test_lm_damping_stops_decreasing_at_solve_precision(initial_eps, damping):
         return piazzi.dense_solver(model, damping_vector)
 
     # A linear residual has the constant curvature 1; max_step keeps it from being solved in one step.
-    result = piazzi.least_squares(
+    piazzi.least_squares(
         lambda x: x,
-        x0,
+        torch.ones(1, dtype=torch.float64),
         max_step=0.1,
-        tau=initial_eps * eps,
+        tau=1e-3,
         damping=damping,
         linear_solver=record,
         step_tol=0,
-        max_iter=4,
+        max_iter=6,
     )
-    assert result.n_iter == len(strengths) == 4
-    assert strengths == [initial_eps * eps, *([min(initial_eps, 1) * eps] * 3)]
+    assert strengths == pytest.approx([1e-3 / 3**k for k in range(6)], rel=1e-9)
 
 
-def test_lm_damping_floor_follows_a_falling_curvature():
-    """The floor is relative to the current curvature: with that of the start, it would end up above it."""
-    ratios = []
+@pytest.mark.parametrize("damping", ["identity", "marquardt"])
+def test_lm_damping_stays_above_the_level_that_worked_after_a_failed_solve(damping):
+    """A failure means the damping is lost in the rounding: accepted steps must not lower it below what worked."""
+    strengths, failures = [], []
 
-    def record(model, damping):
-        ratios.append(damping.item() / model.diag().item())  # damping relative to the curvature of the model
-        return piazzi.dense_solver(model, damping)
+    def lost_in_rounding(model, damping_vector):
+        if damping_vector.item() < 1e-6:  # What a singular H does to a damping this small.
+            failures.append(damping_vector.item())
+            raise torch.linalg.LinAlgError("singular matrix")
+        strengths.append(damping_vector.item())
+        return piazzi.dense_solver(model, damping_vector)
 
     result = piazzi.least_squares(
-        torch.square,
-        torch.full((1,), 1000.0, dtype=torch.float64),
-        tau=1e-12,
-        max_step=1e6,
-        linear_solver=record,
+        lambda x: x,
+        torch.ones(1, dtype=torch.float64),
+        max_step=0.1,
+        tau=1e-9,
+        damping=damping,
+        linear_solver=lost_in_rounding,
         step_tol=0,
-        ftol=0,
-        gtol=0,
-        max_iter=25,
+        max_iter=30,
     )
-    assert result.n_iter == len(ratios) == 25  # no rejection or failed solve: one solve per iteration
-    assert ratios[-1] < 1e-6  # a floor from the initial curvature, 4e6, would keep it near 0.06
+    assert failures and all(before < after for before, after in pairwise(failures))
+    assert len(failures) <= 6, "the failures must not repeat after the damping worked"
+    assert result.n_fun == 1 and result.n_system == len(strengths) + 1  # a failed solve evaluates nothing
+    assert strengths[0] >= 1e-6 and min(strengths) >= strengths[0] - 1e-18
 
 
 def test_a_failed_distance_solve_does_not_discard_an_accepted_lm_step():

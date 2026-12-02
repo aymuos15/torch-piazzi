@@ -45,8 +45,9 @@ Levenberg-Marquardt and Gauss-Newton solve `(JᵀJ + diag(damping)) d = -Jᵀr` 
 If the damped LM solve raises `torch.linalg.LinAlgError`, LM increases the damping and
 retries on the same model without evaluating a trial. If it runs out of retries or cannot
 increase damping further, it returns its current iterate with `converged=False` and
-`message="damped linear solve failed"`. Successful steps lower damping only to the scale
-of rounding in the linear solve. Gauss-Newton falls back to a steepest-descent line search
+`message="damped linear solve failed"`. After a failed solve the damping jumps to at least
+the rounding level of the linear solve, and accepted steps no longer lower it below the level
+that worked; without a failure there is no floor. Gauss-Newton falls back to a steepest-descent line search
 on a failed main solve. In either method, a failed optional distance-estimating solve
 cannot establish convergence by the step tolerance.
 
