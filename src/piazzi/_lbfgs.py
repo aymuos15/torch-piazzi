@@ -174,12 +174,13 @@ def quasi_newton(
     """
     if history_size is not None and history_size < 1:
         raise ValueError(f"history_size must be at least 1, got {history_size!r}")
-    if line_search not in ("armijo", "gll", "zh_average", "strong_wolfe", "hager_zhang"):
-        raise ValueError(f"unknown line_search: {line_search!r}")
+    searches = ("armijo", "gll", "zh_average", "strong_wolfe", "hager_zhang")
+    if line_search not in searches:
+        raise ValueError(f"line_search must be one of {', '.join(searches)}, got {line_search!r}")
     backtracking = line_search in ("armijo", "gll", "zh_average")
     if not backtracking and not 0 < c1 < c2 < 1:
         raise ValueError(f"{line_search} needs 0 < c1 < c2 < 1, got c1={c1!r}, c2={c2!r}")
-    if line_search == "gll" and (not isinstance(gll_memory, int) or gll_memory < 1):
+    if line_search == "gll" and (not isinstance(gll_memory, int) or isinstance(gll_memory, bool) or gll_memory < 1):
         raise ValueError("gll_memory must be a positive integer")
     if line_search == "zh_average" and not 0 <= zh_eta < 1:
         raise ValueError("zh_eta must be in [0, 1)")
@@ -456,25 +457,8 @@ def quasi_newton(
             if reference is not None and not (math.isfinite(f_new.item()) and f_new.item() <= reference + c1 * t * gtd):
                 notify(it, f, False)
                 return mk_result(it + 1, False, "value_fun disagrees with objective at accepted trial")
-        if not torch.isfinite(g_new).all():  # the value decreased, but the gradient is unusable
-            if best is not None:
-                notify(it, f, False)
-                return mk_result(it + 1, False, "gradient is not finite")
-            f_start = f
-            x, f, aux = x_new, f_new, aux_new
-            notify(it, f_start, True)
-            return mk_result(it + 1, False, "gradient is not finite")
-        s_vec, y_vec = t * d, g_new - g  # tangent step (equals x_new - x without a manifold)
-        if bounded:
-            s_vec = x_new - x  # the step actually taken, after keeping it inside the box
-        # Keep only pairs with positive curvature, relative to the scale of s and y. Armijo does
-        # not guarantee it, nor does a strong Wolfe search that ended on Armijo alone (budget
-        # spent, or step capped by max_step).
-        sy = torch.dot(s_vec, y_vec).item()
-        if sy > eps * (torch.linalg.vector_norm(s_vec) * torch.linalg.vector_norm(y_vec)).item():
-            mem.update(s_vec, y_vec)
         f_start, x_prev = f, x
-        x, f, aux, g = x_new, f_new, aux_new, g_new
+        x, f, aux = x_new, f_new, aux_new
         if best is not None:
             fn = f.item()
             if fn <= best[1].item():
@@ -485,6 +469,19 @@ def quasi_newton(
                 old_weight = zh_eta * weight
                 weight = old_weight + 1.0
                 average = (old_weight / weight) * average + fn / weight
+        if not torch.isfinite(g_new).all():
+            notify(it, f_start, True)
+            return mk_result(it + 1, False, "gradient is not finite")
+        s_vec, y_vec = t * d, g_new - g  # tangent step (equals x - x_prev without a manifold)
+        if bounded:
+            s_vec = x - x_prev  # the step actually taken, after keeping it inside the box
+        # Keep only pairs with positive curvature, relative to the scale of s and y. Armijo does
+        # not guarantee it, nor does a strong Wolfe search that ended on Armijo alone (budget
+        # spent, or step capped by max_step).
+        sy = torch.dot(s_vec, y_vec).item()
+        if sy > eps * (torch.linalg.vector_norm(s_vec) * torch.linalg.vector_norm(y_vec)).item():
+            mem.update(s_vec, y_vec)
+        g = g_new
         stop = notify(it, f_start, True)
         # An unscaled steepest-descent step (no curvature pairs yet) says nothing about
         # convergence: with a tiny gradient it is tiny too.
@@ -573,7 +570,7 @@ def lbfgs(
     quadratic interpolation up to ``max_backtracks`` times. Each trial point is evaluated
     with its autograd graph kept, and the backward pass runs only once a point is accepted:
     a typical iteration costs one value-and-gradient evaluation, a rejected trial costs a
-    forward pass only, and no point is evaluated twice.
+    forward pass only, and no point is evaluated twice. The accepted losses are monotone.
 
     **Strong Wolfe** (``line_search="strong_wolfe"``): a bracketing phase followed by a
     zoom phase with cubic interpolation, following Nocedal and Wright Algorithm 3.5/3.6
@@ -584,7 +581,8 @@ def lbfgs(
     ``c2``) has ``sᵀy > 0``, so its curvature pair is kept; if the search ends on the Armijo
     condition alone (its trial budget is spent, or the step reached ``max_step``), the pair is
     kept only if ``sᵀy > 0``, as with Armijo. On a failed search the memory is still
-    reset and the solver retries with steepest descent, exactly as with Armijo.
+    reset and the solver retries with steepest descent, exactly as with Armijo. The accepted
+    losses are monotone.
 
     **Hager-Zhang** (``line_search="hager_zhang"``): the line search of CG_DESCENT (Hager and
     Zhang, 2006, ported from ``LineSearches.jl``): bracketing, then secant steps and bisection,
@@ -603,9 +601,13 @@ def lbfgs(
     the current loss. Zhang-Hager uses a running average, initially ``C = f(x0)``,
     ``Q = 1``; after acceptance set ``Q_new = 1 + zh_eta * Q``,
     ``C_new = (zh_eta * Q * C + f_trial) / Q_new``. Both bounds may allow a loss increase.
-    ``gll_memory=1`` and ``zh_eta=0`` give ordinary Armijo. The result holds the lowest
-    accepted loss and its point and auxiliary output. If the stopping test is satisfied
-    only at a different iterate, the result reports ``converged=False``.
+    ``gll_memory=1`` and ``zh_eta=0`` give ordinary Armijo. With a non-monotone reference,
+    the result holds the lowest accepted loss and its point and auxiliary output, and
+    callbacks report that running minimum in ``best_fun``. A non-finite gradient at an
+    accepted trial stops the run with ``gradient is not finite`` and ``converged=False``.
+    A stopping test satisfied at a higher-loss iterate does not establish convergence of
+    the returned point: the result reports ``converged=False`` and locates the stop in
+    ``message``.
 
     **Convergence** (every line search): curvature pairs with ``s·y ≤ 0`` are skipped
     (the strong Wolfe curvature condition rules them out when it holds). If no sufficient
@@ -661,7 +663,10 @@ def lbfgs(
             the backtracking evaluates ``fun`` itself and records its graph for the deferred
             backward pass; if ``fun`` is much cheaper without a graph, pass
             ``value_fun=fun`` to backtrack under :class:`torch.no_grad` instead. Ignored
-            when ``line_search="strong_wolfe"``, which always needs the gradient.
+            by strong Wolfe and Hager-Zhang, which always need the gradient. With a
+            non-monotone reference, if the full loss does not satisfy the bound, the
+            trial is rejected and the run stops with
+            ``value_fun disagrees with objective at accepted trial``.
             Default: ``None``
         max_iter (int, optional): maximum number of iterations. Default: ``100``
         lr (float, optional): initial step length along the L-BFGS direction.
@@ -682,7 +687,7 @@ def lbfgs(
             ``loss + hz_epsilon * |loss|``, so a step may raise the loss by that much; ``0`` keeps
             every step monotone. Ignored by the other line searches.
             Default: ``1e-6``
-        gll_memory (int, optional): number of accepted losses in the GLL window. Default: ``10``
+        gll_memory (int, optional): positive number of accepted losses used by GLL. Default: ``10``
         zh_eta (float, optional): weight in ``[0, 1)`` of prior losses for Zhang-Hager.
             Default: ``0.85``
         max_backtracks (int, optional): maximum number of trial points in one line search

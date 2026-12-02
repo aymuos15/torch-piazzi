@@ -36,7 +36,8 @@ class IterationInfo:
         best_fun (Tensor): the lowest finite objective value evaluated so far (a scalar tensor),
             which :class:`piazzi.OptimizeResult` reports if the run stops now, for the
             :class:`torch.optim.Optimizer` methods of :func:`piazzi.minimize`, which are not
-            monotone. GLL and Zhang-Hager backtracking report their best accepted loss.
+            monotone. Non-monotone GLL and Zhang-Hager backtracking report their best accepted
+            loss (``gll_memory=1`` and ``zh_eta=0`` recover ordinary Armijo and report ``fun``).
             Other solvers and wrappers report ``fun`` (some SciPy methods can be non-monotone).
     """
 
@@ -61,8 +62,8 @@ class OptimizeResult:
     """Outcome of a solver run, returned by every solver and wrapper.
 
     Attributes:
-        x (Tensor): the solution, with the shape, dtype and device of ``x0``. GLL and Zhang-Hager
-            backtracking return the best accepted point. The :class:`torch.optim.Optimizer`
+        x (Tensor): the solution, with the shape, dtype and device of ``x0``. Non-monotone GLL
+            and Zhang-Hager backtracking return the best accepted point. The :class:`torch.optim.Optimizer`
             methods of :func:`piazzi.minimize` return the best point evaluated, which may also
             be an earlier iterate. The other native solvers return the last iterate, and the
             SciPy wrappers return SciPy's own result.
