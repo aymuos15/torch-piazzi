@@ -347,7 +347,13 @@ def gauss_newton(
             seen = curvature_seen[0]
             diag = diag if seen is None or seen.shape != diag.shape else torch.maximum(seen, diag)
             curvature_seen[0] = diag
-        return lam * diag.clamp(min=1e-12 * diag.max().item())
+        max_diag = diag.max()
+        scale = max_diag.item()
+        diag = diag.clamp(min=1e-12 * scale)
+        if lam > solve_info.max:
+            # The cap bounds lam * max(D). With small D, casting lam alone to the solve dtype can overflow.
+            return diag if scale == 0 else (diag / max_diag) * (lam * scale)
+        return lam * diag
 
     def curvature_seen_max():
         seen = curvature_seen[0]
