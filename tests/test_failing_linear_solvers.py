@@ -185,12 +185,14 @@ def test_lm_damping_stops_decreasing_at_solve_precision(initial_eps, damping):
     strengths = []
 
     def record(model, damping_vector):
-        strengths.append(damping_vector.item() / 4)  # Initial Hessian diagonal, retained by Marquardt.
+        strengths.append(damping_vector.item())  # The Hessian diagonal is 1 throughout.
         return piazzi.dense_solver(model, damping_vector)
 
+    # A linear residual has the constant curvature 1; max_step keeps it from being solved in one step.
     result = piazzi.least_squares(
-        torch.square,
+        lambda x: x,
         x0,
+        max_step=0.1,
         tau=initial_eps * eps,
         damping=damping,
         linear_solver=record,
@@ -199,6 +201,29 @@ def test_lm_damping_stops_decreasing_at_solve_precision(initial_eps, damping):
     )
     assert result.n_iter == len(strengths) == 4
     assert strengths == [initial_eps * eps, *([min(initial_eps, 1) * eps] * 3)]
+
+
+def test_lm_damping_floor_follows_a_falling_curvature():
+    """The floor is relative to the current curvature: with that of the start, it would end up above it."""
+    ratios = []
+
+    def record(model, damping):
+        ratios.append(damping.item() / model.diag().item())  # damping relative to the curvature of the model
+        return piazzi.dense_solver(model, damping)
+
+    result = piazzi.least_squares(
+        torch.square,
+        torch.full((1,), 1000.0, dtype=torch.float64),
+        tau=1e-12,
+        max_step=1e6,
+        linear_solver=record,
+        step_tol=0,
+        ftol=0,
+        gtol=0,
+        max_iter=25,
+    )
+    assert result.n_iter == len(ratios) == 25  # no rejection or failed solve: one solve per iteration
+    assert ratios[-1] < 1e-6  # a floor from the initial curvature, 4e6, would keep it near 0.06
 
 
 def test_a_failed_distance_solve_does_not_discard_an_accepted_lm_step():

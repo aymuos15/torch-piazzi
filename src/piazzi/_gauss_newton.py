@@ -67,7 +67,7 @@ def gauss_newton(
     - ``method="lm"`` (Levenberg-Marquardt): step ``-(H + lam D)^{-1} g``, with ``lam``
       initialised from ``tau`` and updated from the gain ratio (actual / predicted
       decrease) by Nielsen's rule. Reductions stop at machine epsilon in the solve dtype
-      times the largest initial curvature (identity damping), or at epsilon itself
+      times the largest current curvature (identity damping), or at epsilon itself
       (Marquardt damping). A smaller initial damping is kept until a rejection raises it.
       Damping grows after each rejection up to the largest ridge that ``solve_dtype`` can hold.
       After an accepted step the next trial evaluates the
@@ -416,11 +416,13 @@ def gauss_newton(
         return result(0, True, "no free parameters")
     gc = mc.g
     solve_info = torch.finfo(solve_dtype)
-    lam_scale = curvature_scale(mc, "max") if damping == "identity" else 1.0
-    lam = tau * lam_scale
-    lam_floor = solve_info.eps * lam_scale
+    lam = tau * (curvature_scale(mc, "max") if damping == "identity" else 1.0)
     nu, rejections = 2.0, 0
     ridge_cap = solve_info.max / 8.0  # the largest ridge that H + ridge * D can hold
+
+    def lam_floor(mc):
+        # Damping below eps * max(diag H) of the current model is lost in the rounding of the solve.
+        return solve_info.eps * (curvature_scale(mc, "max") if damping == "identity" else 1.0)
 
     def raised_damping(mc, lam, nu, *, solve_failed=False):
         # Bound lam * max(D) so repeated rejections cannot overflow the solve dtype; never lower
@@ -428,7 +430,7 @@ def gauss_newton(
         d_max = 1.0 if damping == "identity" else max(mc.diag().max().item(), curvature_seen_max(), 1e-300)
         increased = lam * nu
         if solve_failed:
-            increased = max(increased, lam_floor, solve_info.tiny)
+            increased = max(increased, lam_floor(mc), solve_info.tiny)
         return max(lam, min(increased, ridge_cap / d_max))
 
     short_fallbacks = 0  # Gauss-Newton: gradient steps below step_tol in a row (see below)
@@ -562,7 +564,7 @@ def gauss_newton(
         if moved and math.isfinite(fn) and accept:
             if mc_new is None:
                 f_new, aux_new, mc_new = eval_sys(x_new)
-            lam = max(min(lam, lam_floor), lam * max(1.0 / 3.0, 1.0 - (2.0 * rho - 1.0) ** 3))
+            lam = max(min(lam, lam_floor(mc_new)), lam * max(1.0 / 3.0, 1.0 - (2.0 * rho - 1.0) ** 3))
             nu, rejections = 2.0, 0
             pred_first, first_unmoved, gn_checked, gn_pred = math.inf, False, None, None
             converged = False
