@@ -66,10 +66,11 @@ def gauss_newton(
 
     - ``method="lm"`` (Levenberg-Marquardt): step ``-(H + lam D)^{-1} g``, with ``lam``
       initialised from ``tau`` and updated from the gain ratio (actual / predicted
-      decrease) by Nielsen's rule. Reductions stop at machine epsilon in the solve dtype
-      times the largest current curvature (identity damping), or at epsilon itself
-      (Marquardt damping). A smaller initial damping is kept until a rejection raises it.
-      Damping grows after each rejection up to the largest ridge that ``solve_dtype`` can hold.
+      decrease) by Nielsen's rule. Damping grows after each rejection up to the largest
+      ridge that ``solve_dtype`` can hold. If the solve fails (``torch.linalg.LinAlgError``:
+      damping lost in the rounding of a singular ``H``), it grows at once to at least machine
+      epsilon in the solve dtype times the largest curvature, and accepted steps no longer lower
+      it below the level that worked, relative to the curvature of the current model.
       After an accepted step the next trial evaluates the
       full system (it is usually accepted too); after a rejection the trial is
       value-only with a ``value_fun``, and a full evaluation, kept if the trial is accepted,
@@ -420,17 +421,27 @@ def gauss_newton(
     nu, rejections = 2.0, 0
     ridge_cap = solve_info.max / 8.0  # the largest ridge that H + ridge * D can hold
 
+    def curvature_unit(mc):
+        """What ``lam`` multiplies: ``max(diag H)`` for identity damping, 1 for Marquardt damping (``D = diag H``)."""
+        return curvature_scale(mc, "max") if damping == "identity" else 1.0
+
+    # The smallest damping that worked after a failed solve, relative to curvature_unit: a failure shows that
+    # the damping is lost in the rounding of the solve, so accepted steps stop lowering it below this level.
+    # Without a failure there is no floor: a fixed one (eps * curvature) over-damps the small-curvature coordinates
+    # of badly scaled problems.
+    floor_ratio = 0.0
+
     def lam_floor(mc):
-        # Damping below eps * max(diag H) of the current model is lost in the rounding of the solve.
-        return solve_info.eps * (curvature_scale(mc, "max") if damping == "identity" else 1.0)
+        return floor_ratio * curvature_unit(mc)
 
     def raised_damping(mc, lam, nu, *, solve_failed=False):
         # Bound lam * max(D) so repeated rejections cannot overflow the solve dtype; never lower
-        # an initial ridge already above the cap. A zero initial ridge can grow after a failed solve.
+        # an initial ridge already above the cap. A zero initial ridge can grow after a failed solve,
+        # which jumps at least to the rounding level of the solve: less changes nothing in H + lam D.
         d_max = 1.0 if damping == "identity" else max(mc.diag().max().item(), curvature_seen_max(), 1e-300)
         increased = lam * nu
         if solve_failed:
-            increased = max(increased, lam_floor(mc), solve_info.tiny)
+            increased = max(increased, solve_info.eps * curvature_unit(mc), solve_info.tiny)
         return max(lam, min(increased, ridge_cap / d_max))
 
     short_fallbacks = 0  # Gauss-Newton: gradient steps below step_tol in a row (see below)
@@ -529,6 +540,7 @@ def gauss_newton(
             next_lam = raised_damping(mc, lam, nu, solve_failed=True)
             if rejections >= max_rejections or next_lam == lam or it + 1 == max_iter:
                 return result(it + 1, False, "damped linear solve failed")
+            floor_ratio = max(floor_ratio, next_lam / max(curvature_unit(mc), solve_info.tiny))
             lam, nu = next_lam, nu * 2.0
             continue
         # With light damping (at most 1e-3 of the curvature on every coordinate), the damped step
