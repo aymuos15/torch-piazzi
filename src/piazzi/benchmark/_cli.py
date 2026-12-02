@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.metadata
 import json
+import math
 import os
 import platform
 import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -19,7 +22,7 @@ import piazzi
 from ._mgh import SPECS
 from ._registry import get_problem, list_problems
 from ._report import render_html
-from ._runner import MGH_SOLVERS, SCHEMA_VERSION, SOLVERS, Solver, nist_solvers, run_case
+from ._runner import COST_SOLVED_DIGITS, MGH_SOLVERS, SCHEMA_VERSION, SOLVERS, Solver, nist_solvers, run_case
 
 SUITES = ("mgh", "nist", "bal", "scipy")
 SMOKE_PROBLEMS = {"mgh": ("mgh.pb1", "mgh.pb4"), "scipy": ("scipy.rosen", "scipy.square")}
@@ -79,20 +82,33 @@ def _package_version(name: str) -> str | None:
         return None
 
 
-def _git_info() -> tuple[str | None, bool | None]:
-    source = Path(__file__).resolve().parent
+def _git_info(package: Path | None = None) -> tuple[str | None, bool | None]:
+    """Return the commit and whether tracked files changed, or ``(None, None)`` if piazzi is not run from a checkout.
+
+    A copy installed in a virtual environment inside someone else's repository has that repository as its git root:
+    the commit is only recorded when the root of the repository is the checkout that holds this package
+    (``<root>/src/piazzi/benchmark``).
+    """
+    package = (package or Path(__file__).resolve().parent).resolve()
+    root = package.parents[2]
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", "-C", str(root), *args], stderr=subprocess.DEVNULL, text=True)
+
     try:
-        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, stderr=subprocess.DEVNULL, text=True)
-        dirty = subprocess.check_output(
-            ["git", "status", "--porcelain"], cwd=source, stderr=subprocess.DEVNULL, text=True
-        )
+        if Path(git("rev-parse", "--show-toplevel").strip()).resolve() != root:
+            return None, None
+        return git("rev-parse", "HEAD").strip(), bool(git("status", "--porcelain", "--untracked-files=no"))
     except (OSError, subprocess.CalledProcessError):
         return None, None
-    return commit.strip(), bool(dirty)
 
 
 def _system_info() -> dict[str, Any]:
     cpu = platform.processor() or platform.machine()
+    if platform.system() == "Darwin":  # platform.processor() is just "arm" there
+        with contextlib.suppress(OSError, subprocess.CalledProcessError):
+            command = ["sysctl", "-n", "machdep.cpu.brand_string"]
+            cpu = subprocess.check_output(command, stderr=subprocess.DEVNULL, text=True).strip() or cpu
     cpu_info = Path("/proc/cpuinfo")
     if platform.system() == "Linux" and cpu_info.is_file():
         for line in cpu_info.read_text(encoding="utf-8").splitlines():
@@ -122,7 +138,8 @@ def _solver_settings(args: argparse.Namespace) -> dict[str, tuple[Solver, int]]:
     return {name: (solver, 100) for name, solver in SOLVERS.items()}
 
 
-def _run(args: argparse.Namespace) -> None:
+def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
+    """Run the sweep and write the report after each problem; return the problems that could not be built."""
     if args.max_iter is not None and args.max_iter <= 0:
         raise ValueError("--max-iter must be positive")
     device = torch.device(args.device)
@@ -161,12 +178,29 @@ def _run(args: argparse.Namespace) -> None:
     if device.type == "cuda":
         props = torch.cuda.get_device_properties(device)
         metadata["system"].update(gpu=props.name, vram_bytes=props.total_memory, cuda_runtime=torch.version.cuda)
-    problems, rows, seen = [], [], set()
+    problems, rows, failures, seen = [], [], [], set()
+    report = {
+        "schema_version": SCHEMA_VERSION,
+        "run": metadata,
+        "problems": problems,
+        "runs": rows,
+        "failures": failures,
+    }
     variants = [(name, {}) for name in names]
     if args.bounded:
         variants.extend((name, {"bounded": True}) for name in names if name in BOUNDED_MGH)
     for name, settings in variants:
-        problem = get_problem(name, dtype=dtype, device=device, **settings)
+        try:  # a problem that cannot be built (a download that failed) must not lose the report of the others
+            problem = get_problem(name, dtype=dtype, device=device, **settings)
+            default_starts = [0] if args.smoke else range(min(3, len(problem.starts)))
+            starts = args.start if args.start is not None else default_starts
+            for start in starts:
+                if not 0 <= start < len(problem.starts):
+                    raise ValueError(f"{name} has no start at index {start}")
+        except (OSError, ValueError) as err:
+            failures.append({"problem": name, "parameters": settings, "message": f"{type(err).__name__}: {err}"})
+            _write(args.out, json.dumps(report, allow_nan=False, indent=2) + "\n")
+            continue
         parameters = problem.metadata.get("parameters", {})
         problem_key = (problem.name, json.dumps(parameters, sort_keys=True))
         if problem_key in seen:
@@ -190,12 +224,8 @@ def _run(args: argparse.Namespace) -> None:
                 "optimal_cost": problem.optimal_cost,
             }
         )
-        default_starts = [0] if args.smoke else range(3 if name == "mgh.pb1" else len(problem.starts))
-        starts = args.start if args.start is not None else default_starts
         case_start = len(rows)
         for start in starts:
-            if not 0 <= start < len(problem.starts):
-                raise ValueError(f"{name} has no start at index {start}")
             for solver in solvers:
                 adapter, default_budget = registry[solver]
                 budget = args.max_iter if args.max_iter is not None else default_budget
@@ -207,11 +237,29 @@ def _run(args: argparse.Namespace) -> None:
                         ncon=0,
                     )
                 )
-        if problem.family == "bal":
-            finite_costs = [row["objective"] for row in rows[case_start:] if row["objective"] is not None]
-            problems[-1]["best_observed_cost"] = min(finite_costs, default=None)
-    report = {"schema_version": SCHEMA_VERSION, "run": metadata, "problems": problems, "runs": rows}
-    _write(args.out, json.dumps(report, allow_nan=False, indent=2) + "\n")
+        if problem.optimal_cost is None:
+            problems[-1]["best_observed_cost"] = _score_against_best(rows[case_start:])
+        _write(args.out, json.dumps(report, allow_nan=False, indent=2) + "\n")  # keep what has run if a later one dies
+    return failures
+
+
+def _score_against_best(rows: list[dict[str, Any]]) -> float | None:
+    """Score the runs of a problem without a known optimum against the best cost that any of them reached.
+
+    The digits and ``solved`` of those rows are relative to that cost (like Ceres's tables for BAL): an empirical
+    reference, which does not certify a global optimum, and which makes the best run solved by construction.
+    """
+    costs = [row["objective"] for row in rows if row["objective"] is not None]
+    if not costs:
+        return None
+    best = min(costs)
+    for row in rows:
+        if row["objective"] is None:
+            continue
+        error = abs(row["objective"] - best) / (best if best > 0 else 1.0)
+        row["digits"] = min(-math.log10(max(error, 1e-300)), 300.0)
+        row["solved"] = row["digits"] >= COST_SOLVED_DIGITS
+    return best
 
 
 def _write(path: Path, content: str) -> None:
@@ -228,7 +276,10 @@ def main(argv: list[str] | None = None) -> int:
             for name, (solver, _) in _solver_settings(args).items():
                 print(f"{name}\t{', '.join(solver.dependencies) or 'required dependencies only'}")
         elif args.command == "run":
-            _run(args)
+            if failures := _run(args):
+                for failure in failures:
+                    print(f"{failure['problem']}: {failure['message']}", file=sys.stderr)
+                return 1
         else:
             _write(args.html, render_html(json.loads(args.input.read_text(encoding="utf-8"))))
     except (OSError, ValueError) as err:

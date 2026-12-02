@@ -6,7 +6,7 @@ import pytest
 from mgh_benchmark import run as run_mgh
 
 import piazzi
-from piazzi.benchmark import _runner, get_problem
+from piazzi.benchmark import _cli, _runner, get_problem
 from piazzi.benchmark._cli import main
 from piazzi.benchmark._report import render_html
 
@@ -149,3 +149,116 @@ def test_profiles_keep_cases_with_different_solver_capabilities():
     assert "n_system (3 cases)" in html
     assert "lm (2 cases)" in html and "schur (1 cases)" in html
     assert "50.0%" in html and "100.0%" in html
+
+
+def test_git_info_is_only_recorded_for_a_piazzi_checkout(tmp_path):
+    """A package inside someone else's repository (a virtual environment in a project) is not a piazzi checkout."""
+    import shutil
+    import subprocess
+
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    package = tmp_path / "venv" / "src" / "piazzi" / "benchmark"
+    package.mkdir(parents=True)
+    assert _cli._git_info(package) == (None, None)
+
+
+def test_a_problem_that_cannot_be_built_does_not_lose_the_other_reports(tmp_path, monkeypatch, capsys):
+    real = _cli.get_problem
+
+    def flaky(name, **kwargs):
+        if name == "mgh.pb4":
+            raise OSError("download failed")
+        return real(name, **kwargs)
+
+    monkeypatch.setattr(_cli, "get_problem", flaky)
+    output = tmp_path / "partial.json"
+    args = ["run", "--smoke", "--problem", "mgh.pb1", "--problem", "mgh.pb4", "--solver", "lm", "--out", str(output)]
+    assert main(args) == 1
+    report = json.loads(output.read_text())
+    assert [row["problem"] for row in report["runs"]] == ["scipy.rosen"]
+    assert report["failures"][0]["problem"] == "mgh.pb4" and "download failed" in report["failures"][0]["message"]
+    assert "download failed" in capsys.readouterr().err
+
+
+def test_an_out_of_range_start_is_reported_for_the_problem_and_the_sweep_goes_on(tmp_path):
+    output = tmp_path / "start.json"
+    assert (
+        main(["run", "--smoke", "--problem", "mgh.pb1", "--solver", "lm", "--start", "99", "--out", str(output)]) == 1
+    )
+    report = json.loads(output.read_text())
+    assert report["runs"] == [] and "no start at index 99" in report["failures"][0]["message"]
+
+
+def test_without_a_known_optimum_solved_is_scored_against_the_best_run(tmp_path):
+    """A solver that claims convergence at a worse point than another's is not solved (scipy.bvp has no optimum)."""
+    output = tmp_path / "bvp.json"
+    assert (
+        main(
+            [
+                "run",
+                "--problem",
+                "scipy.bvp",
+                "--solver",
+                "lm",
+                "--solver",
+                "gn",
+                "--max-iter",
+                "1",
+                "--out",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    report = json.loads(output.read_text())
+    (problem,) = report["problems"]
+    rows = report["runs"]
+    costs = [row["objective"] for row in rows if row["objective"] is not None]
+    assert problem["optimal_cost"] is None and problem["best_observed_cost"] == min(costs)
+    for row in rows:
+        if row["objective"] is not None:
+            assert row["solved"] == (row["objective"] <= problem["best_observed_cost"] * (1 + 1e-4))
+
+
+@pytest.mark.parametrize("name", ["scipy.rosen", "mgh.pb1"])
+def test_the_default_starts_are_the_first_three_whatever_the_name(tmp_path, name):
+    """The same problem under its two names has the same starts (it has five, the first three are the paper's)."""
+    output = tmp_path / "starts.json"
+    assert main(["run", "--problem", name, "--solver", "lm", "--max-iter", "2", "--out", str(output)]) == 0
+    assert [row["start"] for row in json.loads(output.read_text())["runs"]] == [0, 1, 2]
+
+
+def test_a_budget_stop_of_a_wrapper_is_a_max_iter_status():
+    pytest.importorskip("scipy")
+    row = _runner.run_case(get_problem("mgh.pb1"), 0, "scipy-ls-trf", 2)
+    assert row["status"] == "max_iter", row
+
+
+def test_profile_tables_use_a_grid_and_not_one_row_per_value():
+    def row(k, solver, count):
+        return {
+            "problem": f"mgh.p{k}",
+            "solver": solver,
+            "parameters": {},
+            "start": 0,
+            "status": "first_order",
+            "solved": True,
+            "nvar": 2,
+            "n_fun_grad": 0,
+            "n_fun": 0,
+            "n_system": count,
+        }
+
+    # 40 cases where gn needs 10 + 7k evaluations against lm's 10: 40 different ratios
+    rows = [r for k in range(40) for r in (row(k, "lm", 10), row(k, "gn", 10 + 7 * k))]
+    html = render_html({"schema_version": 1, "run": {"runner": "t"}, "runs": rows})
+    profile = html[html.index("Performance profile") : html.index("Data profile")]
+    assert profile.count("<tr>") <= 10  # the header and the powers of two from 1 to 32
+    assert "100.0%" in profile  # the last row of the grid covers the largest ratio
+
+
+def test_schur_variants_are_told_apart_by_their_field_and_not_by_their_name():
+    assert _runner.SOLVERS["lm-schur"].schur == "direct"
+    assert _runner.SOLVERS["lm-iterative-schur"].schur == "iterative"

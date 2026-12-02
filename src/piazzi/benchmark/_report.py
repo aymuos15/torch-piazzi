@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import defaultdict
 from html import escape
 from typing import Any
@@ -57,9 +58,12 @@ def _table(headers, rows):
 
 
 def _profile_table(series, n):
-    thresholds = sorted({value for values in series.values() for value in values})
-    if not thresholds:
+    values = [value for values in series.values() for value in values]
+    if not values:
         return "<p>No solved cases with this evaluation kind.</p>"
+    # A grid of powers of two from the smallest to the largest value: one row per distinct value would make a table
+    # of hundreds of rows for a full sweep.
+    thresholds = [2.0**k for k in range(math.floor(math.log2(min(values))), math.ceil(math.log2(max(values))) + 1)]
     return _table(
         ["Budget", *series],
         (

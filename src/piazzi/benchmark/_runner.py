@@ -31,6 +31,7 @@ class Solver:
     dependencies: tuple[str, ...] = ()
     bounded: bool = False
     options: dict[str, Any] = field(default_factory=dict)
+    schur: str = "direct"  # for kind "schur": "direct" (piazzi.schur_solver) or "iterative"
 
     def unavailable(self, problem: BenchmarkProblem) -> str | None:
         """The reason this solver cannot run the problem, if any."""
@@ -65,7 +66,11 @@ SOLVERS = {
     "lm-lsmr": Solver("lm", "residual", dependencies=("torchsparsegradutils",), options={"linear_solver": "lsmr"}),
     "lm-schur": Solver("lm", "schur", options={"damping": "marquardt", "max_step": 1e3}),
     "lm-iterative-schur": Solver(
-        "lm", "schur", dependencies=("torchsparsegradutils",), options={"damping": "marquardt", "max_step": 1e3}
+        "lm",
+        "schur",
+        dependencies=("torchsparsegradutils",),
+        options={"damping": "marquardt", "max_step": 1e3},
+        schur="iterative",
     ),
     "lbfgs": Solver("lbfgs", "scalar", bounded=True),
     "bfgs": Solver("bfgs", "scalar"),
@@ -186,7 +191,7 @@ def solve(problem: BenchmarkProblem, x0: torch.Tensor, name: str, solver: Solver
             )
         if solver.kind == "schur":
             assert problem.blocks is not None
-            factory = piazzi.schur_solver if name == "lm-schur" else piazzi.iterative_schur_solver
+            factory = piazzi.iterative_schur_solver if solver.schur == "iterative" else piazzi.schur_solver
             linear_solver = factory(n_eliminate=3 * problem.metadata["n_points"])
             return piazzi.least_squares_system(
                 problem.blocks.system,
@@ -229,6 +234,19 @@ def solve(problem: BenchmarkProblem, x0: torch.Tensor, name: str, solver: Solver
 def solve_nist(problem: BenchmarkProblem, start: int, name: str, solver: Solver, limit: int):
     """Call the same solver dispatch as the CLI, leaving errors to the NIST regression harness."""
     return solve(problem, problem.starts[start].clone(), name, solver, limit)
+
+
+BUDGET_WORDS = ("max_iter", "max_nfev", "maxiter", "maximum number", "exceeded")
+
+
+def _budget_exhausted(result: piazzi.OptimizeResult, limit: int) -> bool:
+    """Say whether a run that did not converge stopped on its budget.
+
+    The iteration count reached it, or the message says so (the wrappers of SciPy and pytorch-minimize report
+    function-evaluation limits in their own words).
+    """
+    message = result.message.lower()
+    return result.n_iter >= limit or any(word in message for word in BUDGET_WORDS)
 
 
 def _synchronise(device: torch.device) -> None:
@@ -292,7 +310,7 @@ def run_case(
         status = "non_finite"
     elif result.converged:
         status = "first_order"
-    elif "max_iter" in result.message or "iterations has been exceeded" in result.message:
+    elif _budget_exhausted(result, limit):
         status = "max_iter"
     else:
         status = "unknown"
@@ -303,7 +321,7 @@ def run_case(
         objective=loss if finite else None,
         elapsed_time=elapsed,
         digits=digits,
-        solved=finite and (digits >= threshold if digits is not None else result.converged),
+        solved=finite and digits is not None and digits >= threshold,  # no optimum: scored by the CLI
         converged=bool(result.converged),
         iter=result.n_iter,
         n_fun_grad=result.n_fun_grad,

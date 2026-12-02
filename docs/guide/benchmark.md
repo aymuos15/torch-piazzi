@@ -121,8 +121,18 @@ archived version and runner. Add a JSON file at
 `docs/benchmarks/<version>/<runner>.json` to include it in the Sphinx build.
 
 The BAL suite includes six Ladybug, Trafalgar and Dubrovnik datasets.
-For each dataset the report records the best cost observed in that sweep;
-this is an empirical reference and does not certify a global optimum.
+A problem without a known optimum (BAL, `scipy.bvp`, the scalar-only problems) is scored
+against the best cost that any run of that problem reached in the sweep: the report records
+it as `best_observed_cost`, and the `digits` and `solved` of its rows are relative to it. This
+is an empirical reference, it does not certify a global optimum, and it makes the best run
+solved by construction; the solver's own `converged` flag stays a separate column.
+
+The default starts are the first three of each problem (`--start` selects others). The report
+is rewritten after each problem, so an interrupted run leaves what has run. A problem that
+cannot be built (a download that failed, a start that does not exist) is listed under
+`failures` in the report and printed to the standard error, the sweep goes on, and the
+command exits with status 1. The git commit and dirty flag of a run are recorded only when
+piazzi runs from its own checkout.
 
 ## Data
 
