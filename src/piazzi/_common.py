@@ -11,6 +11,9 @@ from typing import Any
 
 import torch
 
+# Pyright does not see this public re-export in the supported PyTorch versions.
+LINALG_ERROR: type[Exception] = vars(torch.linalg)["LinAlgError"]
+
 
 @dataclass
 class IterationInfo:

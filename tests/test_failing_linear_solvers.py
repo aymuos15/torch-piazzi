@@ -6,11 +6,13 @@ carry on from the point it has, as it does for a step that raises the loss.
 """
 
 import importlib.util
+from itertools import pairwise
 
 import pytest
 import torch
 
 import piazzi
+from piazzi.benchmark import get_problem
 
 METHODS = ["lm", "gn", "dogleg", "trf"]
 NEEDS_LSMR = pytest.mark.skipif(
@@ -101,3 +103,194 @@ def test_a_rank_deficient_jacobian_with_the_dogleg():
     fun, x0 = rank_deficient_problem()
     res = piazzi.least_squares(fun, x0, method="dogleg", max_iter=100)
     assert torch.isfinite(res.x).all() and res.converged and res.fun < 1e-12
+
+
+@pytest.mark.parametrize(("name", "start"), [("mgh.pb33", 2), ("mgh.pb34", 2), ("mgh.pb13", 1), ("mgh.pb22", 1)])
+def test_lm_returns_a_checked_point_on_numerically_singular_problems(name, start):
+    problem = get_problem(name, dtype=torch.float64)
+    x0 = problem.starts[start]
+    assert problem.fun is not None
+    residual = problem.fun
+    calls = 0
+
+    def fun(x):
+        nonlocal calls
+        calls += 1
+        return residual(x)
+
+    result = piazzi.least_squares(fun, x0, method="lm", max_iter=2000, step_tol=1e-14)
+    assert torch.isfinite(result.x).all() and torch.isfinite(result.fun)
+    torch.testing.assert_close(result.fun, 0.5 * residual(result.x).square().sum())
+    assert result.fun <= 0.5 * residual(x0).square().sum()
+    assert result.n_system + result.n_fun == calls
+    assert result.converged, result.message
+    assert problem.log_relative_error(result.fun.item()) >= 4
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=["float32", "float64"])
+@pytest.mark.parametrize("stop", [False, True], ids=["retry-budget", "callback"])
+def test_lm_rejects_a_damped_solve_failure_without_a_trial(dtype, stop):
+    x0 = torch.ones(1, dtype=dtype)
+    seen = []
+    dampings = []
+
+    def singular(model, damping):
+        dampings.append(damping.item())
+        raise torch.linalg.LinAlgError("singular matrix")
+
+    def callback(info):
+        seen.append(info)
+        return stop
+
+    result = piazzi.least_squares(
+        lambda x: x, x0, method="lm", linear_solver=singular, callback=callback, max_rejections=3
+    )
+    assert not result.converged
+    assert result.message == ("stopped by callback" if stop else "damped linear solve failed")
+    assert result.n_iter == len(seen) == len(dampings) == (1 if stop else 3)
+    assert all(not info.accepted and torch.equal(info.x, x0) for info in seen)
+    assert all(info.n_system == 1 and info.n_fun == 0 for info in seen)
+    assert result.n_system == 1 and result.n_fun == 0
+    assert torch.equal(result.x, x0)
+    assert all(before < after for before, after in pairwise(dampings))
+
+
+def test_lm_recovers_from_solve_failures_after_accepted_steps():
+    fun, x0 = exp_problem()
+    expected, _ = run("lm", None)
+    history = []
+    attempts = []
+
+    def singular_twice(model, damping):
+        attempts.append((model, damping.clone()))
+        if len(attempts) in (3, 4):
+            raise torch.linalg.LinAlgError("singular matrix")
+        return piazzi.dense_solver(model, damping)
+
+    result = piazzi.least_squares(fun, x0, linear_solver=singular_twice, callback=history.append)
+    assert result.converged, result.message
+    torch.testing.assert_close(result.x, expected.x, rtol=1e-6, atol=1e-8)
+    assert [info.accepted for info in history[:5]] == [True, True, False, False, True]
+    assert history[1].n_system == history[2].n_system == history[3].n_system
+    assert history[1].n_fun == history[2].n_fun == history[3].n_fun
+    assert attempts[2][0] is attempts[3][0] is attempts[4][0]
+    assert (attempts[2][1] < attempts[3][1]).all() and (attempts[3][1] < attempts[4][1]).all()
+
+
+@pytest.mark.parametrize("initial_eps", [0.5, 2.0])
+@pytest.mark.parametrize("damping", ["identity", "marquardt"])
+def test_lm_damping_stops_decreasing_at_solve_precision(initial_eps, damping):
+    x0 = torch.ones(1, dtype=torch.float64)
+    eps = torch.finfo(torch.float64).eps
+    strengths = []
+
+    def record(model, damping_vector):
+        strengths.append(damping_vector.item())  # The Hessian diagonal is 1 throughout.
+        return piazzi.dense_solver(model, damping_vector)
+
+    # A linear residual has the constant curvature 1; max_step keeps it from being solved in one step.
+    result = piazzi.least_squares(
+        lambda x: x,
+        x0,
+        max_step=0.1,
+        tau=initial_eps * eps,
+        damping=damping,
+        linear_solver=record,
+        step_tol=0,
+        max_iter=4,
+    )
+    assert result.n_iter == len(strengths) == 4
+    assert strengths == [initial_eps * eps, *([min(initial_eps, 1) * eps] * 3)]
+
+
+def test_lm_damping_floor_follows_a_falling_curvature():
+    """The floor is relative to the current curvature: with that of the start, it would end up above it."""
+    ratios = []
+
+    def record(model, damping):
+        ratios.append(damping.item() / model.diag().item())  # damping relative to the curvature of the model
+        return piazzi.dense_solver(model, damping)
+
+    result = piazzi.least_squares(
+        torch.square,
+        torch.full((1,), 1000.0, dtype=torch.float64),
+        tau=1e-12,
+        max_step=1e6,
+        linear_solver=record,
+        step_tol=0,
+        ftol=0,
+        gtol=0,
+        max_iter=25,
+    )
+    assert result.n_iter == len(ratios) == 25  # no rejection or failed solve: one solve per iteration
+    assert ratios[-1] < 1e-6  # a floor from the initial curvature, 4e6, would keep it near 0.06
+
+
+def test_a_failed_distance_solve_does_not_discard_an_accepted_lm_step():
+    solves = 0
+
+    def singular_distance_step(model, damping):
+        nonlocal solves
+        solves += 1
+        if solves == 2:
+            raise torch.linalg.LinAlgError("singular matrix")
+        return piazzi.dense_solver(model, damping)
+
+    result = piazzi.least_squares(
+        lambda x: x,
+        torch.ones(1, dtype=torch.float64),
+        method="lm",
+        tau=1.0,
+        step_tol=0.75,
+        max_iter=1,
+        linear_solver=singular_distance_step,
+    )
+    assert solves == 2
+    assert not result.converged and result.message == "max_iter reached"
+    assert result.x.item() == 0.5 and result.n_system == 2
+
+
+def test_a_failed_distance_solve_does_not_certify_a_damped_gn_step():
+    history = []
+    solves = 0
+
+    def singular_distance_step(model, damping):
+        nonlocal solves
+        solves += 1
+        if solves == 2:
+            raise torch.linalg.LinAlgError("singular matrix")
+        return piazzi.dense_solver(model, damping)
+
+    result = piazzi.least_squares(
+        lambda x: x,
+        torch.ones(1, dtype=torch.float64),
+        method="gn",
+        gn_ridge=1.0,
+        step_tol=0.75,
+        max_iter=1,
+        linear_solver=singular_distance_step,
+        callback=history.append,
+    )
+    assert solves == result.n_system == 2
+    assert history[0].accepted and result.x.item() == 0.5
+    assert not result.converged and result.message == "max_iter reached"
+
+
+def test_gn_falls_back_to_steepest_descent_after_a_singular_solve():
+    def singular(model, damping):
+        raise torch.linalg.LinAlgError("singular matrix")
+
+    history = []
+    result = piazzi.least_squares(
+        lambda x: x, torch.ones(1), method="gn", linear_solver=singular, callback=history.append
+    )
+    assert result.converged and result.message == "gradient is zero"
+    assert history[0].accepted and result.x.item() == 0
+
+
+def test_lm_propagates_an_unrelated_linear_solver_exception():
+    def fail(model, damping):
+        raise RuntimeError("unexpected failure")
+
+    with pytest.raises(RuntimeError, match="unexpected failure"):
+        piazzi.least_squares(lambda x: x, torch.ones(1), method="lm", linear_solver=fail)
