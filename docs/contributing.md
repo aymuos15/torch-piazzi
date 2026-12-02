@@ -9,10 +9,12 @@ uv run ruff format --check .
 uv run pyright
 uv run pytest -q
 uv run python scripts/execute_notebooks.py   # when the library or a notebook changed
-uv run pytest -m slow tests/test_nist_benchmark.py   # when a change could alter solver behaviour, or a solver is added
+uv run pytest -m slow tests/test_nist_benchmark.py tests/test_mgh_benchmark.py   # when a change could alter solver behaviour, or a solver is added
 ```
 
 The slow test runs every piazzi solver on the NIST StRD benchmark and compares with a stored baseline (`tests/nist_baseline.json`, regenerated with `uv run python scripts/nist_baseline.py`). It fails on regressions only; after a confirmed improvement, regenerate the baseline so that the gain is kept. The default `pytest` run and CI skip it.
+
+The Moré-Garbow-Hillstrom benchmark works the same way (`tests/test_mgh_benchmark.py`, `tests/mgh_baseline.json`, `uv run python scripts/mgh_baseline.py`), except that its solved runs of `trf`, `lm` and `lbfgs` with a margin of digits also run in the default `pytest` run (about 10 s); the other runs are marked slow.
 
 To build this documentation:
 
