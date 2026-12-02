@@ -206,14 +206,14 @@ def quasi_newton(
             loss, aux = split_aux(fun(xg), has_aux)
             (grad,) = torch.autograd.grad(loss, var)
         counts["fg"] += 1
-        return loss.detach(), detach_tree(aux), grad.detach().reshape(-1)
+        return loss.detach(), detach_tree(aux, clone=True), grad.detach().reshape(-1)
 
     def eval_trial(xv):
         """Value and aux at ``xv``, keeping the graph so that ``accept`` can add the gradient."""
         with torch.enable_grad():
             var, xg = leaf(xv)
             loss, aux = split_aux(fun(xg), has_aux)
-        return loss.detach(), detach_tree(aux), (loss, var)
+        return loss.detach(), detach_tree(aux, clone=True), (loss, var)
 
     def accept(pending):
         loss, var = pending

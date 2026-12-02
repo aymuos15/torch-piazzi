@@ -53,6 +53,7 @@ SOLVERS = {
     "dogleg": _least_squares("dogleg"),
     "lbfgs": lambda problem, x0: piazzi.lbfgs(_half_square(problem), x0, line_search="strong_wolfe", max_iter=5000),
     "bfgs": lambda problem, x0: piazzi.bfgs(_half_square(problem), x0, max_iter=5000),
+    "hzcg": lambda problem, x0: piazzi.hzcg(_half_square(problem), x0, max_iter=5000),
 }
 DEFAULT_SOLVERS = ("trf", "lm", "lbfgs")  # the solvers whose solved runs are in the fast test
 
