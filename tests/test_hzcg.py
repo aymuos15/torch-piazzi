@@ -6,6 +6,7 @@ SciPy's nonlinear CG is a different recurrence and is compared at the solution o
 """
 
 import weakref
+from collections import namedtuple
 
 import pytest
 import torch
@@ -125,6 +126,62 @@ def test_rescaled_objective_with_rescaled_gradient_tolerance(scale, line_search)
     )
     assert result.converged, result.message
     torch.testing.assert_close(result.x, torch.ones(2, dtype=torch.float64), atol=1e-5, rtol=0)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("line_search", SEARCHES)
+@pytest.mark.parametrize("scale", [1e-9, 1.0, 1e9])
+def test_default_stopping_is_relative_to_the_objective(dtype, line_search, scale):
+    result = piazzi.hzcg(
+        lambda x: scale * rosen(x), torch.tensor([-1.2, 1.0], dtype=dtype), line_search=line_search, max_iter=500
+    )
+    assert result.converged and result.n_iter > 0, result.message
+    torch.testing.assert_close(
+        result.x, torch.ones_like(result.x), atol=1e-4 if dtype == torch.float32 else 1e-10, rtol=0
+    )
+
+
+@pytest.mark.parametrize("line_search", SEARCHES)
+@pytest.mark.parametrize(("cap", "message"), [(1.0, "function change below ftol"), (1e-8, "max_iter reached")])
+def test_small_loss_change_in_a_flat_direction_does_not_certify_convergence(line_search, cap, message):
+    result = piazzi.hzcg(
+        lambda x: 1 + 1e-6 * (x - 1).square().sum(),
+        torch.zeros(1, dtype=torch.float64),
+        line_search=line_search,
+        ftol=1e-8,
+        gtol=0,
+        max_step=cap,
+        max_backtracks=0,
+        max_iter=1,
+    )
+    assert result.n_iter == 1 and result.x.item() < 0.01
+    assert not result.converged and result.message == message
+
+
+def test_large_gradient_reduction_does_not_certify_a_large_move():
+    x0 = torch.tensor([1.0, 0.0], dtype=torch.float64)
+    result = piazzi.hzcg(
+        lambda x: 0.5 * (1e18 * x[0].square() + (x[1] - 1).square()),
+        x0,
+        max_iter=1,
+        max_step=float("inf"),
+    )
+    assert result.x[0] == 0 and result.x[1] < 0.01
+    assert not result.converged and result.message == "max_iter reached"
+
+
+@pytest.mark.parametrize("solver", [piazzi.hzcg, piazzi.lbfgs])
+def test_namedtuple_aux_keeps_its_type_and_is_detached(solver):
+    aux_type = namedtuple("Aux", "point loss")
+
+    def fun(x):
+        loss = (x - 2).square().sum()
+        return loss, aux_type(x, loss)
+
+    res = solver(fun, torch.zeros(2, dtype=torch.float64), has_aux=True)
+    assert isinstance(res.aux, aux_type)
+    torch.testing.assert_close(res.aux.point, res.x)
+    assert not res.aux.point.requires_grad and not res.aux.loss.requires_grad
 
 
 @pytest.mark.parametrize("line_search", SEARCHES)

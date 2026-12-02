@@ -20,6 +20,7 @@ from ._common import (
     relative_step_small,
     retract,
     split_aux,
+    within,
 )
 from ._line_search import hager_zhang_search, wolfe_search
 from ._manifolds import Manifold, XScale, scaled_manifold
@@ -29,17 +30,14 @@ __all__ = ["hzcg"]
 
 # Hager-Zhang's psi_2: try twice the previous accepted length before the next search.
 STEP_GROWTH = 2.0
+# Require a tighter gradient while progressing than at a failed uncapped search.
+GRADIENT_PROGRESS_EPS = 0.25
+GRADIENT_ROUNDOFF_EPS = 4.0
 
 
-def _snapshot(aux):
-    """Copy a detached tree of tensors at an objective or reporting boundary."""
-    if isinstance(aux, torch.Tensor):
-        return aux.clone()
-    if isinstance(aux, dict):
-        return {k: _snapshot(v) for k, v in aux.items()}
-    if isinstance(aux, (list, tuple)):
-        return type(aux)(_snapshot(v) for v in aux)
-    return aux
+def _host_scalars(*values: torch.Tensor) -> list[float]:
+    """Read scalar diagnostics with a single synchronisation on an accelerator."""
+    return [v.item() for v in values] if values[0].device.type == "cpu" else torch.stack(values).tolist()
 
 
 def _direction(g: torch.Tensor, g_new: torch.Tensor, d: torch.Tensor, eta: float) -> tuple[torch.Tensor, bool]:
@@ -49,21 +47,30 @@ def _direction(g: torch.Tensor, g_new: torch.Tensor, d: torch.Tensor, eta: float
     coefficient with the factor 2, rather than the later limited-memory generalisation.
     """
     y = g_new - g
-    dy = torch.dot(d, y).item()
-    d_norm, y_norm = torch.linalg.vector_norm(d).item(), torch.linalg.vector_norm(y).item()
+    dy, d_norm, y_norm, g_norm, yg, yy, dg = _host_scalars(
+        torch.dot(d, y),
+        torch.linalg.vector_norm(d),
+        torch.linalg.vector_norm(y),
+        torch.linalg.vector_norm(g),
+        torch.dot(y, g_new),
+        torch.dot(y, y),
+        torch.dot(d, g_new),
+    )
     eps = torch.finfo(g.dtype).eps
     if not math.isfinite(dy) or dy <= eps * d_norm * y_norm:
         return -g_new, False
-    lower_den = d_norm * min(eta, torch.linalg.vector_norm(g).item())
+    lower_den = d_norm * min(eta, g_norm)
     if not lower_den > 0:
         return -g_new, False
-    beta = (torch.dot(y, g_new).item() - 2 * (torch.dot(y, y).item() / dy) * torch.dot(d, g_new).item()) / dy
+    beta = (yg - 2 * (yy / dy) * dg) / dy
     beta = max(beta, -1.0 / lower_den)
     if not math.isfinite(beta):
         return -g_new, False
     candidate = -g_new + beta * d
-    slope = torch.dot(g_new, candidate).item()
-    scale = torch.linalg.vector_norm(g_new).item() * torch.linalg.vector_norm(candidate).item()
+    slope, g_new_norm, candidate_norm = _host_scalars(
+        torch.dot(g_new, candidate), torch.linalg.vector_norm(g_new), torch.linalg.vector_norm(candidate)
+    )
+    scale = g_new_norm * candidate_norm
     if not math.isfinite(slope) or slope >= -eps * scale:
         return -g_new, False
     return candidate, beta != 0
@@ -86,7 +93,7 @@ def hzcg(
     max_backtracks: int = 20,
     max_step: float = 1.0,
     ftol: float = 0.0,
-    gtol: float = 1e-5,
+    gtol: float | None = None,
     xtol: float = 0.0,
     callback: Callback | None = None,
     verbose: bool | int = False,
@@ -116,13 +123,16 @@ def hzcg(
     may return a finite Armijo-only step when their budget is spent or the step
     cap is reached; the direction update still checks descent.
 
-    The default stopping rule is the gradient max-norm, ``gtol``: a conjugate
-    direction's length is not an estimate of distance to a minimiser. A zero
-    gradient always stops successfully. Optional ``ftol`` and ``xtol`` apply to
-    accepted steps; these are user-specified criteria, not evidence that a short
-    capped or backtracked step estimates that distance. A failed search or an
-    unchanged point never establishes convergence on its own. Non-finite trial
-    values or gradients are never accepted.
+    By default the gradient must fall to one quarter of machine epsilon times its
+    initial max-norm, or to four epsilons after a failed steepest-descent search
+    started below the step cap. In either case the latest uncapped accepted move
+    must be within ``sqrt(eps)`` of the point's entry scales. A zero gradient always
+    stops successfully. A conjugate direction's
+    length is not a distance estimate: a loss change below ``ftol`` on an uncapped
+    accepted step stops as stagnation (``converged=False``) unless the gradient
+    test already passed. Optional ``xtol`` applies to the actual accepted movement.
+    A failed search or an unchanged point never establishes convergence on its
+    own. Non-finite trial values or gradients are never accepted.
 
     Args:
         fun (Callable): ``fun(x) -> loss`` or, with ``has_aux=True``,
@@ -164,13 +174,12 @@ def hzcg(
         max_step (float, optional): positive maximum change of a coordinate in
             one trial, in the units of ``x`` or scaled tangent coordinates;
             ``inf`` removes the cap. Default: ``1.0``
-        ftol (float, optional): stop after an accepted step changes the loss by
-            at most ``ftol * max(abs(f_old), abs(f_new))``. Default: ``0.0`` (off)
-        gtol (float, optional): stop when the gradient max-norm is at most this
-            absolute tolerance, checked at the starting point and every accepted
-            point, in scaled tangent coordinates when applicable. Rescale this
-            tolerance when rescaling the objective. ``0`` disables it; an exactly
-            zero gradient still stops. Default: ``1e-5``
+        ftol (float, optional): stop without certifying convergence after an
+            uncapped accepted step changes the loss by at most
+            ``ftol * max(abs(f_old), abs(f_new))``. Default: ``0.0`` (off)
+        gtol (float, optional): absolute gradient max-norm tolerance in scaled tangent
+            coordinates when applicable. ``0`` tests only for an exactly zero gradient.
+            Default: ``None``, which uses a relative tolerance as described above.
         xtol (float, optional): stop after an accepted step changes the stored
             point by at most ``xtol * (xtol + norm(x_old))`` in the 2-norm.
             Default: ``0.0`` (off)
@@ -212,7 +221,7 @@ def hzcg(
             raise ValueError(f"{name} must be positive and finite")
     if not max_step > 0:
         raise ValueError("max_step must be positive")
-    check_tolerances(ftol, gtol, xtol)
+    check_tolerances(ftol, 0.0 if gtol is None else gtol, xtol)
     callback = with_progress(callback, verbose)
     x, shape = check_x0(x0)
     manifold = scaled_manifold(manifold, x_scale)
@@ -222,8 +231,9 @@ def hzcg(
 
     def evaluate(xv):
         nonlocal n_fun_grad
+        key = xv.detach().cpu()
         for point, loss, output, grad in cache:
-            if torch.equal(point, xv):
+            if torch.equal(point, key):
                 return loss, output, grad
         with torch.enable_grad():
             base = xv.detach().clone()
@@ -236,15 +246,16 @@ def hzcg(
             loss, output = split_aux(fun(point), has_aux)
             (grad,) = torch.autograd.grad(loss, var)
         n_fun_grad += 1
-        loss, output, grad = loss.detach().clone(), _snapshot(detach_tree(output)), grad.detach().reshape(-1).clone()
-        cache.append((xv.detach().clone(), loss, output, grad))
+        loss, output = loss.detach().clone(), detach_tree(output, clone=True)
+        grad = grad.detach().reshape(-1).clone()
+        cache.append((key, loss, output, grad))
         return loss, output, grad
 
     def result(n_iter, converged, message):
         return OptimizeResult(
             x=x.reshape(shape).clone(),
             fun=f.clone(),
-            aux=_snapshot(aux),
+            aux=detach_tree(aux, clone=True),
             n_iter=n_iter,
             n_fun_grad=n_fun_grad,
             converged=converged,
@@ -257,69 +268,92 @@ def hzcg(
         return bool(
             callback(
                 IterationInfo(
-                    it, x.reshape(shape).clone(), f.clone(), f_start.clone(), _snapshot(aux), accepted, n_fun_grad
+                    it,
+                    x.reshape(shape).clone(),
+                    f.clone(),
+                    f_start.clone(),
+                    detach_tree(aux, clone=True),
+                    accepted,
+                    n_fun_grad,
                 )
             )
         )
 
-    def stationary():
-        g_max = g.abs().max().item()
+    def stationary(g_max, tolerance, previous=None):
         if g_max == 0:
             return "gradient is zero"
-        return "gradient below gtol" if gradient_small(gtol, g_max) else None
+        if gradient_small(tolerance, g_max):
+            if gtol is not None:
+                return "gradient below gtol"
+            if previous is not None and within(manifold, previous, x, resolution):
+                return "gradient below rounding tolerance"
+        return None
 
     def initial_length():
         return lr * min(1.0, 1.0 / max(g.abs().sum().item(), torch.finfo(g.dtype).tiny))
 
     f, aux, g = evaluate(x)
-    if not torch.isfinite(f):
+    f_val = f.item()
+    if not math.isfinite(f_val):
         return result(0, False, "objective is not finite at x0")
     if not bool(torch.isfinite(g).all()):
         return result(0, False, "gradient is not finite at x0")
     if g.numel() == 0:
         return result(0, True, "no free parameters")
-    message = stationary()
+    g_max = g.abs().max().item()
+    eps = torch.finfo(g.dtype).eps
+    roundoff, resolution = eps * g_max, eps**0.5
+    tolerance = GRADIENT_PROGRESS_EPS * roundoff if gtol is None else gtol
+    message = stationary(g_max, tolerance)
     if message is not None:
         return result(0, True, message)
+    last_uncapped_start = None
     d, conjugate, length = -g, False, initial_length()
     for it in range(max_iter):
         f_start, x_start = f, x
-        slope = torch.dot(g, d).item()
+        slope, d_max = _host_scalars(torch.dot(g, d), d.abs().max())
         if not math.isfinite(slope) or slope >= 0:
             stop = notify(it, f_start, False)
             return result(it + 1, False, "stopped by callback" if stop else "no finite descent direction")
-        cap = max_step / d.abs().max().item()
+        cap = max_step / d_max
         length = min(length, cap)
+        initial_trial_uncapped = 0 < length < cap
+        next_point = None
         if length > 0:  # Scaling lr or max_step can underflow: neither search accepts a zero initial length.
-            args = (x, f.item(), g, aux, d, length, cap, slope, False, manifold, c1, c2)
+            args = (x, f_val, g, aux, d, length, cap, slope, False, manifold, c1, c2)
             if line_search == "hager_zhang":
                 trial = hager_zhang_search(*args, hz_epsilon, max_backtracks, evaluate, retract)
             else:
                 trial = wolfe_search(*args, max_backtracks, evaluate, retract)
             x_new, f_new, aux_new, g_new, length, _, _, ok = trial
-            accepted = (
-                ok and not torch.equal(x_new, x) and bool(torch.isfinite(f_new)) and bool(torch.isfinite(g_new).all())
-            )
-        else:
-            x_new, f_new, aux_new, g_new = x, f, aux, g
-            accepted = False
-        if not accepted:
+            if ok:
+                new_key = x_new.detach().cpu()
+                f_new_val, g_new_max = _host_scalars(f_new, g_new.abs().max())
+                if not torch.equal(new_key, cache[0][0]) and math.isfinite(f_new_val) and math.isfinite(g_new_max):
+                    next_point = x_new, f_new, aux_new, g_new, new_key, f_new_val, g_new_max
+        if next_point is None:
             stop = notify(it, f_start, False)
             if stop:
                 return result(it + 1, False, "stopped by callback")
             if not conjugate:
+                if gtol is None and initial_trial_uncapped:
+                    message = stationary(g_max, GRADIENT_ROUNDOFF_EPS * roundoff, last_uncapped_start)
+                    if message is not None:
+                        return result(it + 1, True, message)
                 return result(it + 1, False, "line search failed")
             d, conjugate, length = -g, False, initial_length()
             continue
         old_g, old_d = g, d
-        x, f, aux, g = x_new, f_new, aux_new, g_new
-        cache[:] = [(x, f, aux, g)]
+        x, f, aux, g, new_key, f_new_val, g_max = next_point
+        last_uncapped_start = x_start if length < cap else None
+        cache[:] = [(new_key, f, aux, g)]
         stop = notify(it, f_start, True)
-        message = stationary()
+        message = stationary(g_max, tolerance, last_uncapped_start)
         if message is not None:
             return result(it + 1, True, message)
-        if function_change_small(ftol, f_start.item(), f.item()):
-            return result(it + 1, True, "function change below ftol")
+        if length < cap and function_change_small(ftol, f_val, f_new_val):
+            return result(it + 1, False, "function change below ftol")
+        f_val = f_new_val
         if relative_step_small(xtol, x_start, x):
             return result(it + 1, True, "step below xtol")
         if stop:

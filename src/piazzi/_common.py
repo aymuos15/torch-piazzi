@@ -112,14 +112,15 @@ def split_aux(out, has_aux: bool):
     return out, None
 
 
-def detach_tree(aux):
-    """Detach every tensor in a (nested) dict / list / tuple."""
+def detach_tree(aux, *, clone=False):
+    """Detach every tensor in a nested dict, list or tuple, optionally copying it."""
     if isinstance(aux, torch.Tensor):
-        return aux.detach()
+        return aux.detach().clone() if clone else aux.detach()
     if isinstance(aux, dict):
-        return {k: detach_tree(v) for k, v in aux.items()}
+        return {k: detach_tree(v, clone=clone) for k, v in aux.items()}
     if isinstance(aux, (list, tuple)):
-        return type(aux)(detach_tree(v) for v in aux)
+        items = (detach_tree(v, clone=clone) for v in aux)
+        return type(aux)(*items) if isinstance(aux, tuple) and hasattr(aux, "_fields") else type(aux)(items)
     return aux
 
 
