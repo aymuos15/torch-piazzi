@@ -56,10 +56,14 @@ SOLVERS = {
 }
 DEFAULT_SOLVERS = ("trf", "lm", "lbfgs")  # the solvers whose solved runs are in the fast test
 
-# Runs whose path depends abruptly on rounding: another platform's last bits send them to another end (CI's Linux
-# runners stop L-BFGS on Box three-dimensional from 10 x0 at 1.8 digits where macOS reaches 12). They are out of the
-# fast test, and a failure in the slow test is an xfail, not a regression.
-PLATFORM_SENSITIVE = {"lbfgs|mgh.pb12|2"}
+# Runs whose result depends on rounding: another platform's last bits send them to another end, or to the same end in
+# another number of evaluations. They are out of the fast test, and a failure in the slow test is an xfail, not a
+# regression. Found by comparing the macOS baseline with CI's Linux runners and with a Linux x86-64 run (PR 103):
+PLATFORM_SENSITIVE = {
+    "lbfgs|mgh.pb12|2",  # Box three-dimensional from 10 x0: 12 digits on macOS, 1.8 on Linux
+    "gn|mgh.pb35|3",  # Chebyquad from 100 x0: 12 digits on both, but 136 evaluations on macOS and 286 on Linux
+    "lm|mgh.pb2|1",  # Freudenstein and Roth stops at its other minimum; only Linux reports converged=True there
+}
 
 
 def run(solver: str, problem: str, start: int) -> dict:
