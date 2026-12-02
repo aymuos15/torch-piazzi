@@ -6,6 +6,7 @@ carry on from the point it has, as it does for a step that raises the loss.
 """
 
 import importlib.util
+from itertools import pairwise
 
 import pytest
 import torch
@@ -122,22 +123,82 @@ def test_lm_returns_a_checked_point_on_numerically_singular_problems(name, start
     torch.testing.assert_close(result.fun, 0.5 * residual(result.x).square().sum())
     assert result.fun <= 0.5 * residual(x0).square().sum()
     assert result.n_system + result.n_fun == calls
+    assert result.converged, result.message
+    assert problem.log_relative_error(result.fun.item()) >= 4
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=["float32", "float64"])
-def test_lm_rejects_a_damped_solve_failure_without_a_trial(dtype):
+@pytest.mark.parametrize("stop", [False, True], ids=["retry-budget", "callback"])
+def test_lm_rejects_a_damped_solve_failure_without_a_trial(dtype, stop):
     x0 = torch.ones(1, dtype=dtype)
     seen = []
+    dampings = []
 
     def singular(model, damping):
+        dampings.append(damping.item())
         raise torch.linalg.LinAlgError("singular matrix")
 
-    result = piazzi.least_squares(lambda x: x, x0, method="lm", linear_solver=singular, callback=seen.append)
-    assert not result.converged and result.message == "damped linear solve failed"
-    assert result.n_iter == len(seen) == 1 and not seen[0].accepted
-    assert seen[0].n_system == result.n_system == 1
-    assert seen[0].n_fun == result.n_fun == 0
-    assert torch.equal(result.x, x0) and torch.equal(seen[0].x, x0)
+    def callback(info):
+        seen.append(info)
+        return stop
+
+    result = piazzi.least_squares(
+        lambda x: x, x0, method="lm", linear_solver=singular, callback=callback, max_rejections=3
+    )
+    assert not result.converged
+    assert result.message == ("stopped by callback" if stop else "damped linear solve failed")
+    assert result.n_iter == len(seen) == len(dampings) == (1 if stop else 3)
+    assert all(not info.accepted and torch.equal(info.x, x0) for info in seen)
+    assert all(info.n_system == 1 and info.n_fun == 0 for info in seen)
+    assert result.n_system == 1 and result.n_fun == 0
+    assert torch.equal(result.x, x0)
+    assert all(before < after for before, after in pairwise(dampings))
+
+
+def test_lm_recovers_from_solve_failures_after_accepted_steps():
+    fun, x0 = exp_problem()
+    expected, _ = run("lm", None)
+    history = []
+    attempts = []
+
+    def singular_twice(model, damping):
+        attempts.append((model, damping.clone()))
+        if len(attempts) in (3, 4):
+            raise torch.linalg.LinAlgError("singular matrix")
+        return piazzi.dense_solver(model, damping)
+
+    result = piazzi.least_squares(fun, x0, linear_solver=singular_twice, callback=history.append)
+    assert result.converged, result.message
+    torch.testing.assert_close(result.x, expected.x, rtol=1e-6, atol=1e-8)
+    assert [info.accepted for info in history[:5]] == [True, True, False, False, True]
+    assert history[1].n_system == history[2].n_system == history[3].n_system
+    assert history[1].n_fun == history[2].n_fun == history[3].n_fun
+    assert attempts[2][0] is attempts[3][0] is attempts[4][0]
+    assert (attempts[2][1] < attempts[3][1]).all() and (attempts[3][1] < attempts[4][1]).all()
+
+
+@pytest.mark.parametrize("initial_eps", [0.5, 2.0])
+@pytest.mark.parametrize("damping", ["identity", "marquardt"])
+def test_lm_damping_stops_decreasing_at_solve_precision(initial_eps, damping):
+    x0 = torch.ones(1, dtype=torch.float64)
+    eps = torch.finfo(torch.float64).eps
+    strengths = []
+
+    def record(model, damping_vector):
+        strengths.append(damping_vector.item() / 4)  # Initial Hessian diagonal, retained by Marquardt.
+        return piazzi.dense_solver(model, damping_vector)
+
+    result = piazzi.least_squares(
+        torch.square,
+        x0,
+        tau=initial_eps * eps,
+        damping=damping,
+        linear_solver=record,
+        step_tol=0,
+        max_iter=4,
+    )
+    assert result.n_iter == len(strengths) == 4
+    assert strengths == [initial_eps * eps, *([min(initial_eps, 1) * eps] * 3)]
 
 
 def test_a_failed_distance_solve_does_not_discard_an_accepted_lm_step():
@@ -162,6 +223,44 @@ def test_a_failed_distance_solve_does_not_discard_an_accepted_lm_step():
     assert solves == 2
     assert not result.converged and result.message == "max_iter reached"
     assert result.x.item() == 0.5 and result.n_system == 2
+
+
+def test_a_failed_distance_solve_does_not_certify_a_damped_gn_step():
+    history = []
+    solves = 0
+
+    def singular_distance_step(model, damping):
+        nonlocal solves
+        solves += 1
+        if solves == 2:
+            raise torch.linalg.LinAlgError("singular matrix")
+        return piazzi.dense_solver(model, damping)
+
+    result = piazzi.least_squares(
+        lambda x: x,
+        torch.ones(1, dtype=torch.float64),
+        method="gn",
+        gn_ridge=1.0,
+        step_tol=0.75,
+        max_iter=1,
+        linear_solver=singular_distance_step,
+        callback=history.append,
+    )
+    assert solves == result.n_system == 2
+    assert history[0].accepted and result.x.item() == 0.5
+    assert not result.converged and result.message == "max_iter reached"
+
+
+def test_gn_falls_back_to_steepest_descent_after_a_singular_solve():
+    def singular(model, damping):
+        raise torch.linalg.LinAlgError("singular matrix")
+
+    history = []
+    result = piazzi.least_squares(
+        lambda x: x, torch.ones(1), method="gn", linear_solver=singular, callback=history.append
+    )
+    assert result.converged and result.message == "gradient is zero"
+    assert history[0].accepted and result.x.item() == 0
 
 
 def test_lm_propagates_an_unrelated_linear_solver_exception():

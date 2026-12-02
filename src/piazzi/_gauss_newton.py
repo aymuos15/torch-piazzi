@@ -66,16 +66,18 @@ def gauss_newton(
 
     - ``method="lm"`` (Levenberg-Marquardt): step ``-(H + lam D)^{-1} g``, with ``lam``
       initialised from ``tau`` and updated from the gain ratio (actual / predicted
-      decrease) by Nielsen's rule, and raised after each rejection up to the largest ridge that
-      ``solve_dtype`` can hold (a float32 solve that keeps rejecting ends with
-      ``"too many rejected steps in a row"``, it does not overflow). After an accepted step the next trial evaluates the
+      decrease) by Nielsen's rule. Reductions stop at machine epsilon in the solve dtype
+      times the largest initial curvature (identity damping), or at epsilon itself
+      (Marquardt damping). A smaller initial damping is kept until a rejection raises it.
+      Damping grows after each rejection up to the largest ridge that ``solve_dtype`` can hold.
+      After an accepted step the next trial evaluates the
       full system (it is usually accepted too); after a rejection the trial is
       value-only with a ``value_fun``, and a full evaluation, kept if the trial is accepted,
       without one.
     - ``method="gn"`` (Gauss-Newton): step ``-(H + ridge D)^{-1} g``, then Armijo
       backtracking (halving) whose trials are value-only with a ``value_fun`` (full
-      evaluations, the last of which is kept, without one). If ``H`` is indefinite, or a
-      custom ``linear_solver`` returns an uphill step, the iteration falls back to
+      evaluations, the last of which is kept, without one). If the solve raises
+      ``torch.linalg.LinAlgError`` or does not return a descent step, the iteration falls back to
       steepest descent. A gradient step is no estimate of the distance to the minimiser, so
       such an iteration never ends the run as converged on the size of its step, on the change
       of the loss (``ftol``) or on a predicted decrease below the rounding noise: the run goes
@@ -110,9 +112,11 @@ def gauss_newton(
     once.
 
     If the damped Levenberg-Marquardt solve raises ``torch.linalg.LinAlgError``, the
-    iteration is rejected without a trial evaluation, and the run stops at its current point
-    without convergence (``damped linear solve failed``). A numerical failure in the optional
-    lightly ridged Gauss-Newton solve provides no evidence of convergence.
+    iteration is rejected without a trial evaluation. The run reuses its current model and
+    retries with more damping. If the solve still fails and the rejection or iteration budget
+    is spent or damping cannot grow, the run stops without convergence (``damped linear solve failed``).
+    A numerical failure in the optional lightly ridged distance check, used by both methods,
+    provides no evidence of convergence.
 
     ``H`` may be a sparse COO or CSR tensor, for problems with many parameters but few
     nonzeros in ``J^T J`` (bundle adjustment, for example). The solver then only needs its
@@ -185,7 +189,7 @@ def gauss_newton(
             problems. Default: ``1e-3``
         max_rejections (int, optional): stop after this many rejected Levenberg-Marquardt
             steps in a row, or (``method="gn"``) this many gradient steps below ``step_tol`` in a
-            row, which Gauss-Newton takes when the linear solve is not a descent direction.
+            row, which Gauss-Newton takes when the linear solve fails or does not give a descent direction.
             Default: ``20``
         damping (str, optional): ``"identity"`` (``D = I``) or ``"marquardt"``
             (``D = diag(H)``, floored at ``1e-12 * max(diag H)``; for ``method="lm"`` the largest
@@ -405,12 +409,25 @@ def gauss_newton(
     if mc.g.numel() == 0:  # a manifold with no degrees of freedom (e.g. Subset with every entry fixed)
         return result(0, True, "no free parameters")
     gc = mc.g
-    lam = tau * (curvature_scale(mc, "max") if damping == "identity" else 1.0)
+    solve_info = torch.finfo(solve_dtype)
+    lam_scale = curvature_scale(mc, "max") if damping == "identity" else 1.0
+    lam = tau * lam_scale
+    lam_floor = solve_info.eps * lam_scale
     nu, rejections = 2.0, 0
-    ridge_cap = torch.finfo(solve_dtype).max / 8.0  # the largest ridge that H + ridge * D can hold
+    ridge_cap = solve_info.max / 8.0  # the largest ridge that H + ridge * D can hold
+
+    def raised_damping(mc, lam, nu, *, solve_failed=False):
+        # Bound lam * max(D) so repeated rejections cannot overflow the solve dtype; never lower
+        # an initial ridge already above the cap. A zero initial ridge can grow after a failed solve.
+        d_max = 1.0 if damping == "identity" else max(mc.diag().max().item(), curvature_seen_max(), 1e-300)
+        increased = lam * nu
+        if solve_failed:
+            increased = max(increased, lam_floor, solve_info.tiny)
+        return max(lam, min(increased, ridge_cap / d_max))
+
     short_fallbacks = 0  # Gauss-Newton: gradient steps below step_tol in a row (see below)
-    # Levenberg-Marquardt state carried across rejected trials. It is set whenever rejections == 0,
-    # which holds at the first iteration and after every accepted step, before it is read.
+    # Evidence from LM's first trial at the current point. A failed first solve leaves it unset,
+    # so a later, more heavily damped trial cannot establish convergence from its small prediction.
     pred_first, first_unmoved, gn_checked, gn_pred = math.inf, False, None, None
     aux_new, mc_new = aux, mc
     for it in range(max_iter):
@@ -423,10 +440,14 @@ def gauss_newton(
         if gradient_small(gtol, g_max):
             return result(it, True, "gradient below gtol")
         if method == "gn":
-            d = solve(mc, gn_ridge * (curvature_scale(mc, "mean") if damping == "identity" else 1.0))
-            gtd = torch.dot(gc, d).item()
-            newton = gtd < 0
-            if not newton:  # an indefinite H or an inexact custom solver: fall back to steepest descent
+            try:
+                gn_step = solve(mc, gn_ridge * (curvature_scale(mc, "mean") if damping == "identity" else 1.0))
+            except LINALG_ERROR:
+                gn_step = None
+            if gn_step is not None and (gtd := torch.dot(gc, gn_step).item()) < 0:
+                d, newton = gn_step, True
+            else:
+                newton = False
                 d = -gc * min(1.0, max_step / gc.abs().max().item())
                 gtd = torch.dot(gc, d).item()
             t = 1.0
@@ -494,8 +515,14 @@ def gauss_newton(
         try:
             d = solve(mc, lam)
         except LINALG_ERROR:
-            notify(it, f_start, False)
-            return result(it + 1, False, "damped linear solve failed")
+            if notify(it, f_start, False):
+                return result(it + 1, False, "stopped by callback")
+            rejections += 1
+            next_lam = raised_damping(mc, lam, nu, solve_failed=True)
+            if rejections >= max_rejections or next_lam == lam or it + 1 == max_iter:
+                return result(it + 1, False, "damped linear solve failed")
+            lam, nu = next_lam, nu * 2.0
+            continue
         # With light damping (at most 1e-3 of the curvature on every coordinate), the damped step
         # is already the Gauss-Newton step to within 0.1 %: no separate Gauss-Newton solve needed.
         # Without the diagonal of H there is no per-coordinate curvature to compare with: never "lightly damped".
@@ -529,8 +556,9 @@ def gauss_newton(
         if moved and math.isfinite(fn) and accept:
             if mc_new is None:
                 f_new, aux_new, mc_new = eval_sys(x_new)
-            lam *= max(1.0 / 3.0, 1.0 - (2.0 * rho - 1.0) ** 3)
+            lam = max(min(lam, lam_floor), lam * max(1.0 / 3.0, 1.0 - (2.0 * rho - 1.0) ** 3))
             nu, rejections = 2.0, 0
+            pred_first, first_unmoved, gn_checked, gn_pred = math.inf, False, None, None
             converged = False
             if short(d, x):
                 # The damped step is short, which may only mean that lam is large: the undamped
@@ -552,12 +580,7 @@ def gauss_newton(
                 return result(it + 1, False, "stopped by callback")
         else:
             mc_new = None  # a rejected trial's model is not kept through the next solve
-            # Over max_rejections rejections lam grows by 2^210, which overflows float32. Cap the ridge
-            # (lam for identity damping, lam * max(D) for marquardt) at what solve_dtype can hold, but
-            # never lower lam: with a large H it may start above the cap. The run then ends below as
-            # "too many rejected steps in a row" instead of raising in the solve.
-            d_max = 1.0 if damping == "identity" else max(mc.diag().max().item(), curvature_seen_max(), 1e-300)
-            lam = max(lam, min(lam * nu, ridge_cap / d_max))
+            lam = raised_damping(mc, lam, nu)
             nu *= 2.0
             rejections += 1
             stop = notify(it, f_start, False)
