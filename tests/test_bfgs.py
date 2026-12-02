@@ -59,6 +59,41 @@ def test_dense_and_limited_memory_agree_after_one_pair_and_both_descend_after_se
     assert torch.dot(g, limited.direction(g)) < 0
 
 
+def test_limited_memory_reuses_pair_coefficients_and_evicts_them_with_the_pairs(monkeypatch):
+    steps = torch.tensor([[1.0, 2.0], [2.0, 1.0], [1.0, -1.0]], dtype=torch.float64)
+    pairs = tuple(zip(steps.unbind(), (steps * steps.new_tensor([2.0, 3.0])).unbind(), strict=True))
+    gradient = steps.new_tensor([2.0, -1.0])
+    memory = LimitedMemory(2)
+    for s, y in pairs[:2]:
+        memory.update(s, y)
+    first_direction = memory.direction(gradient)
+
+    pair_products = []
+    dot = torch.dot
+
+    def track_dot(left, right):
+        if any((left is s and right is y) or (left is y and right is s) or left is right is y for s, y in pairs):
+            pair_products.append((left, right))
+        return dot(left, right)
+
+    monkeypatch.setattr(torch, "dot", track_dot)
+    torch.testing.assert_close(memory.direction(gradient), first_direction, rtol=0, atol=0)
+    assert not pair_products
+
+    memory.update(*pairs[-1])
+    fresh = LimitedMemory(2)
+    for pair in pairs[1:]:
+        fresh.update(*pair)
+    torch.testing.assert_close(memory.direction(gradient), fresh.direction(gradient), rtol=0, atol=0)
+
+    memory.clear()
+    torch.testing.assert_close(memory.direction(gradient), -gradient, rtol=0, atol=0)
+    memory.update(*pairs[0])
+    fresh.clear()
+    fresh.update(*pairs[0])
+    torch.testing.assert_close(memory.direction(gradient), fresh.direction(gradient), rtol=0, atol=0)
+
+
 def test_bfgs_needs_no_more_iterations_than_lbfgs_on_an_ill_conditioned_quadratic():
     fun, target = ill_conditioned_quadratic()
     x0 = torch.zeros(20, dtype=torch.float64)
