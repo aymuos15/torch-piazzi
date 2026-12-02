@@ -19,7 +19,7 @@ import piazzi
 from ._mgh import SPECS
 from ._registry import get_problem, list_problems
 from ._report import render_html
-from ._runner import SCHEMA_VERSION, SOLVERS, nist_solvers, run_case
+from ._runner import MGH_SOLVERS, SCHEMA_VERSION, SOLVERS, Solver, nist_solvers, run_case
 
 SUITES = ("mgh", "nist", "bal", "scipy")
 SMOKE_PROBLEMS = {"mgh": ("mgh.pb1", "mgh.pb4"), "scipy": ("scipy.rosen", "scipy.square")}
@@ -30,13 +30,15 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m piazzi.benchmark")
     commands = parser.add_subparsers(dest="command", required=True)
     listing = commands.add_parser("list-solvers", help="list solver names and optional dependencies")
-    listing.add_argument("--nist-settings", action="store_true", help="list the NIST notebook's solver names")
     run = commands.add_parser("run", help="run a set of benchmark problems and write a JSON report")
     run.add_argument("--suite", choices=SUITES, action="append", default=[])
     run.add_argument("--problem", action="append", default=[], help="canonical problem name or alias")
     run.add_argument("--bounded", action="store_true", help="also run Gay's bounded variants of selected MGH problems")
     run.add_argument("--solver", action="append", help="solver name from list-solvers (repeatable)")
-    run.add_argument("--nist-settings", action="store_true", help="use the NIST notebook's solver names and settings")
+    for command in (listing, run):
+        settings = command.add_mutually_exclusive_group()
+        settings.add_argument("--nist-settings", action="store_true", help="select the NIST notebook's solver preset")
+        settings.add_argument("--mgh-settings", action="store_true", help="select the MGH regression solver preset")
     run.add_argument("--start", type=int, action="append", help="zero-based starting point index")
     run.add_argument("--max-iter", type=int, help="per-case budget (max_nfev for SciPy least squares)")
     run.add_argument("--device", default="cpu")
@@ -51,7 +53,11 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _problem_names(args: argparse.Namespace) -> list[str]:
-    suites = args.suite or ([] if args.problem else ["mgh", "scipy"] if args.smoke else ["mgh", "nist", "bal"])
+    suites = args.suite
+    if not suites and not args.problem:
+        suites = ["mgh", "scipy"] if args.smoke else ["mgh", "nist", "bal"]
+        if args.mgh_settings:
+            suites = ["mgh"]
     names = list(args.problem)
     for suite in suites:
         if args.smoke:
@@ -107,6 +113,15 @@ def _system_info() -> dict[str, Any]:
     }
 
 
+def _solver_settings(args: argparse.Namespace) -> dict[str, tuple[Solver, int]]:
+    if args.mgh_settings:
+        return MGH_SOLVERS
+    if args.nist_settings:
+        residual, scalar = nist_solvers()
+        return residual | scalar
+    return {name: (solver, 100) for name, solver in SOLVERS.items()}
+
+
 def _run(args: argparse.Namespace) -> None:
     if args.max_iter is not None and args.max_iter <= 0:
         raise ValueError("--max-iter must be positive")
@@ -114,11 +129,7 @@ def _run(args: argparse.Namespace) -> None:
     if device.type == "mps" and args.dtype == "float64":
         raise ValueError("MPS requires --dtype float32")
     dtype = torch.float32 if args.dtype == "float32" else torch.float64
-    if args.nist_settings:
-        residual, scalar = nist_solvers()
-        registry = {**residual, **scalar}
-    else:
-        registry = {name: (solver, 100) for name, solver in SOLVERS.items()}
+    registry = _solver_settings(args)
     names = _problem_names(args)
     solvers = args.solver or (
         ["lm", "lbfgs armijo" if args.nist_settings else "lbfgs"] if args.smoke else list(registry)
@@ -145,6 +156,7 @@ def _run(args: argparse.Namespace) -> None:
         "solve_dtype": "float64",
         "smoke": args.smoke,
         "nist_settings": args.nist_settings,
+        "mgh_settings": args.mgh_settings,
     }
     if device.type == "cuda":
         props = torch.cuda.get_device_properties(device)
@@ -213,11 +225,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "list-solvers":
-            registry = SOLVERS
-            if args.nist_settings:
-                residual, scalar = nist_solvers()
-                registry = {name: solver for name, (solver, _) in (residual | scalar).items()}
-            for name, solver in registry.items():
+            for name, (solver, _) in _solver_settings(args).items():
                 print(f"{name}\t{', '.join(solver.dependencies) or 'required dependencies only'}")
         elif args.command == "run":
             _run(args)

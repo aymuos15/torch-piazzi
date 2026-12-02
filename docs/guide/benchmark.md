@@ -100,6 +100,12 @@ Pass `--nist-settings` to use the same tolerances, solver variants and
 budgets as the NIST notebook and its slow regression test. List those
 solver names with `list-solvers --nist-settings`.
 
+Use `run --mgh-settings --out mgh.json` to run the six solvers of the MGH
+regression benchmark on all 35 problems from their three starts. This preset
+uses 1,000 iterations for the residual solvers, 5,000 for the scalar
+minimisers and strong Wolfe line search for L-BFGS. List these solvers with
+`list-solvers --mgh-settings`.
+
 The JSON report has a schema version, run metadata, a problem table and
 one row per solver and starting point. The three evaluation counts come
 directly from the solver. On least-squares problems all adapters use the

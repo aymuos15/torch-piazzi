@@ -18,6 +18,7 @@ from ._problem import BenchmarkProblem
 
 SCHEMA_VERSION = 1
 NIST_SOLVED_DIGITS = 5.0
+COST_SOLVED_DIGITS = 4.0  # Ceres's threshold for correct digits of the cost
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,15 @@ SOLVERS = {
 if "hzcg" in piazzi.MINIMIZE_METHODS:
     SOLVERS["hzcg"] = Solver("hzcg", "scalar")
 
+# The solver settings of the MGH regression benchmark, kept separate from CLI defaults.
+MGH_RESIDUAL_BUDGET = 1000
+MGH_SCALAR_BUDGET = 5000
+MGH_SOLVERS = {
+    **{name: (SOLVERS[name], MGH_RESIDUAL_BUDGET) for name in ("trf", "lm", "gn", "dogleg")},
+    "lbfgs": (Solver("lbfgs", "scalar", bounded=True, options={"line_search": "strong_wolfe"}), MGH_SCALAR_BUDGET),
+    "bfgs": (SOLVERS["bfgs"], MGH_SCALAR_BUDGET),
+}
+
 
 def nist_solvers(smoke: bool = False) -> tuple[dict[str, tuple[Solver, int]], dict[str, tuple[Solver, int]]]:
     """The residual and scalar solver settings shared by the NIST notebook and CLI."""
@@ -162,7 +172,8 @@ def _objective(problem: BenchmarkProblem) -> Callable:
     return objective
 
 
-def _solve(problem: BenchmarkProblem, x0: torch.Tensor, name: str, solver: Solver, limit: int):
+def solve(problem: BenchmarkProblem, x0: torch.Tensor, name: str, solver: Solver, limit: int) -> piazzi.OptimizeResult:
+    """Run an adapter, leaving error handling and scoring to the caller."""
     if solver.backend == "native":
         if solver.kind == "scalar":
             return piazzi.minimize(
@@ -217,7 +228,7 @@ def _solve(problem: BenchmarkProblem, x0: torch.Tensor, name: str, solver: Solve
 
 def solve_nist(problem: BenchmarkProblem, start: int, name: str, solver: Solver, limit: int):
     """Call the same solver dispatch as the CLI, leaving errors to the NIST regression harness."""
-    return _solve(problem, problem.starts[start].clone(), name, solver, limit)
+    return solve(problem, problem.starts[start].clone(), name, solver, limit)
 
 
 def _synchronise(device: torch.device) -> None:
@@ -260,7 +271,7 @@ def run_case(
     _synchronise(x0.device)
     started = perf_counter()
     try:
-        result = _solve(problem, x0, name, solver, limit)
+        result = solve(problem, x0, name, solver, limit)
         _synchronise(x0.device)
     except Exception as err:
         return dict(
@@ -270,7 +281,7 @@ def run_case(
     loss = result.fun.item()
     finite = math.isfinite(loss) and bool(torch.isfinite(result.x).all())
     digits = None
-    threshold = 4.0
+    threshold = COST_SOLVED_DIGITS
     if finite and problem.name.startswith("nist.strd.") and problem.x_star is not None:
         digits, threshold = problem.parameter_digits(result.x), NIST_SOLVED_DIGITS
     elif finite and problem.optimal_cost is not None:

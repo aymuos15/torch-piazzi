@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from mgh_benchmark import run as run_mgh
 
 import piazzi
 from piazzi.benchmark import _runner, get_problem
@@ -53,7 +54,7 @@ def test_runner_reports_solver_exceptions(monkeypatch):
     def fail(*args, **kwargs):
         raise RuntimeError("solver failed")
 
-    monkeypatch.setattr(_runner, "_solve", fail)
+    monkeypatch.setattr(_runner, "solve", fail)
     row = _runner.run_case(get_problem("mgh.pb1"), 0, "lm", 3)
     assert row["status"] == "exception"
     assert row["message"] == "RuntimeError: solver failed"
@@ -83,6 +84,22 @@ def test_cli_uses_shared_nist_options_and_records_the_budget(tmp_path):
     assert row["settings"]["max_step"] == "inf"
     assert row["settings"]["budget"] == 3
     assert row["objective"] == result.fun.item() and row["n_system"] == result.n_system
+
+
+@pytest.mark.parametrize(("solver", "budget", "line_search"), [("lm", 1000, None), ("lbfgs", 5000, "strong_wolfe")])
+def test_cli_uses_mgh_regression_settings(tmp_path, solver, budget, line_search):
+    output = tmp_path / "mgh.json"
+    args = ["run", "--mgh-settings", "--problem", "mgh.pb1", "--start", "0", "--solver", solver]
+    assert main([*args, "--out", str(output)]) == 0
+    report = json.loads(output.read_text())
+    assert report["run"]["mgh_settings"]
+    (row,) = report["runs"]
+    assert row["settings"]["budget"] == budget
+    assert row["settings"].get("line_search") == line_search
+    expected = run_mgh(solver, "mgh.pb1", 0)
+    assert row["solved"] and expected["lre"] >= 4
+    assert row["converged"] == expected["converged"]
+    assert row["n_fun_grad"] + row["n_fun"] + row["n_system"] == expected["evals"]
 
 
 def test_torchmin_adapter_passes_the_budget_as_an_option():
