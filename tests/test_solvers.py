@@ -1,6 +1,7 @@
 import concurrent.futures
 import multiprocessing
 import os
+import warnings
 
 import pytest
 import torch
@@ -327,7 +328,9 @@ def sweep_failure(case):
     """``None`` if the run converged at the minimiser, else what went wrong."""
     transform, seed = case
     torch.set_num_threads(1)  # one run per process: the pool is the parallelism
-    res, T_true = lbfgs_registration(seed, transform)
+    with warnings.catch_warnings():  # pytest's filterwarnings = ["error"] does not reach the workers
+        warnings.simplefilter("error")
+        res, T_true = lbfgs_registration(seed, transform)
     error = (res.x.double() - T_true).abs().max().item()
     return None if res.converged and error <= 1e-3 else (transform, seed, res.message, f"{error:.1e}")
 
@@ -335,13 +338,14 @@ def sweep_failure(case):
 @pytest.mark.slow
 def test_float32_registration_sweep_converges():
     """The rate behind #131, on any platform: 1,000 seeds for each order of computing the residual
-    (about 9 minutes of CPU, spread over the cores). Before the fix, 12 of these 4,000 runs ended
-    "line search failed" at the minimiser on macOS arm64 (at least one per order), and 1 after the
-    first half of it (the failed-search verdict, without skipping noise-made curvature pairs). A
-    converged run must also be at the minimiser."""
+    (about 9 minutes of CPU, spread over at most 8 processes, each of which loads torch). Before the
+    fix, 12 of these 4,000 runs ended "line search failed" at the minimiser on macOS arm64 (at least
+    one per order), and 1 after the first half of it (the failed-search verdict, without skipping
+    noise-made curvature pairs). A converged run must also be at the minimiser."""
     cases = [(transform, seed) for transform in TRANSFORMS for seed in range(1000)]
     context = multiprocessing.get_context("spawn")  # fork is unsafe once torch has started its threads
-    with concurrent.futures.ProcessPoolExecutor(os.cpu_count(), mp_context=context) as pool:
+    workers = min(os.cpu_count() or 1, 8)
+    with concurrent.futures.ProcessPoolExecutor(workers, mp_context=context) as pool:
         failures = [f for f in pool.map(sweep_failure, cases, chunksize=50) if f is not None]
     assert not failures, failures
 
@@ -374,6 +378,79 @@ def test_lbfgs_failed_search_at_a_flat_loss_converges():
     assert res.converged and res.message == "step below step_tol", res.message
     assert res.fun.item() == floor.item()
     torch.testing.assert_close(res.x, m, atol=1e-4, rtol=0)
+
+
+def test_lbfgs_failed_search_needs_a_finite_full_step():
+    """As above, with the loss NaN within 1e-6 of the minimiser, where the full step of the failed
+    search lands: a non-finite trial estimates no distance, so the failure is no convergence (review
+    of #132; Gauss-Newton has the same rule, test_resolution_rule_needs_a_finite_trial_value)."""
+    a, m = torch.tensor([1.0, 100.0]), torch.tensor([1.0, 2.0])
+    floor = torch.tensor(1e-9)
+
+    def fun(x):
+        loss = _Floored.apply(0.5 * (a * (x - m) ** 2).sum(), floor)
+        return torch.where((x[0] - m[0]).abs() < 1e-6, torch.nan, loss)
+
+    res = piazzi.lbfgs(fun, torch.zeros(2), max_iter=500, step_tol=1e-6)
+    assert not res.converged and res.message == "line search failed twice in a row", res.message
+
+
+def _hash_noise(x):
+    """Pseudo-random values in [-1, 1) from the bits of ``x`` (float32): integer arithmetic only, so
+    that they are the same on every platform, unlike real rounding noise."""
+    h = (x.detach().view(torch.int32).to(torch.int64) * 2654435761 + 40503) % 4294967296
+    h = (h ^ (h >> 15)) * 2246822519 % 4294967296
+    return (h.to(torch.float64) / 2147483648.0 - 1.0).to(x.dtype)
+
+
+def noisy_floored_quadratic(a, m, floor, amplitude):
+    """``max(q, floor)`` for ``q = 0.5 * sum(a (x - m)^2)`` (summed in a fixed order), whose gradient
+    has deterministic noise of size ``amplitude`` added: a noise floor that does not depend on how the
+    platform rounds."""
+
+    class Noisy(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            ctx.save_for_backward(x)
+            terms, q = 0.5 * a * (x - m) ** 2, torch.zeros((), dtype=x.dtype)
+            for term in terms:
+                q = q + term
+            return torch.maximum(q, floor)
+
+        @staticmethod
+        def backward(ctx, grad):
+            (x,) = ctx.saved_tensors
+            return grad * (a * (x - m) + amplitude * _hash_noise(x))
+
+    return Noisy.apply
+
+
+@pytest.mark.parametrize(("n", "amplitude"), [(3, 3e-4), (6, 1e-4)])
+def test_lbfgs_skips_curvature_pairs_made_of_noise(n, amplitude):
+    """At the noise floor, a backtracked step can keep a curvature pair whose gradient change is
+    noise; it inflated the inverse Hessian, the next step from the memory was far too long and failed,
+    and the run ended "line search failed twice in a row" at the minimiser (#131). Such a pair is far
+    below the curvature that the rejected first trial implies, and is now skipped."""
+    g = torch.Generator().manual_seed(9)
+    a, m = 1 + 99 * torch.rand(n, generator=g), 1 + torch.rand(n, generator=g)
+    fun = noisy_floored_quadratic(a, m, torch.tensor(1e-10), amplitude)
+    res = piazzi.lbfgs(fun, torch.zeros(n), max_iter=500, step_tol=1e-6)
+    assert res.converged, res.message
+    torch.testing.assert_close(res.x, m, atol=1e-5, rtol=0)
+
+
+def test_lbfgs_keeps_curvature_pairs_after_a_non_finite_trial():
+    """A full step that lands beyond a log barrier (NaN) bounds no curvature: the pair of the step it
+    is cut back to must be kept, or the memory goes stale and the run slows down (review of #132: 245
+    evaluations instead of 170 here)."""
+    n = 20
+    g = torch.Generator().manual_seed(n)
+    w = 100 * (1 + torch.rand(n, generator=g, dtype=torch.float64))
+    x0 = -3 * torch.rand(n, generator=g, dtype=torch.float64)
+    res = piazzi.lbfgs(lambda x: -(w * x).sum() - torch.log(1 - x).sum(), x0, max_iter=500)
+    assert res.converged, res.message
+    torch.testing.assert_close(res.x, 1 - 1 / w, atol=1e-5, rtol=0)
+    assert res.n_fun_grad + res.n_fun <= 200, (res.n_fun_grad, res.n_fun)
 
 
 def pinned_quadratic(x0, minimum, penalty):
