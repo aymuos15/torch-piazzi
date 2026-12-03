@@ -463,7 +463,8 @@ def trf(
             self.gn_h = self.gn_pred = None
             self.distance = None  # the Gauss-Newton step in x coordinates, when it estimates the distance
             if self.exact:
-                B = self.d[:, None] * Hc * self.d[None, :] + torch.diag(self.diag_h)
+                B = self.d[:, None] * Hc * self.d[None, :]
+                B.diagonal().add_(self.diag_h)
                 lam, self.V = torch.linalg.eigh((B + B.T) / 2)
                 self.lam = lam.clamp(min=0)
                 self.gt = self.V.T @ self.g_h
