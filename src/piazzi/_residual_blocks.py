@@ -285,7 +285,10 @@ class ResidualBlocks:
             jac, r = torch.vmap(torch.func.jacfwd(moved, argnums=0, has_aux=True), in_dims=(None, 0, 0))(
                 zeros, blocks, data
             )
-        return r, list(jac)
+        # pytorch/pytorch#207479: a residual that combines a 0-d float32 tensor with a Python scalar gets float64
+        # tangents under jacfwd. Cast the Jacobians to the residuals' dtype; remove when #207479 is fixed in a PyTorch
+        # release (see docs/contributing.md).
+        return r, [j if j.dtype == r.dtype else j.to(r.dtype) for j in jac]
 
     def _residuals(self, x: torch.Tensor) -> torch.Tensor:
         blocks = self._blocks(x)

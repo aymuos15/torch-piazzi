@@ -4,6 +4,7 @@ import pytest
 import torch
 
 import piazzi
+import piazzi.benchmark
 from piazzi._local_quadratic_model import LocalQuadraticModel
 
 # What every model with a stored H gives a linear solver.
@@ -342,3 +343,29 @@ def test_robust_weights_refuse_a_negative_derivative_with_the_irls_weights_only(
     d1 = torch.where(z <= 1, torch.ones_like(z), torch.full_like(z, -0.5))
     torch.testing.assert_close(J.T @ (scale * r_w), J.T @ (d1 * r))
     assert torch.isfinite(r_w).all() and (scale > 0).all()
+
+
+# pytorch/pytorch#207479: under jacfwd, a 0-d float32 tensor combined with a Python scalar gets a float64 tangent.
+FLOAT32_JACFWD_PROMOTION = ["mgh.pb3", "mgh.pb4", "mgh.pb7", "mgh.pb13", "mgh.pb14", "mgh.pb23", "mgh.pb24"]
+
+
+def test_float32_residuals_with_scalar_arithmetic_give_a_float32_jacobian():
+    """Powell badly scaled written with indexing and Python scalars: J came out float64, and the model raised."""
+
+    def residuals(x):
+        return torch.stack([1e4 * x[0] * x[1] - 1.0, torch.exp(-x[0]) + torch.exp(-x[1]) - 1.0001])
+
+    x0 = torch.tensor([0.0, 1.0])
+    model = piazzi.residual_model(residuals)(x0)
+    assert model.g.dtype == torch.float32 and model.H.dtype == torch.float32
+    res = piazzi.least_squares(residuals, x0)
+    assert res.converged, res.message
+    assert res.x.dtype == torch.float32
+
+
+@pytest.mark.parametrize("name", FLOAT32_JACFWD_PROMOTION)
+def test_float32_benchmark_problems_run(name):
+    """The benchmark problems whose residuals combine 0-d tensors with Python scalars, in float32."""
+    problem = piazzi.benchmark.get_problem(name, dtype=torch.float32)
+    res = piazzi.least_squares(problem.fun, problem.starts[0].clone(), max_iter=2)
+    assert res.x.dtype == torch.float32 and torch.isfinite(res.fun)
