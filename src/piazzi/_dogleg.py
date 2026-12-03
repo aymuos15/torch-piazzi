@@ -182,8 +182,9 @@ def dogleg(
     is the method's advantage over Levenberg-Marquardt when the linear solve is expensive.
 
     The trust region is the ellipsoid ``|D s| <= radius``, with ``D = I``, or
-    ``D = sqrt(diag(H))`` with ``damping="marquardt"`` (floored at ``1e-12 * max(diag H)``,
-    as in Ceres Solver). The gain ratio ``rho`` (actual over predicted decrease) drives the
+    ``D = sqrt(abs(diag(H)))`` with ``damping="marquardt"`` (floored at
+    ``1e-12 * max(abs(diag H))``, as in Ceres Solver; the absolute value matters only for an
+    indefinite ``H``). The gain ratio ``rho`` (actual over predicted decrease) drives the
     radius, as in Ceres: a trial is accepted when ``rho > min_gain``, the radius is halved
     after an accepted step with ``rho < 0.25`` and raised to at least three times the step
     after one with ``rho > 0.75``, and halved after a rejected one.
@@ -198,8 +199,10 @@ def dogleg(
     evaluation (counted in ``n_system``), kept if the trial is accepted, so nothing is evaluated twice.
 
     The Gauss-Newton step is solved with a ridge of ``mu * diag(H)``, floored at
-    ``1e-12 * max(diag H)``, for both values of ``damping`` (Ceres's ``mu * diag(J^T J)``),
-    starting from ``1e-8``: it is raised by a factor of 10 when the solve fails,
+    ``1e-12 * max(abs(diag H))``, for both values of ``damping`` (Ceres's ``mu * diag(J^T J)``);
+    a negative diagonal entry, which only an indefinite ``H`` has, takes ``mu * mean(abs(diag H))``
+    instead, so that a large enough ``mu`` makes its pivot positive. The ridge starts from
+    ``1e-8``: it is raised by a factor of 10 when the solve fails,
     returns a non-finite step or one that is not a descent direction (up to ``1``, beyond
     which the Cauchy step alone is used), and lowered after every accepted step. Directions
     of non-positive curvature take the steepest-descent step to the trust-region boundary.
@@ -412,15 +415,18 @@ def dogleg(
             Hc, gc = mc.H, mc.g
             self.H, self.g = Hc, gc
             diag = diagonal(Hc)
+            magnitude = diag.abs()
+            floor = max(1e-12 * magnitude.max().item(), torch.finfo(gc.dtype).tiny)
+            # The ridge is relative to each diagonal entry, as in Ceres (mu * diag(J^T J)), whatever the shape of the
+            # trust region: a ridge of mu * mean(diag H) for every variable swamps the curvature of a weakly curved one
+            # next to a stiff one, and shortens every Gauss-Newton step along it. A negative entry (an indefinite H,
+            # which J^T J never is) takes the mean magnitude instead, so that raising mu can make its pivot positive.
+            ridge_unit = torch.where(diag < 0, max(magnitude.mean().item(), floor), diag.clamp(min=floor))
             if damping == "identity":
                 self.scale = torch.ones_like(gc)
-                # The ridge is relative to each diagonal entry, as in Ceres (mu * diag(J^T J)), whatever the shape of
-                # the trust region: a ridge of mu * mean(diag H) for every variable swamps the curvature of a weakly
-                # curved one next to a stiff one, and shortens every Gauss-Newton step along it.
-                ridge_unit = diag.clamp(min=max(1e-12 * diag.max().item(), torch.finfo(gc.dtype).tiny))
             else:
-                self.scale = diag.clamp(min=1e-12 * diag.max().item()).sqrt()
-                ridge_unit = self.scale**2
+                # The magnitude, not diag itself: the square root of a negative entry is NaN.
+                self.scale = magnitude.clamp(min=floor).sqrt()
             self.gs = gc / self.scale
             g_norm2 = torch.dot(self.gs, self.gs).item()
             u = self.gs / self.scale
