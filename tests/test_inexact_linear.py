@@ -19,6 +19,83 @@ def quadratic():
     return system, start
 
 
+@pytest.mark.parametrize("solver", [None, "qr", piazzi.dense_solver])
+def test_inexact_policy_rejects_non_iterative_solver_before_evaluating(solver):
+    def system(x):
+        pytest.fail("evaluated the system before checking the solver")
+
+    with pytest.raises(ValueError, match="built-in iterative linear solver"):
+        piazzi.gauss_newton(system, torch.zeros(1), linear_solver=solver, inexact_linear=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("method", ["gn", "lm"])
+def test_inexact_solve_converges_when_early_steps_are_capped(dtype, method):
+    pytest.importorskip("torchsparsegradutils")
+    target = torch.tensor([1.0, 2.0], dtype=dtype)
+    accepted = []
+    res = piazzi.least_squares(
+        lambda x: x - target,
+        torch.zeros_like(target),
+        method=method,
+        linear_solver=piazzi.cg_solver(),
+        inexact_linear=True,
+        max_step=0.25,
+        callback=lambda info: accepted.append(info.fun.item()) if info.accepted else None,
+    )
+    assert res.converged, res.message
+    assert accepted == sorted(accepted, reverse=True)
+    torch.testing.assert_close(res.x, target)
+
+
+def test_capped_gauss_newton_checks_the_uncapped_residual_at_working_precision():
+    pytest.importorskip("torchsparsegradutils")
+    x0 = torch.tensor([1e8], dtype=torch.float32)
+
+    def system(x):
+        # The exact minimiser is between representable float32 points; the cap is smaller still.
+        g = (x.double() - (1e8 + 1)).float()
+        return 0.5 * g.square().sum(), g, x.new_ones((1, 1))
+
+    res = piazzi.gauss_newton(
+        system,
+        x0,
+        method="gn",
+        linear_solver=piazzi.cg_solver(),
+        inexact_linear=True,
+        max_step=0.25,
+    )
+    assert res.converged and res.message == "step below the resolution of x"
+    assert res.n_system == 1
+    torch.testing.assert_close(res.x, x0)
+
+
+def test_inexact_lm_checks_rounding_noise_without_accepting_the_higher_loss():
+    pytest.importorskip("torchsparsegradutils")
+    x0 = torch.zeros(1)
+    eps = torch.finfo(x0.dtype).eps
+    rejected = []
+
+    def system(x):
+        # The decrease predicted by the local model is smaller than one ulp of the loss.
+        loss = 1.0 + eps * (x != 0).to(x.dtype).sum()
+        return loss, x - 1e-5, x.new_ones((1, 1))
+
+    res = piazzi.gauss_newton(
+        system,
+        x0,
+        method="lm",
+        linear_solver=piazzi.cg_solver(),
+        inexact_linear=True,
+        step_tol=2e-5,
+        callback=rejected.append,
+    )
+    assert res.converged and res.message == "predicted decrease below rounding noise"
+    assert res.n_system == 2 and len(rejected) == 1 and not rejected[0].accepted
+    assert res.fun.item() == 1.0
+    torch.testing.assert_close(res.x, x0)
+
+
 @pytest.mark.parametrize("method", ["gn", "lm"])
 @pytest.mark.parametrize("inexact", [False, True])
 def test_reports_cg_iterations_and_uses_run_local_tolerance(monkeypatch, method, inexact):

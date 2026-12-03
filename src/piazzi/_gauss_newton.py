@@ -225,7 +225,9 @@ def gauss_newton(
             ``torchsparsegradutils``) for a sparse one.
         inexact_linear (bool, optional): relax the built-in iterative solver's relative
             tolerance to ``0.1 * sqrt(min(1, g_max / initial_g_max))`` when that is looser
-            than its configured tolerance. Check distance with an undamped solve at the original tolerance.
+            than its configured tolerance. Requires an explicit built-in iterative ``linear_solver``.
+            Check distance with the uncapped undamped solve at the original tolerance. In LM,
+            reject a loss increase even at the rounding floor.
             Default: ``False``
         callback (Callable, optional): called with an :class:`piazzi.IterationInfo` after
             every iteration, accepted or not; returning ``True`` stops the run.
@@ -269,6 +271,8 @@ def gauss_newton(
     check_tolerances(ftol, gtol, xtol)
     callback = with_progress(callback, verbose)
     linear_solver = resolve_linear_solver(linear_solver)
+    if inexact_linear and not callable(getattr(linear_solver, "_solve_with_options", None)):
+        raise ValueError("inexact_linear requires a built-in iterative linear solver")
     # Only a solver that works on J (QR) needs the Jacobian of a least-squares system; for the others, H is
     # formed at once and J is let go, so that a large Jacobian does not outlive the assembly of H.
     needs_jacobian = "J" in getattr(linear_solver, "requires", ())
@@ -398,7 +402,7 @@ def gauss_newton(
         if inexact_linear:
             # Even a light ridge can hide a large error in a weakly constrained direction.
             try:
-                d = descent_or_none(mc.g, solve(mc, 0.0))
+                d = descent_or_none(mc.g, solve(mc, 0.0, cap_step=False))
             except LINALG_ERROR:
                 return None
             if d is None:
@@ -417,14 +421,14 @@ def gauss_newton(
         d = gauss_newton_step(mc)
         return d is not None and unmoved(manifold, x, retract(manifold, x, transfer(d, x.device, x.dtype)))
 
-    def solve(mc, lam, current=False, tolerance=None):
+    def solve(mc, lam, current=False, tolerance=None, *, cap_step=True):
         d = mc._solve(
             damping_vector(mc, lam, current),
             linear_solver,
             report_iterations=count_linear,
             tolerance=tolerance,
         )
-        return d * min(1.0, max_step / max(d.abs().max().item(), 1e-12))
+        return d * min(1.0, max_step / max(d.abs().max().item(), 1e-12)) if cap_step else d
 
     def result(n_iter, converged, message):
         return OptimizeResult(
