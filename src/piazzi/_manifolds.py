@@ -245,8 +245,9 @@ def _exp_coeffs(omega: torch.Tensor):
     Both branches are evaluated with a safe angle, so values and derivatives (forward and
     reverse mode) are finite at ``omega = 0``.
     """
-    # keepdim: in forward-mode AD (torch 2.15), a 0-dim float32 tensor combined with a Python
-    # scalar gets a float64 tangent, which then breaks matmuls with float32 tensors.
+    # keepdim: in torch.func forward-mode AD (jvp, jacfwd; torch 2.15), a 0-dim float32 tensor
+    # combined with a Python scalar gets a float64 tangent, which then breaks matmuls with float32
+    # tensors (https://github.com/pytorch/pytorch/issues/207479). Remove once that is fixed.
     theta2 = (omega * omega).sum(-1, keepdim=True)
     small = theta2 < _SMALL_THETA2
     theta2_safe = torch.where(small, torch.ones_like(theta2), theta2)

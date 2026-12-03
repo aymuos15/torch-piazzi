@@ -11,6 +11,9 @@ from typing import Any
 
 import torch
 
+# Pyright does not see this public re-export in the supported PyTorch versions.
+LINALG_ERROR: type[Exception] = vars(torch.linalg)["LinAlgError"]
+
 
 @dataclass
 class IterationInfo:
@@ -77,9 +80,9 @@ class OptimizeResult:
         n_system (int): evaluations of second-order information: the normal equations of
             Gauss-Newton / Levenberg-Marquardt, or SciPy's Hessian or Hessian-vector
             products.
-        converged (bool): whether the run stopped at a minimiser to working precision: on a
+        converged (bool): whether the run stopped at a minimiser to working precision or an enabled tolerance: on a
             step or decrease below tolerance (``step_tol``, rounding noise, or an
-            optimiser's own tolerances), at a zero gradient, or with no free parameters.
+            optimiser's own tolerances), at a zero gradient or one below ``gtol``, or with no free parameters.
         message (str): why the run stopped.
         raw (Any): the backend's own result object for third-party wrappers
             (:mod:`piazzi.scipy`), or the optimiser for :class:`torch.optim.Optimizer`
@@ -110,13 +113,14 @@ def split_aux(out, has_aux: bool):
 
 
 def detach_tree(aux, *, clone=False):
-    """Detach every tensor in a (nested) dict / list / tuple, optionally copying it."""
+    """Detach every tensor in a nested dict, list or tuple, optionally copying it."""
     if isinstance(aux, torch.Tensor):
         return aux.detach().clone() if clone else aux.detach()
     if isinstance(aux, dict):
         return {k: detach_tree(v, clone=clone) for k, v in aux.items()}
     if isinstance(aux, (list, tuple)):
-        return type(aux)(detach_tree(v, clone=clone) for v in aux)
+        items = (detach_tree(v, clone=clone) for v in aux)
+        return type(aux)(*items) if isinstance(aux, tuple) and hasattr(aux, "_fields") else type(aux)(items)
     return aux
 
 

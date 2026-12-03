@@ -217,14 +217,14 @@ def quasi_newton(
             loss, aux = split_aux(fun(xg), has_aux)
             (grad,) = torch.autograd.grad(loss, var)
         counts["fg"] += 1
-        return loss.detach(), detach_tree(aux), grad.detach().reshape(-1)
+        return loss.detach(), detach_tree(aux, clone=True), grad.detach().reshape(-1)
 
     def eval_trial(xv):
         """Value and aux at ``xv``, keeping the graph so that ``accept`` can add the gradient."""
         with torch.enable_grad():
             var, xg = leaf(xv)
             loss, aux = split_aux(fun(xg), has_aux)
-        return loss.detach(), detach_tree(aux), (loss, var)
+        return loss.detach(), detach_tree(aux, clone=True), (loss, var)
 
     def accept(pending):
         loss, var = pending
@@ -249,6 +249,8 @@ def quasi_newton(
 
     def mk_result(n_iter, converged, message):
         bx, bf, baux = (x, f, aux) if best is None else best
+        # A best point that we left had already passed through the gradient and
+        # applicable step checks without stopping. Do not transfer a later verdict.
         if converged and best is not None and not torch.equal(bx, x):
             converged = False
             message = f"{message} at the last iterate, which is not the best accepted point"

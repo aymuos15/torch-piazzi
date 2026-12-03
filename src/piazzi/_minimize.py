@@ -9,6 +9,7 @@ from typing import Any
 import torch
 
 from ._common import Callback, OptimizeResult
+from ._hzcg import hzcg
 from ._lbfgs import bfgs, lbfgs
 from ._manifolds import Manifold, XScale
 from ._progress import with_progress
@@ -16,7 +17,7 @@ from ._torch_optim import torch_optimizer
 
 __all__ = ["MINIMIZE_METHODS", "minimize"]
 
-#: Scalar minimisers available to :func:`piazzi.minimize` by name: ``"lbfgs"``, ``"bfgs"``, and
+#: Scalar minimisers available to :func:`piazzi.minimize` by name: ``"lbfgs"``, ``"bfgs"``, ``"hzcg"``, and
 #: ``"torchmin-<method>"`` once :mod:`piazzi.torchmin` is imported (``piazzi.minimize`` does so
 #: when it meets such a name). To add one, register a callable
 #: ``method(fun, x0, *, has_aux, callback, **options)`` under a lower-case name.
@@ -25,6 +26,7 @@ __all__ = ["MINIMIZE_METHODS", "minimize"]
 MINIMIZE_METHODS: dict[str, Callable[..., OptimizeResult]] = {
     "lbfgs": lbfgs,
     "bfgs": bfgs,
+    "hzcg": hzcg,
 }
 
 # Optional backends register their methods, under a prefix, when their module is imported;
@@ -50,6 +52,10 @@ def minimize(
     Gradients come from autograd. As in SciPy, ``method`` names the solver and its settings
     go in ``options``. :func:`piazzi.scipy.minimize` has the same calling convention and runs
     SciPy's methods, so you can swap backends to compare them.
+
+    ``method="hzcg"`` runs :func:`piazzi.hzcg`, Hager-Zhang nonlinear conjugate
+    gradients with a fixed number of state vectors. It defaults to a Hager-Zhang
+    line search and the absolute gradient tolerance ``gtol=1e-5``.
 
     ``method`` can also be a :class:`torch.optim.Optimizer` subclass, such as
     :class:`torch.optim.LBFGS` or :class:`torch.optim.Adam`. ``options`` then holds its
@@ -84,7 +90,8 @@ def minimize(
             the shape of ``x0``.
         x0 (Tensor): starting point, of any shape, or a point on ``manifold``.
         method (str or type, optional): a name from :data:`piazzi.MINIMIZE_METHODS` (case
-            insensitive; ``"lbfgs"``, that is :func:`piazzi.lbfgs`, ``"bfgs"``, that is :func:`piazzi.bfgs`, or
+            insensitive; ``"lbfgs"``, that is :func:`piazzi.lbfgs`, ``"bfgs"``, that is :func:`piazzi.bfgs`,
+            ``"hzcg"``, that is :func:`piazzi.hzcg`, or
             ``"torchmin-bfgs"``, ``"torchmin-trust-exact"``, ... for the methods of
             :func:`piazzi.torchmin.minimize`, which needs pytorch-minimize), or a
             :class:`torch.optim.Optimizer` subclass (the class, not an instance). Default: ``"lbfgs"``
@@ -98,8 +105,8 @@ def minimize(
             :class:`torch.optim.Optimizer` methods. Default: ``None``
         x_scale (float or Tensor, optional): the characteristic size of each variable, as in
             :func:`scipy.optimize.least_squares`; see :func:`piazzi.lbfgs`.
-            Only ``method="lbfgs"`` and ``"bfgs"`` support it, and it does not combine with ``bounds``; other
-            methods and the ``torch.optim`` optimisers raise a :class:`ValueError` (scale the variables in ``fun``
+            Only ``method="lbfgs"``, ``"bfgs"`` and ``"hzcg"`` support it; it does not combine with ``bounds``.
+            Other methods and ``torch.optim`` optimisers raise a :class:`ValueError` (scale the variables in ``fun``
             instead). Default: ``None``
         bounds (tuple or Tensor, optional): as in :func:`piazzi.lbfgs`: ``(lb, ub)``, an ``(n, 2)`` tensor or a
             :class:`scipy.optimize.Bounds`, to
@@ -120,6 +127,7 @@ def minimize(
     See Also:
         - :func:`piazzi.lbfgs`: the default method, which documents its ``options``.
         - :func:`piazzi.bfgs`: BFGS with a dense inverse Hessian, for problems with few variables.
+        - :func:`piazzi.hzcg`: Hager-Zhang nonlinear conjugate gradients.
         - :func:`piazzi.scipy.minimize`: the same problem with SciPy's methods.
 
     Example::
@@ -156,8 +164,8 @@ def minimize(
         raise ValueError(f"method must be one of {sorted(MINIMIZE_METHODS)}, got {method!r}")
     extra: dict[str, Any] = {} if manifold is None else {"manifold": manifold}  # methods need not know manifolds
     if x_scale is not None:
-        if key not in ("lbfgs", "bfgs"):
-            raise ValueError(f"x_scale= is only supported with method='lbfgs' or 'bfgs', got {method!r}")
+        if key not in ("lbfgs", "bfgs", "hzcg"):
+            raise ValueError(f"x_scale= is only supported with method='lbfgs', 'bfgs' or 'hzcg', got {method!r}")
         extra["x_scale"] = x_scale
     if bounds is not None:
         if key != "lbfgs":

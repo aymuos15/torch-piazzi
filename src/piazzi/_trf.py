@@ -21,6 +21,7 @@ from collections.abc import Callable
 import torch
 
 from ._common import (
+    LINALG_ERROR,
     Callback,
     IterationInfo,
     OptimizeResult,
@@ -39,9 +40,6 @@ from ._progress import with_progress
 from ._sparse import all_finite, diagonal, is_sparse, matvec
 
 __all__ = ["trf"]
-
-# torch.linalg.LinAlgError is not seen as exported by pyright; it is what a singular solve raises.
-LINALG_ERROR: type[Exception] = getattr(torch.linalg, "LinAlgError", RuntimeError)
 
 THETA_MIN = 0.995  # how far a step may go towards a bound (SciPy's theta)
 

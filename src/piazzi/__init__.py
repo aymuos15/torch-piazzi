@@ -8,6 +8,7 @@ from ._common import IterationInfo, OptimizeResult
 from ._dogleg import dogleg
 from ._finite_difference import finite_difference
 from ._gauss_newton import gauss_newton, levenberg_marquardt
+from ._hzcg import hzcg
 from ._lbfgs import bfgs, lbfgs
 from ._least_squares import least_squares, least_squares_system, residual_model
 from ._linear_solvers import (
@@ -59,6 +60,7 @@ __all__ = [
     "dogleg",
     "finite_difference",
     "gauss_newton",
+    "hzcg",
     "iterative_schur_solver",
     "lbfgs",
     "least_squares",
