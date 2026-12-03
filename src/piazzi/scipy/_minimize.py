@@ -73,14 +73,14 @@ def minimize(
       the units of ``y``. ``constraints`` are not supported;
     - with ``manifold``, SciPy optimises the tangent coordinates ``delta`` of a chart fixed at ``x0``,
       ``x = manifold.plus(x0, delta)`` (scaled by ``x_scale``, as for the native solvers), for the
-      whole run: piazzi's own solvers re-centre the chart at every step, SciPy runs its own loop. The
-      chart is reliable only near ``x0`` (for a rotation, it breaks down as the rotation from ``x0``
-      approaches a half-turn), and tolerances relative to SciPy's variables are relative to
-      ``delta``, the distance from ``x0``. Nelder-Mead's first simplex is ``0.05`` along each
-      tangent coordinate (SciPy's 5 % rule, applied to the coordinates' size of 1 rather than to
-      ``delta = 0``), unless ``options`` gives an ``initial_simplex``. ``bounds``, ``constraints``
-      and callable derivatives (which would be with respect to ``x``, not ``delta``) are not
-      supported, and the manifold needs at least one degree of freedom.
+      whole run: piazzi's own solvers re-centre the chart at every step, SciPy runs its own loop. Away
+      from ``x0`` the chart distorts directions (see the manifolds guide), and tolerances relative to
+      SciPy's variables are relative to ``delta``, the distance from ``x0``. Nelder-Mead's first
+      simplex is ``0.05`` along each tangent coordinate (SciPy's 5 % rule, applied to the
+      coordinates' size of 1 rather than to ``delta = 0``), unless ``options`` gives an
+      ``initial_simplex``. ``bounds``, ``constraints`` and callable derivatives (which would be
+      with respect to ``x``, not ``delta``) are not supported, and the manifold needs at least one
+      degree of freedom.
 
     The derivative-free methods (Nelder-Mead, Powell, COBYLA and COBYQA) call the objective
     under ``torch.no_grad()``, count each call in ``n_fun`` and expect a deterministic

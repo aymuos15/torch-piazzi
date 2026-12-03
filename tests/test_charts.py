@@ -178,3 +178,54 @@ def test_minimize_rejects_x_scale_for_a_method_without_it():
             piazzi.minimize(torch.sum, torch.ones(2), "plain_x_scale_test", x_scale=2.0)
     finally:
         del piazzi.MINIMIZE_METHODS["plain_x_scale_test"]
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("optimizer", ["lbfgs", "adam"])
+def test_torch_optim_recentre_moves_the_chart_at_no_evaluation_cost(dtype, optimizer):
+    # With recentre=True, each iteration starts at delta = 0 in a chart at the current point: every evaluation is
+    # one call of fun (the gradient in the new chart is pulled back through plus), fun sees points on SE(3), and
+    # the run reaches the pose rotated by 150 degrees.
+    g = torch.Generator().manual_seed(0)
+    P = torch.randn(40, 3, dtype=dtype, generator=g) * 0.5 + torch.tensor([20.0, 0.0, 0.0], dtype=dtype)
+    axis = torch.tensor([1.0, 2.0, -1.0], dtype=dtype)
+    T = piazzi.se3_exp(torch.cat([torch.tensor([0.5, -1.0, 2.0], dtype=dtype), axis / axis.norm() * 2.618]))
+    Q = P @ T[:3, :3].T + T[:3, 3]
+    calls = []
+
+    def cost(X):
+        calls.append(X.detach().clone())
+        return 0.5 * (P @ X[:3, :3].T + X[:3, 3] - Q).square().sum()
+
+    manifold = piazzi.SE3(pivot=P.mean(0))
+    scale = torch.tensor([1.0] * 3 + [0.05] * 3, dtype=dtype)
+    if optimizer == "lbfgs":
+        method = torch.optim.LBFGS
+        options = {"line_search_fn": "strong_wolfe", "max_iter": 300, "tolerance_change": 0.0}
+    else:
+        method, options = torch.optim.Adam, {"lr": 0.05, "max_iter": 400}
+    seen = []
+    res = piazzi.minimize(
+        cost,
+        torch.eye(4, dtype=dtype),
+        method,
+        manifold=manifold,
+        x_scale=scale,
+        options={**options, "recentre": True},
+        callback=seen.append,
+    )
+    assert res.n_fun_grad == len(calls)
+    eye = torch.eye(3, dtype=dtype)
+    atol = 1e-4 if dtype == torch.float32 else 1e-10
+    assert all(torch.allclose(X[:3, :3].T @ X[:3, :3], eye, atol=atol) for X in calls)
+    assert all(info.x.shape == (4, 4) for info in seen)
+    if optimizer == "lbfgs":
+        assert res.converged, res.message
+        torch.testing.assert_close(res.x, T, atol=1e-3 if dtype == torch.float32 else 1e-8, rtol=0)
+    else:
+        assert res.fun < 0.5 * seen[0].fun_start  # Adam at a fixed rate is slow here, but it descends
+
+
+def test_torch_optim_recentre_needs_a_manifold():
+    with pytest.raises(ValueError, match="recentre=True needs a manifold"):
+        piazzi.minimize(torch.sum, torch.ones(2), torch.optim.Adam, options={"recentre": True})

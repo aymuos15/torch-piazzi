@@ -8,7 +8,7 @@ from typing import Any, cast
 
 import torch
 
-from ._charts import chart_for
+from ._charts import FixedAnchor, chart_for
 from ._common import Callback, IterationInfo, OptimizeResult, check_x0, detach_tree, split_aux
 from ._manifolds import Manifold, XScale
 
@@ -27,6 +27,7 @@ def torch_optimizer(
     callback: Callback | None = None,
     manifold: Manifold | None = None,
     x_scale: XScale | None = None,
+    recentre: bool = False,
     **optimizer_options,
 ) -> OptimizeResult:
     """Minimise ``fun`` with a ``torch.optim`` optimiser; see :func:`piazzi.minimize`.
@@ -52,13 +53,25 @@ def torch_optimizer(
     An exception raised by the optimiser after it met a non-finite point (torch's search can fail on one)
     ends the run with ``converged=False`` and a message, also at the best point; any other exception, and
     every exception raised by ``fun``, propagates.
+
+    With a manifold, the optimiser works in the tangent coordinates ``delta`` of a chart at ``x0``,
+    ``x = manifold.plus(x0, delta)``. With ``recentre=True``, the chart is moved to the new point after every
+    iteration, as piazzi's own solvers do, and ``delta`` restarts at zero; the gradient there comes from the
+    gradient with respect to ``x`` at the last evaluation, pulled back through ``plus``, so it costs no
+    evaluation. The optimiser's state (L-BFGS's history, Adam's moments, momentum) is kept as it is from one
+    chart to the next, without transport, as :func:`piazzi.lbfgs` keeps its curvature pairs.
     """
     chart = chart_for(x0, manifold, x_scale)  # torch.optim has neither x_scale nor manifolds of its own
+    moving = isinstance(chart, FixedAnchor) and recentre
+    if recentre and not moving:
+        raise ValueError("recentre=True needs a manifold (other than piazzi.Euclidean)")
+    user_fun = fun
     if chart is None:
         x, shape = check_x0(x0)
     else:
         x, shape = chart.x0, chart.x0.shape
-        fun = chart.wrap_fun(fun)
+        if not moving:  # a moving chart evaluates fun at the point itself, for its gradient with respect to it
+            fun = chart.wrap_fun(fun)
         callback = chart.wrap_callback(callback)
     lbfgs = issubclass(optimizer, torch.optim.LBFGS)
     eval_budget = 0  # read only for LBFGS
@@ -69,9 +82,11 @@ def torch_optimizer(
         raise ValueError("max_eval applies to torch.optim.LBFGS only")
     param = x.reshape(shape).clone().requires_grad_(True)
     opt = optimizer([param], **optimizer_options)
-    cache: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, object]] = []
+    # (x, value, gradient, aux, gradient with respect to the point when the chart moves, else None)
+    cache: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, object, torch.Tensor | None]] = []
     counts = {"fg": 0, "bad": 0}  # evaluations, and those with a non-finite value or gradient
-    best: list[tuple[torch.Tensor, torch.Tensor, object]] = []  # [(x, value, aux)] of the best finite point
+    # [(x, value, aux)] of the best finite point; x is the point itself when the chart moves
+    best: list[tuple[torch.Tensor, torch.Tensor, object]] = []
     user_errors: list[Exception] = []  # exceptions raised by fun, which must reach the caller
 
     def usable(value, grad):
@@ -85,32 +100,49 @@ def torch_optimizer(
             # The optimiser computed a non-finite step (torch's line searches do, from an infinite value):
             # fun is not called there, and no evaluation is counted.
             counts["bad"] += 1
-            return (xv.clone(), torch.full((), math.nan, dtype=xv.dtype, device=xv.device), torch.zeros_like(xv), None)
+            nan = torch.full((), math.nan, dtype=xv.dtype, device=xv.device)
+            return (xv.clone(), nan, torch.zeros_like(xv), None, None)
         for entry in cache:
             if torch.equal(entry[0], xv):
                 return entry
         # fun gets a copy: the optimiser updates param in place, which would change any aux
         # (or anything else fun keeps) that is a view of x.
-        xg = xv.clone().requires_grad_(True)
+        ambient = None
         try:
             with torch.enable_grad():
-                loss, aux = split_aux(fun(xg), has_aux)
-                (grad,) = torch.autograd.grad(loss, xg)
+                if moving:
+                    assert isinstance(chart, FixedAnchor)  # moving implies it
+                    point = chart.point(xv).detach().requires_grad_(True)
+                    loss, aux = split_aux(user_fun(point), has_aux)
+                    (ambient,) = torch.autograd.grad(loss, point)
+                    ambient = ambient.detach()
+                    grad = chart.pullback(xv, ambient)  # with respect to delta, through plus: no evaluation
+                else:
+                    xg = xv.clone().requires_grad_(True)
+                    loss, aux = split_aux(fun(xg), has_aux)
+                    (grad,) = torch.autograd.grad(loss, xg)
         except Exception as e:
             user_errors[:] = [e]  # raised by the user's function: never swallowed, see below
             raise
         loss, grad = loss.detach(), grad.detach()
         counts["bad"] += not usable(loss, grad)
-        entry = (xv.clone(), loss, grad, detach_tree(aux))
+        entry = (xv.clone(), loss, grad, detach_tree(aux), ambient)
         cache.append(entry)
         counts["fg"] += 1
         # The best point evaluated, ties going to the later one; costs no evaluation.
         if usable(entry[1], entry[2]) and (not best or entry[1].item() <= best[0][1].item()):
-            best[:] = [(entry[0], entry[1], entry[3])]
+            where = point_of(entry[0]) if moving else entry[0]
+            best[:] = [(where, entry[1], entry[3])]
         return entry
 
+    def point_of(xv):
+        """The point at the optimiser's variables ``xv`` in the current chart (moving charts only)."""
+        assert isinstance(chart, FixedAnchor)
+        with torch.no_grad():
+            return chart.point(xv)
+
     def closure():
-        _, loss, grad, _ = evaluate()
+        _, loss, grad, _, _ = evaluate()
         if not usable(loss, grad):
             # A non-finite value (or gradient) is an uphill step to the optimiser. Returned as it is, NaN
             # compares false everywhere, so torch's strong Wolfe search picks low_pos = 1 for a one-element
@@ -126,19 +158,28 @@ def torch_optimizer(
     def current():
         entry = evaluate()
         cache[:] = [entry]  # the optimisers never return to earlier points
-        return entry[1:]
+        return entry[1:4]
+
+    def recentre_chart():
+        """Move the chart to the current point; ``delta`` restarts at zero, with the gradient pulled back there."""
+        assert isinstance(chart, FixedAnchor)
+        _, loss, _, aux_, ambient = cache[0]
+        assert ambient is not None  # the current point was evaluated with its gradient with respect to the point
+        chart.recentre(param.detach())
+        with torch.no_grad():
+            param.zero_()
+        grad = chart.pullback(param.detach(), ambient)
+        cache[:] = [(param.detach().clone(), loss, grad, aux_, ambient)]
+        return grad
 
     def result(n_iter, converged, message, tol=None):
         # The best point evaluated, which for a non-monotone optimiser need not be the last one.
         # best is empty only if no evaluated point had a finite value and gradient (then the result is x0 itself).
-        bx, bf, baux = best[0] if best else (param.detach(), f, aux)
+        here = point_of(param.detach()) if moving else param.detach()
+        bx, bf, baux = best[0] if best else (here, f, aux)
         # The stopping test was judged at the last iterate, not at the point returned: it vouches for the
         # returned point only if that is within the test's own tolerance (``tol``, in x) of the iterate.
-        if (
-            converged
-            and not torch.equal(bx, param.detach())
-            and (tol is None or (bx - param.detach()).abs().max().item() > tol)
-        ):
+        if converged and not torch.equal(bx, here) and (tol is None or distance(bx, here) > tol):
             converged, message = False, f"{message} at the last iterate, which is not the best point evaluated"
         checked = OptimizeResult(
             x=bx.clone(),
@@ -150,7 +191,17 @@ def torch_optimizer(
             message=message,
             raw=opt,
         )
-        return checked if chart is None else chart.result(checked)
+        return checked if chart is None or moving else chart.result(checked)
+
+    def distance(a, b):
+        """Max-norm of the step from ``b`` to ``a`` in the optimiser's variables (tangent ones if the chart moves)."""
+        if not moving:
+            return (a - b).abs().max().item()
+        assert isinstance(chart, FixedAnchor)
+        try:
+            return chart.manifold.minus(a.reshape(-1), b.reshape(-1)).abs().max().item()
+        except NotImplementedError:  # a manifold without minus: the distance is unknown
+            return math.inf
 
     f, g, aux = current()
     if not usable(f, g):
@@ -190,6 +241,8 @@ def torch_optimizer(
                 )
             return result(it + 1, False, "non-finite value")
         step = (param.detach() - x_old).abs().max().item()
+        if moving:
+            g = recentre_chart()  # the next iteration starts at delta = 0 in a chart at the new point
         info = IterationInfo(
             it, param.detach().clone(), f, f_old, aux, True, n_fun_grad=counts["fg"], best_fun=best[0][1].clone()
         )

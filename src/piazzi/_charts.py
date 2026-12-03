@@ -8,7 +8,8 @@ its variables to the point that the user's function, callback and result receive
   ``y = x / x_scale``, an exact linear change of variables everywhere;
 - :class:`FixedAnchor`, for a manifold: the backend works in tangent coordinates about ``x0``,
   ``x = plus(x0, delta)``, a chart that is fixed for the whole run (a backend runs its own loop, so
-  piazzi cannot re-centre it), and so reliable only near ``x0``.
+  piazzi cannot re-centre it), undistorted at ``x0`` only; the ``torch.optim`` wrapper, which runs the loop
+  itself, can move it to each new point instead (:meth:`FixedAnchor.recentre`).
 """
 
 from __future__ import annotations
@@ -102,6 +103,22 @@ class FixedAnchor(_Chart):
 
     def point(self, y: torch.Tensor) -> torch.Tensor:
         return self.manifold.plus(self.anchor, y.reshape(-1)).reshape(self.shape).clone()
+
+    def pullback(self, y: torch.Tensor, grad: torch.Tensor) -> torch.Tensor:
+        """A gradient with respect to the point at ``point(y)`` as one with respect to ``y``: ``J^T grad``.
+
+        ``J`` is the derivative of ``y -> point(y)``, by autodiff through ``plus``; ``fun`` is not evaluated.
+        """
+        y = y.detach().reshape(-1).requires_grad_(True)
+        with torch.enable_grad():
+            moved = self.manifold.plus(self.anchor, y)
+            (g,) = torch.autograd.grad(moved, y, grad_outputs=grad.reshape(moved.shape), allow_unused=True)
+        return torch.zeros_like(y) if g is None else g
+
+    def recentre(self, y: torch.Tensor) -> None:
+        """Move the chart's centre to ``point(y)``, where ``y = 0`` then is."""
+        with torch.no_grad():
+            self.anchor = self.manifold.plus(self.anchor, y.detach().reshape(-1)).clone()
 
 
 def chart_for(

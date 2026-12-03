@@ -60,8 +60,8 @@ def least_squares(
 
     SciPy has no manifolds, and runs its own loop, so with ``manifold`` it optimises the tangent
     coordinates ``delta`` of a chart fixed at ``x0``, ``x = manifold.plus(x0, delta)``, for the whole
-    run (piazzi's own solvers re-centre the chart at every step). The chart is reliable only near
-    ``x0``: for a rotation, it breaks down as the rotation from ``x0`` approaches a half-turn.
+    run (piazzi's own solvers re-centre the chart at every step). Away from ``x0`` the chart distorts
+    directions, which SciPy's model does not know about (see the manifolds guide).
     ``x_scale`` then scales the tangent coordinates, as for the native solvers, and ``xtol``, which
     SciPy measures relative to the size of its variables, is relative to ``delta``, the distance from
     ``x0``, so it is stricter near the start. The residual function, callback and ``result.x`` see

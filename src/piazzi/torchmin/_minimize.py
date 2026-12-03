@@ -89,7 +89,8 @@ def minimize(
             of tensors), returned detached in ``result.aux`` and ``info.aux``. Default: ``False``
         manifold (Manifold, optional): keeps ``x`` on a manifold. torchmin has no manifolds and
             runs its own loop, so it optimises the tangent coordinates of a chart fixed at ``x0``,
-            ``x = manifold.plus(x0, delta)``, reliable only near ``x0`` (see the manifolds guide).
+            ``x = manifold.plus(x0, delta)``, which distorts directions away from ``x0`` (see the
+            manifolds guide).
             ``fun``, callbacks and ``result.x`` see ``x``; ``raw.x`` is ``delta``. Default: ``None``
         x_scale (float or Tensor, optional): the characteristic size of each variable, as in
             :func:`piazzi.minimize`: a positive float, or a tensor of shape ``(n,)`` with ``n`` the
