@@ -132,7 +132,12 @@ def test_box_dogleg_rejects_incompatible_options(options, message):
         ),
     ],
 )
-def test_box_dogleg_reduces_rank_deficient_normal_equations(layout):
+def test_box_dogleg_pins_fixed_and_active_coordinates(layout):
+    """x[0] is fixed (lb == ub) and x[1] ends on its upper bound: the solver sees them pinned, at full size.
+
+    Their rows and columns of H are zero but for the diagonal, and their entries of g are zero, so the step leaves them
+    where they are; the size and the layout of H are those of the problem, as a structured solver needs.
+    """
     dtype = torch.float64
     x0 = torch.tensor([0.0, 1.0, 0.0, 0.0], dtype=dtype)
     lower = x0.new_tensor([0.0, -math.inf, -math.inf, -math.inf])
@@ -151,8 +156,12 @@ def test_box_dogleg_reduces_rank_deficient_normal_equations(layout):
 
     def solve(model, damping):
         assert model.H.layout == (torch.strided if layout == "dense" else torch.sparse_coo)
-        assert model.g.numel() < x0.numel()
-        seen.append(model.g.numel())
+        assert model.g.numel() == x0.numel()
+        dense_h = model.H.to_dense()
+        pinned = (dense_h - torch.diag(dense_h.diagonal())).abs().sum(dim=1) == 0
+        pinned &= model.g == 0
+        assert bool(pinned[0])  # the fixed coordinate
+        seen.append(int(pinned.sum()))
         dense = (
             model
             if layout == "dense"
@@ -409,3 +418,49 @@ def test_ridge_cures_a_negative_diagonal_entry_of_an_indefinite_h():
     assert res.converged, res.message
     torch.testing.assert_close(res.x, torch.tensor([0.0, 2.0], dtype=torch.float64), atol=1e-6, rtol=0)
     assert res.n_system <= 12
+
+
+def test_box_dogleg_keeps_the_layout_for_a_schur_solver():
+    """A fixed point coordinate in a bundle-adjustment-like problem, solved with schur_solver.
+
+    Box mode used to drop the coordinates that do not move from H, so the eliminated part was no longer block diagonal
+    with blocks of 3 and schur_solver raised. It now pins them in place, and agrees with a dense solve.
+    """
+    dtype = torch.float64
+    generator = torch.Generator().manual_seed(0)
+    n_cam, n_pt = 3, 5
+    cam_idx = torch.arange(n_cam).repeat_interleave(n_pt)
+    pt_idx = torch.arange(n_pt).repeat(n_cam)
+    observations = torch.randn(len(cam_idx), 2, generator=generator, dtype=dtype)
+
+    def residual(camera, point, observation):  # a scale and a 2-d offset per camera, a 3-d point per point
+        return camera[0] * point[:2] / (1.0 + point[2] ** 2) + camera[1:] - observation
+
+    blocks = piazzi.ResidualBlocks(
+        residual,
+        groups=[(piazzi.Euclidean(3), n_cam), (piazzi.Euclidean(3), n_pt)],
+        index=[cam_idx, pt_idx],
+        data=(observations,),
+    )
+    cameras = torch.tensor([1.0, 0.0, 0.0], dtype=dtype).repeat(n_cam)
+    x0 = torch.cat([cameras, 0.1 * torch.randn(3 * n_pt, generator=generator, dtype=dtype)])
+    lower, upper = torch.full_like(x0, -math.inf), torch.full_like(x0, math.inf)
+    fixed = 3 * n_cam + 2  # the third coordinate of the first point, inside the eliminated part
+    lower[fixed] = upper[fixed] = x0[fixed]
+    options = {"method": "dogleg", "region": "box", "bounds": (lower, upper)}
+    schur = piazzi.schur_solver(n_eliminate=3 * n_pt, block_size=3)
+    # One iteration: the same step as a dense solve. Over more, rounding sends the two paths apart on this
+    # ill-conditioned problem, without bounds too.
+    res = piazzi.least_squares_system(blocks.system, x0, linear_solver=schur, max_iter=1, **options)
+    dense = piazzi.least_squares_system(blocks.system, x0, linear_solver="dense", max_iter=1, **options)
+    torch.testing.assert_close(res.x, dense.x)
+    res = piazzi.least_squares_system(blocks.system, x0, linear_solver=schur, max_iter=5, **options)
+    assert res.x[fixed] == x0[fixed]
+    assert res.fun < blocks.system(x0).loss
+
+
+def test_box_dogleg_reports_a_non_finite_start_as_the_ellipsoid_does():
+    """A NaN in x0 is neither inside nor outside the bounds: it used to be reported as outside them."""
+    x0 = torch.tensor([math.nan, 0.0], dtype=torch.float64)
+    res = piazzi.least_squares(lambda x: x - 1.0, x0, method="dogleg", region="box", bounds=(-1.0, 2.0))
+    assert not res.converged and res.message == "objective is not finite at x0"

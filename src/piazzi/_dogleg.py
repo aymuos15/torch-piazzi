@@ -43,16 +43,28 @@ MAX_DISTANCE_MU = 1e-3
 BOX_RADIUS_HIT = 0.9
 
 
-def _principal_submatrix(H: torch.Tensor, free: torch.Tensor) -> torch.Tensor:
-    """Select free coordinates without turning a sparse normal matrix into a dense one."""
+def _pin(H: torch.Tensor, g: torch.Tensor, free: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``H`` and ``g`` with the coordinates that are not free pinned: a zero step along them, at full size.
+
+    Their rows and columns of ``H`` are zero but for a diagonal entry, and their entries of ``g`` are zero, so every
+    step leaves them where they are. Removing them instead would change the layout that a structured linear solver
+    relies on (the eliminated blocks of :func:`piazzi.schur_solver`). The diagonal entry is the largest free one, so
+    that the floors and means relative to ``diag(H)`` are those of the free coordinates. A sparse ``H`` stays sparse.
+    """
+    pinned = ~free
+    free_diag = diagonal(H)[free].abs()
+    pin = free_diag.max().item() if free_diag.numel() else 1.0
+    pin = pin if pin > 0 else 1.0
+    g = torch.where(pinned, torch.zeros_like(g), g)
     if not is_sparse(H):
-        return H[free][:, free]
+        keep = (free[:, None] & free[None, :]).to(H.dtype)
+        return H * keep + torch.diag(pinned.to(H.dtype) * pin), g
     rows, cols, values = entries(H)
     keep = free[rows] & free[cols]
-    index = free.long().cumsum(0) - 1
-    indices = torch.stack((index[rows[keep]], index[cols[keep]]))
-    size = int(free.sum().item())
-    return torch.sparse_coo_tensor(indices, values[keep], (size, size), check_invariants=False).coalesce()
+    where = pinned.nonzero().reshape(-1)
+    indices = torch.cat((torch.stack((rows[keep], cols[keep])), torch.stack((where, where))), dim=1)
+    values = torch.cat((values[keep], values.new_full((where.numel(),), pin)))
+    return torch.sparse_coo_tensor(indices, values, H.shape, check_invariants=False).coalesce(), g
 
 
 def _bound_stride(start, direction, lower, upper):
@@ -255,11 +267,14 @@ def dogleg(
     radius.
 
     With ``region="box"``, traditional dogleg uses ``max(abs(s)) <= radius`` intersected
-    with ``bounds - x``. The normal equations exclude fixed coordinates and active bounds
-    whose gradients point out of the box. Trial points can land exactly on a bound. This
+    with ``bounds - x``. Fixed coordinates, and coordinates on a bound whose gradient
+    points out of the box, are pinned: their rows of ``H`` and entries of ``g`` are zeroed
+    (with a diagonal entry), so the linear solver sees ``H`` at full size and layout.
+    Trial points can land exactly on a bound. This
     mode accepts a trial only if its loss strictly decreases; when that loss came from
     ``value_fun``, the system evaluated at the accepted point may give a loss up to the
-    rounding noise, ``8 * eps * |loss|``, above the previous one (another code path). It
+    rounding noise, ``8 * eps * |loss|``, above the previous one (another code path), the
+    allowance that a small step of the ellipsoid also has. It
     expands the radius only for a successful step that reaches at least 90% of it, and
     checks the projected gradient for stationarity. Its estimate of the distance to the
     minimiser is the Gauss-Newton step on the free coordinates projected onto the bounds
@@ -399,7 +414,8 @@ def dogleg(
     linear_solver = resolve_linear_solver(linear_solver)
     x, shape = check_x0(x0)
     limits = parse_bounds((None, None) if bounds is None else bounds, x, shape) if box else None
-    if limits is not None and not bool(((limits[0] <= x) & (x <= limits[1])).all()):
+    # Outside, not "not inside": a NaN in x0 is neither, and reaches the check that the objective is finite at x0.
+    if limits is not None and bool(((x < limits[0]) | (x > limits[1])).any()):
         raise ValueError("x0 is outside bounds")
     counts = {"sys": 0, "f": 0, "linear": 0}
 
@@ -490,9 +506,9 @@ def dogleg(
 
         def __init__(self, mc, free=None):
             Hc, gc = mc.H, mc.g
-            self.H, self.g = Hc, gc
-            if free is not None:
-                Hc, gc = _principal_submatrix(Hc, free), gc[free]
+            self.H = Hc
+            if free is not None:  # box mode: the active and fixed coordinates do not move
+                Hc, gc = _pin(Hc, gc, free)
                 mc = LocalQuadraticModel(mc.loss, gc, Hc, mc.aux)
             diag = diagonal(Hc)
             magnitude = diag.abs()
@@ -518,6 +534,8 @@ def dogleg(
             self.mu_used = math.inf
             while mu_state[0] < MAX_MU:
                 d = solve(mc, mu_state[0] * ridge_unit)
+                if free is not None:  # exactly zero, as an iterative solver may leave rounding there
+                    d = torch.where(free, d, torch.zeros_like(d))
                 if all_finite(d) and torch.dot(gc, d).item() < 0:
                     self.gn, self.mu_used = d, mu_state[0]
                     self.gns = d * self.scale
@@ -525,17 +543,10 @@ def dogleg(
                     break
                 mu_state[0] *= MU_FACTOR
             self.subspace = None
-            self.free = free
 
         def box_step(self, radius, lower, upper):
-            """Lift the free step into the full rectangular trust region."""
-            if self.free is not None:
-                lower, upper = lower[self.free], upper[self.free]
+            """The dog-leg step in the rectangular trust region intersected with the bounds."""
             step = _box_step(self.gs, self.gns, self.alpha, lower.clamp_min(-radius), upper.clamp_max(radius))
-            if self.free is not None:
-                full = torch.zeros_like(self.g)
-                full[self.free] = step
-                step = full
             return step, step.abs().max().item()
 
         def distance_step(self):
@@ -551,10 +562,6 @@ def dogleg(
             d = self.distance_step()
             if d is None:
                 return None
-            if self.free is not None:
-                full = torch.zeros_like(self.g)
-                full[self.free] = d
-                d = full
             _, lower, upper = state
             return torch.minimum(torch.maximum(d, lower), upper)
 
