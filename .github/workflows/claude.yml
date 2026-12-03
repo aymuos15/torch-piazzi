@@ -46,6 +46,21 @@ jobs:
       # (tests run code that Claude may have edited after reading outsiders' text).
       CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
     steps:
+      # The action skips fork PRs by itself, but then the run ends green and nothing is said. Say it on the PR instead.
+      # The number goes through the environment, never into the script text.
+      - name: Stop on pull requests from forks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.pull_request && github.event.issue.number || github.event.pull_request.number }}
+        run: |
+          [ -n "$PR_NUMBER" ] || exit 0
+          cross=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json isCrossRepository --jq .isCrossRepository)
+          if [ "$cross" = true ]; then
+            msg="@claude does not run on pull requests from forks, so nothing was started. Review it locally, or push the branch to this repository."
+            gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body "$msg"
+            echo "::error::$msg"
+            exit 1
+          fi
       - name: Check requester Claude credential
         env:
           REQUESTER_TOKEN: ${{ secrets[env.CLAUDE_TOKEN_SECRET_NAME] }}

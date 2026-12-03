@@ -32,7 +32,7 @@ piazzi requires Python 3.11 or later and PyTorch 2.15 or later; the optional ext
 
 ## The @claude bot
 
-Maintainers can mention `@claude` in an issue, a PR comment or a review, and Claude Code works on it in GitHub Actions (`.github/workflows/claude.yml`), following `AGENTS.md`. From an issue it pushes a `claude/...` branch and opens a draft PR; on a PR it commits to the PR's branch. Only the maintainers listed in the workflow can start it (aymuos15, tvercaut and theo-barfoot), and PRs from forks are skipped.
+Maintainers can mention `@claude` in an issue, a PR comment or a review, and Claude Code works on it in GitHub Actions (`.github/workflows/claude.yml`), following `AGENTS.md`. From an issue it pushes a `claude/...` branch and opens a draft PR; on a PR it commits to the PR's branch. Only the maintainers listed in the workflow can start it (aymuos15, tvercaut and theo-barfoot), and PRs from forks are skipped (the bot says so in a comment and the run fails, instead of ending green).
 
 A repository admin installs the [Claude GitHub App](https://github.com/apps/claude) once. Each maintainer who
 wants to use the bot runs `claude setup-token` signed in to their own Claude account and stores the token
