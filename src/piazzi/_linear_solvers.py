@@ -161,7 +161,10 @@ def cg_solver(
         else:
             precond = preconditioner(model.H, damping)
 
+        products = [0]  # operator products so far: the first is the initial residual, each other one an iteration
+
         def matmul(v):
+            products[0] += 1
             if v.dim() == 1:
                 return model.matvec(v) + damping * v
             # (n, k): one product for each column (k is 1 for CG), or one matrix product with an explicit H
@@ -189,6 +192,9 @@ def cg_solver(
             except RuntimeError as err:
                 if "breakdown" not in str(err):
                     raise
+                if report_iterations is not None:
+                    # The backend returns no statistics when it raises: the products it made are the work done.
+                    report_iterations(max(products[0] - 1, 0))
                 d = -(precond(g) if precond is not None else g)
                 return d if torch.isfinite(d).all() else -g
 
@@ -549,7 +555,10 @@ class _IterativeSchurSolver:
         def mm(A, x):  # sparse @ dense for 1D or 2D x
             return torch.sparse.mm(A, x[:, None])[:, 0] if x.dim() == 1 else torch.sparse.mm(A, x)
 
+        products = [0]  # operator products so far: the first is the initial residual, each other one an iteration
+
         def S(x):
+            products[0] += 1
             d = d_c_damp if x.dim() == 1 else d_c_damp[:, None]
             return mm(U, x) + d * x - mm(W, v_inv(mm(Wt, x)))
 
@@ -589,6 +598,9 @@ class _IterativeSchurSolver:
             except RuntimeError as err:
                 if "breakdown" not in str(err):
                     raise
+                if report_iterations is not None:
+                    # The backend returns no statistics when it raises: the products it made are the work done.
+                    report_iterations(max(products[0] - 1, 0))
                 d_c = None
         if d_c is None or not torch.isfinite(d_c).all():
             # CG broke down or gave a non-finite step: the Jacobi-scaled gradient step, a descent direction.

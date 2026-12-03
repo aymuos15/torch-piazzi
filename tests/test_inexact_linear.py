@@ -170,3 +170,16 @@ def test_linear_iteration_coverage(strategy):
         assert calls and result.n_linear_iter == 0
     else:
         assert result.n_linear_iter > 0
+
+
+def test_cg_breakdown_counts_the_iterations_made():
+    pytest.importorskip("torchsparsegradutils")
+    diagonal = torch.tensor([1.0, 2.0, -3.0, 4.0], dtype=torch.float64)  # indefinite: CG breaks down
+    g = torch.ones_like(diagonal)
+    model = piazzi.LocalQuadraticModel.from_operator(torch.zeros(()), g, lambda v: diagonal * v)
+    counted = []
+    step = model._solve(
+        torch.zeros_like(diagonal), piazzi.cg_solver(preconditioner=None), report_iterations=counted.append
+    )
+    assert torch.isfinite(step).all()
+    assert len(counted) == 1 and counted[0] > 0

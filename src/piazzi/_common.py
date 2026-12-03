@@ -90,8 +90,8 @@ class OptimizeResult:
             (:mod:`piazzi.scipy`), or the optimiser for :class:`torch.optim.Optimizer`
             methods; ``None`` for the native solvers.
         n_linear_iter (int): iterations reported by built-in CG, iterative Schur and LSMR,
-            including work on rejected trials and distance checks. Direct solves, custom
-            solvers and breakdowns without backend statistics do not add to this count.
+            including work on rejected trials, distance checks and CG breakdowns (counted by
+            the operator products made). Direct solves and custom solvers do not add to this count.
     """
 
     x: torch.Tensor
