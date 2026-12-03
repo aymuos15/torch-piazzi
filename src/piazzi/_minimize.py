@@ -84,6 +84,16 @@ def minimize(
     single upstream ``step`` call. The point its line search accepts is not evaluated twice.
     ``result.raw`` is the optimiser.
 
+    The result and every :class:`piazzi.IterationInfo` count the evaluations by kind, since
+    their costs differ: ``n_fun_grad`` for value-and-gradient evaluations and ``n_fun`` for
+    value-only ones, whose gradient is not computed (the rejected trials of the default
+    Armijo line search skip the backward pass). To compare with a derivative-free method,
+    run :func:`piazzi.scipy.minimize` with ``method="Nelder-Mead"``, ``"Powell"``,
+    ``"COBYLA"`` or ``"COBYQA"`` on the same ``fun``: it calls ``fun`` under
+    ``torch.no_grad()`` and counts every call in ``n_fun``.
+    :meth:`piazzi.OptimizeResult.evaluation_cost` (and the same method of ``info`` in a
+    callback) weighs the counts into one number, so the runs compare at equal cost.
+
     Args:
         fun (Callable): ``fun(x) -> loss``, or ``(loss, aux)`` with ``has_aux=True``, where
             ``loss`` is a scalar tensor differentiable with respect to ``x`` and ``x`` has

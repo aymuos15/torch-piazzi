@@ -30,6 +30,11 @@ from ._progress import with_progress
 
 __all__ = ["gauss_newton", "levenberg_marquardt"]
 
+# Allow coarse early steps without requiring a nearly exact linear solve far from a minimiser.
+MAX_FORCING_TOLERANCE = 0.1
+# A step with a larger relative normal-equation residual is not a reliable distance estimate.
+DISTANCE_RESIDUAL_TOLERANCE = 1e-3
+
 
 def gauss_newton(
     system: Callable,
@@ -57,6 +62,7 @@ def gauss_newton(
     solve_dtype: torch.dtype = torch.float64,
     solve_device: str | torch.device = "cpu",
     linear_solver: LinearSolver | str | None = None,
+    inexact_linear: bool = False,
     callback: Callback | None = None,
     verbose: bool | int = False,
 ) -> OptimizeResult:
@@ -142,6 +148,12 @@ def gauss_newton(
     is spent or damping cannot grow, the run stops without convergence (``damped linear solve failed``).
     A numerical failure in the optional lightly ridged distance check, used by both methods,
     provides no evidence of convergence.
+
+    ``inexact_linear=True`` allows built-in iterative linear solvers to use looser early
+    tolerances, tightened as the gradient decreases. Distance checks use an undamped solve
+    at the configured tolerance, with a relative normal-equation residual check.
+    ``n_linear_iter`` counts the iterations reported by
+    the iterative solver, including work on rejected trials.
 
     ``H`` may be a sparse COO or CSR tensor, for problems with many parameters but few
     nonzeros in ``J^T J`` (bundle adjustment, for example). The solver then only needs its
@@ -243,6 +255,15 @@ def gauss_newton(
             :class:`ValueError`. Default: ``None``, which uses :func:`piazzi.dense_solver` for a dense ``H``
             and :func:`piazzi.cg_solver` (Jacobi-preconditioned conjugate gradients, which needs
             ``torchsparsegradutils``) for a sparse one.
+        inexact_linear (bool, optional): relax the built-in iterative solver's relative
+            tolerance to ``0.1 * sqrt(min(1, g_max / initial_g_max))`` when that is looser
+            than its configured tolerance (as the relative residual of CG and iterative Schur,
+            and as ``atol`` and ``btol`` of LSMR); it never tightens a solve beyond that tolerance.
+            Requires an explicit built-in iterative ``linear_solver``. Check distance with the
+            uncapped undamped solve at the original tolerance, or, where that solve leaves a
+            large normal-equation residual (a singular ``H``), with the lightly ridged one. In LM,
+            reject a loss increase even at the rounding floor.
+            Default: ``False``
         callback (Callable, optional): called with an :class:`piazzi.IterationInfo` after
             every iteration, accepted or not; returning ``True`` stops the run.
             Default: ``None``
@@ -291,11 +312,16 @@ def gauss_newton(
     check_tolerances(ftol, gtol, xtol)
     callback = with_progress(callback, verbose)
     linear_solver = resolve_linear_solver(linear_solver)
+    if inexact_linear and not callable(getattr(linear_solver, "_solve_with_options", None)):
+        raise ValueError("inexact_linear requires a built-in iterative linear solver")
     # Only a solver that works on J (QR) needs the Jacobian of a least-squares system; for the others, H is
     # formed at once and J is let go, so that a large Jacobian does not outlive the assembly of H.
     needs_jacobian = "J" in getattr(linear_solver, "requires", ())
     x, shape = check_x0(x0)
-    counts = {"sys": 0, "f": 0}
+    counts = {"sys": 0, "f": 0, "linear": 0}
+
+    def count_linear(iterations):
+        counts["linear"] += iterations
 
     def eval_sys(xv):
         with torch.no_grad():
@@ -410,7 +436,7 @@ def gauss_newton(
     # the distance checks use their own (at most the default) ridge, and the Gauss-Newton
     # method's shortcuts below are skipped when a large gn_ridge damps its step.
     check_ridge = min(gn_ridge, 1e-6)
-    gn_step_is_distance = gn_ridge <= 1e-3
+    gn_step_is_distance = gn_ridge <= 1e-3 and not inexact_linear
 
     def descent_or_none(gc, d):
         """``d`` if it is a descent direction, else None: no estimate of the distance."""
@@ -418,6 +444,19 @@ def gauss_newton(
 
     def gauss_newton_step(mc):
         """The lightly ridged Gauss-Newton descent step, or None if unavailable."""
+        if inexact_linear:
+            # Even a light ridge can hide a large error in a weakly constrained direction, so the undamped step is
+            # tried first, and trusted only with a small normal-equation residual. Where it has none (a singular
+            # or very ill-conditioned H), the lightly ridged step below, solved at the configured tolerance as
+            # without inexact_linear, is the estimate.
+            try:
+                d = descent_or_none(mc.g, solve(mc, 0.0, cap_step=False))
+            except LINALG_ERROR:
+                d = None
+            if d is not None:
+                residual = torch.linalg.vector_norm(mc.matvec(d) + mc.g)
+                if residual <= DISTANCE_RESIDUAL_TOLERANCE * torch.linalg.vector_norm(mc.g):
+                    return d
         ridge = check_ridge * (curvature_scale(mc, "mean") if damping == "identity" else 1.0)
         try:
             d = solve(mc, ridge, current=True)
@@ -430,9 +469,14 @@ def gauss_newton(
         d = gauss_newton_step(mc)
         return d is not None and unmoved(manifold, x, retract(manifold, x, transfer(d, x.device, x.dtype)))
 
-    def solve(mc, lam, current=False):
-        d = mc._solve(damping_vector(mc, lam, current), linear_solver)
-        return d * min(1.0, max_step / max(d.abs().max().item(), 1e-12))
+    def solve(mc, lam, current=False, tolerance=None, *, cap_step=True):
+        d = mc._solve(
+            damping_vector(mc, lam, current),
+            linear_solver,
+            report_iterations=count_linear,
+            tolerance=tolerance,
+        )
+        return d * min(1.0, max_step / max(d.abs().max().item(), 1e-12)) if cap_step else d
 
     tracker: NonmonotoneTracker | None = None
 
@@ -452,6 +496,7 @@ def gauss_newton(
             n_fun=counts["f"],
             converged=converged,
             message=message,
+            n_linear_iter=counts["linear"],
         )
 
     def notify(it, f_start, accepted):
@@ -466,6 +511,7 @@ def gauss_newton(
             accepted,
             n_fun=counts["f"],
             n_system=counts["sys"],
+            n_linear_iter=counts["linear"],
             best_fun=None if tracker is None else tracker.point[1].clone(),
         )
         return bool(callback(info))
@@ -479,6 +525,7 @@ def gauss_newton(
         tracker = NonmonotoneTracker.create(line_search, gll_memory, zh_eta, x, f, aux)
     gc = mc.g
     solve_info = torch.finfo(solve_dtype)
+    initial_gradient = None
     lam = tau * (curvature_scale(mc, "max") if damping == "identity" else 1.0)
     nu, rejections = 2.0, 0
     ridge_cap = solve_info.max / 8.0  # the largest ridge that H + ridge * D can hold
@@ -520,9 +567,16 @@ def gauss_newton(
             return result(it, True, "gradient is zero")
         if gradient_small(gtol, g_max):
             return result(it, True, "gradient below gtol")
+        tolerance = None
+        if inexact_linear:
+            if initial_gradient is None:
+                initial_gradient = g_max
+            tolerance = MAX_FORCING_TOLERANCE * math.sqrt(min(g_max / initial_gradient, 1.0))
         if method == "gn":
             try:
-                gn_step = solve(mc, gn_ridge * (curvature_scale(mc, "mean") if damping == "identity" else 1.0))
+                gn_step = solve(
+                    mc, gn_ridge * (curvature_scale(mc, "mean") if damping == "identity" else 1.0), tolerance=tolerance
+                )
             except LINALG_ERROR:
                 gn_step = None
             if gn_step is not None and (gtd := torch.dot(gc, gn_step).item()) < 0:
@@ -536,8 +590,9 @@ def gauss_newton(
             x_new = retract(manifold, x, dx)
             distance = newton and gn_step_is_distance  # d estimates the distance to the minimiser
             if torch.equal(x_new, x):  # the step does not change x at all: nothing to evaluate
+                stationary = distance or (inexact_linear and newton and gauss_newton_unmoved(mc, x))
                 notify(it, f_start, False)
-                if distance:
+                if stationary:
                     return result(it + 1, True, "step below the resolution of x")
                 return result(it + 1, False, "line search failed")
             f_new, aux_new, mc_new = eval_sys(x_new)
@@ -553,12 +608,19 @@ def gauss_newton(
                 f_new, aux_new, mc_new = eval_trial(x_new)
                 n_bt += 1
             if torch.equal(x_new, x) or not armijo_ok(f_new.item(), f_val, t, gtd, d):
-                notify(it, f_start, False)
                 if full_unmoved:
+                    notify(it, f_start, False)
                     return result(it + 1, True, "step below the resolution of x")
                 # Only a Gauss-Newton step says, by a predicted decrease below the noise, that the minimiser is
                 # reached: the gradient step of the fallback does not (a small gradient is not a small distance).
-                if newton and below_noise(-gtd, f_new.item(), f_val):
+                at_noise = newton and below_noise(-gtd, f_new.item(), f_val)
+                if at_noise and inexact_linear:
+                    strict_step = gauss_newton_step(mc)
+                    at_noise = strict_step is not None and below_noise(
+                        -torch.dot(gc, strict_step).item(), f_new.item(), f_val
+                    )
+                notify(it, f_start, False)
+                if at_noise:
                     return result(it + 1, True, "predicted decrease below rounding noise")
                 return result(it + 1, False, "line search failed")
             if mc_new is None:
@@ -601,7 +663,7 @@ def gauss_newton(
             continue
         # Levenberg-Marquardt.
         try:
-            d = solve(mc, lam)
+            d = solve(mc, lam, tolerance=tolerance)
         except LINALG_ERROR:
             if notify(it, f_start, False):
                 return result(it + 1, False, "stopped by callback")
@@ -615,7 +677,9 @@ def gauss_newton(
         # With light damping (at most 1e-3 of the curvature on every coordinate), the damped step
         # is already the Gauss-Newton step to within 0.1 %: no separate Gauss-Newton solve needed.
         # Without the diagonal of H there is no per-coordinate curvature to compare with: never "lightly damped".
-        lightly_damped = mc.has_diag and bool((damping_vector(mc, lam) <= 1e-3 * mc.diag().abs()).all())
+        lightly_damped = (
+            not inexact_linear and mc.has_diag and bool((damping_vector(mc, lam) <= 1e-3 * mc.diag().abs()).all())
+        )
         pred = predicted_decrease(mc, d)
         if rejections == 0:
             # The prediction of the first trial from this point: rejections raise lam and shrink
@@ -642,6 +706,8 @@ def gauss_newton(
         # A non-finite trial value is never accepted: -inf would give rho = +inf.
         fn = f_new.item()
         accept = rho > 0 or (pred <= 0 and fn <= f_val) or at_noise_floor(fn, f_val, d.abs().max().item())
+        if inexact_linear:
+            accept = accept and fn <= f_val
         if moved and math.isfinite(fn) and accept:
             if mc_new is None:
                 f_new, aux_new, mc_new = eval_sys(x_new)
@@ -672,11 +738,11 @@ def gauss_newton(
             lam = raised_damping(mc, lam, nu)
             nu *= 2.0
             rejections += 1
-            stop = notify(it, f_start, False)
             if first_unmoved and math.isfinite(fn):
                 if gn_checked is None:
                     gn_checked = gauss_newton_unmoved(mc, x)
                 if gn_checked:
+                    notify(it, f_start, False)
                     return result(it + 1, True, "step below the resolution of x")
             if below_noise(pred_first, fn, f_val):
                 # The damped first trial's prediction may be small only because lam is large:
@@ -685,7 +751,9 @@ def gauss_newton(
                     d_gn = gauss_newton_step(mc)
                     gn_pred = math.inf if d_gn is None else predicted_decrease(mc, d_gn)
                 if below_noise(gn_pred, fn, f_val):
+                    notify(it, f_start, False)
                     return result(it + 1, True, "predicted decrease below rounding noise")
+            stop = notify(it, f_start, False)
             if rejections >= max_rejections:
                 return result(it + 1, False, "too many rejected steps in a row")
             if stop:

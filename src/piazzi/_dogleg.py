@@ -323,7 +323,10 @@ def dogleg(
     callback = with_progress(callback, verbose)
     linear_solver = resolve_linear_solver(linear_solver)
     x, shape = check_x0(x0)
-    counts = {"sys": 0, "f": 0}
+    counts = {"sys": 0, "f": 0, "linear": 0}
+
+    def count_linear(iterations):
+        counts["linear"] += iterations
 
     def eval_sys(xv):
         with torch.no_grad():
@@ -368,7 +371,7 @@ def dogleg(
         return -(torch.dot(gc, d) + 0.5 * torch.dot(d, matvec(Hc, d))).item()
 
     def solve(mc, ridge):
-        return mc._solve(ridge, linear_solver)
+        return mc._solve(ridge, linear_solver, report_iterations=count_linear)
 
     def result(n_iter, converged, message):
         return OptimizeResult(
@@ -377,6 +380,7 @@ def dogleg(
             aux=aux,
             n_iter=n_iter,
             n_system=counts["sys"],
+            n_linear_iter=counts["linear"],
             n_fun=counts["f"],
             converged=converged,
             message=message,
@@ -385,7 +389,17 @@ def dogleg(
     def notify(it, f_start, accepted):
         if callback is None:
             return False
-        info = IterationInfo(it, x.reshape(shape), f, f_start, aux, accepted, n_fun=counts["f"], n_system=counts["sys"])
+        info = IterationInfo(
+            it,
+            x.reshape(shape),
+            f,
+            f_start,
+            aux,
+            accepted,
+            n_fun=counts["f"],
+            n_system=counts["sys"],
+            n_linear_iter=counts["linear"],
+        )
         return bool(callback(info))
 
     mu_state = [MIN_MU]  # the ridge: lowered on acceptance, raised on a failed solve
