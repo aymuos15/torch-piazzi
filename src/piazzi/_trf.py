@@ -590,16 +590,16 @@ def trf(
     aux_new, mc_new = aux, mc
     for it in range(max_iter):
         f_val, f_start = f.item(), f
+        x_h = host(x)
         if new_model:
-            if not (all_finite(gc) and all_finite(Hc)):
+            if not mc._is_finite():
                 return result(it, False, "gradient or curvature is not finite")
-            model, gn_unmoved, new_model = Model(mc, host(x), radius), None, False
+            model, gn_unmoved, new_model = Model(mc, x_h, radius), None, False
             if model.g_norm == 0:
                 return result(it, True, "gradient is zero")
             if gradient_small(gtol, model.g_norm):
                 return result(it, True, "gradient below gtol")
         assert model is not None
-        x_h = host(x)
         step, step_h, pred = model.select(x_h, radius)
         step_h_norm = step_h.norm().item()
         x_new = x + transfer(step, x.device, x.dtype)

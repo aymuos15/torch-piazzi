@@ -154,9 +154,7 @@ class ResidualBlocks:
         f_scale: float = 1.0,
         curvature: str = "irls",
     ):
-        check_loss(loss, f_scale)
-        if curvature not in ("irls", "scipy"):
-            raise ValueError(f"curvature must be 'irls' or 'scipy', got {curvature!r}")
+        check_loss(loss, f_scale, curvature)
         if not groups:
             raise ValueError("groups must not be empty")
         self._groups = []

@@ -68,11 +68,13 @@ LOSSES: dict[str, Callable] = {
 Loss = str | Callable[[torch.Tensor], torch.Tensor]
 
 
-def check_loss(loss: Loss, f_scale: float) -> None:
+def check_loss(loss: Loss, f_scale: float, curvature: str = "irls") -> None:
     if not callable(loss) and loss not in LOSSES:
         raise ValueError(f"loss must be one of {sorted(LOSSES)} or a callable, got {loss!r}")
     if not f_scale > 0:
         raise ValueError(f"f_scale must be positive, got {f_scale!r}")
+    if curvature not in ("irls", "scipy"):
+        raise ValueError(f"curvature must be 'irls' or 'scipy', got {curvature!r}")
 
 
 def rho_and_derivatives(z: torch.Tensor, loss: Loss) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -163,9 +165,7 @@ def robust_weights(
     """
     r = r.reshape(-1)
     if loss == "linear":
-        check_loss(loss, f_scale)
-        if curvature not in ("irls", "scipy"):
-            raise ValueError(f"curvature must be 'irls' or 'scipy', got {curvature!r}")
+        check_loss(loss, f_scale, curvature)
         return 0.5 * torch.dot(r, r), r, torch.ones_like(r)
     cost, d1, w = robust_terms(r, loss, f_scale, curvature)
     if curvature == "irls" and bool((w < 0).any()):
@@ -188,9 +188,7 @@ def robust_terms(
     ``rho'`` weights the gradient ``J^T (rho' * r)`` and ``w`` the curvature ``J^T diag(w) J``, as in
     :func:`robust_weights`, which builds the weighted pair from them.
     """
-    check_loss(loss, f_scale)
-    if curvature not in ("irls", "scipy"):
-        raise ValueError(f"curvature must be 'irls' or 'scipy', got {curvature!r}")
+    check_loss(loss, f_scale, curvature)
     z = (r / f_scale) ** 2
     rho, d1, d2 = rho_and_derivatives(z, loss)
     cost = 0.5 * f_scale**2 * rho.sum()

@@ -1,9 +1,7 @@
 """Powell's dog-leg trust-region method on user-supplied normal equations.
 
-Modelled on Ceres Solver's ``DoglegStrategy`` (``internal/ceres/dogleg_strategy.cc``). Everything
-except the truncation of the dog-leg path to the trust region (:func:`_traditional_step`,
-:func:`_subspace_step`) is independent of the region's shape, so that other regions (the
-rectangular one of SciPy's ``dogbox``, for bounds) can share the loop.
+Modelled on Ceres Solver's ``DoglegStrategy`` (``internal/ceres/dogleg_strategy.cc``), with its
+traditional (:func:`_traditional_step`) and subspace (:class:`_Subspace`) variants of the step.
 """
 
 from __future__ import annotations
@@ -469,7 +467,7 @@ def dogleg(
     for it in range(max_iter):
         f_val, f_start = f.item(), f
         if new_model:
-            if not (all_finite(gc) and all_finite(Hc)):
+            if not mc._is_finite():
                 return result(it, False, "gradient or curvature is not finite")
             g_max = gc.abs().max().item()
             if g_max == 0:
