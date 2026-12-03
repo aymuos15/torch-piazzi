@@ -254,16 +254,23 @@ def dogleg(
     With ``region="box"``, traditional dogleg uses ``max(abs(s)) <= radius`` intersected
     with ``bounds - x``. The normal equations exclude fixed coordinates and active bounds
     whose gradients point out of the box. Trial points can land exactly on a bound. This
-    mode accepts only a strict decrease and expands the radius only for a successful step
-    that reaches at least 90% of it. It checks the projected gradient for stationarity.
-    After rejection, it reports ``feasible dogleg step below working precision`` when
-    the full feasible step leaves the point unmoved or predicts a decrease below rounding
-    noise and the rejected value has not measurably increased.
+    mode accepts a trial only if its loss strictly decreases; when that loss came from
+    ``value_fun``, the system evaluated at the accepted point may give a loss up to the
+    rounding noise, ``8 * eps * |loss|``, above the previous one (another code path). It
+    expands the radius only for a successful step that reaches at least 90% of it, and
+    checks the projected gradient for stationarity. Its estimate of the distance to the
+    minimiser is the Gauss-Newton step on the free coordinates projected onto the bounds
+    (not the dog-leg path, which stops at the first bound that it meets). After a
+    rejection, it reports ``feasible dogleg step below working precision`` when that
+    projected step leaves the point unmoved, or the model predicts a change below the
+    rounding noise for it and the rejected value has not measurably increased. The rule for a
+    collapsed trust region below (``predicted decrease below rounding noise``) applies only to
+    a trial step that reaches at least 90% of the radius, not to one cut short by a bound.
 
     ``gtol``, ``ftol`` and ``xtol`` (all off by default) add the stopping rules of the same names, with the
     messages ``gradient below gtol``, ``function change below ftol`` and, as for ``step_tol``,
     ``step below step_tol``. Both step tolerances use the Gauss-Newton step or, in the
-    rectangular region, the full feasible dogleg step before applying the trust radius.
+    rectangular region, the Gauss-Newton step projected onto the bounds.
 
     In the ellipsoid, the run stops as converged when the Gauss-Newton step from the current
     point is below ``step_tol`` (max-norm) and a step is accepted; when the gradient is exactly zero; or when
@@ -314,15 +321,15 @@ def dogleg(
             again.
         max_iter (int, optional): maximum number of iterations, accepted or rejected.
             Default: ``100``
-        step_tol (float, optional): max-norm of the Gauss-Newton step, or full feasible dogleg
-            step in box mode, below which an accepted step ends the run as converged. Default: ``1e-5``
+        step_tol (float, optional): max-norm of the Gauss-Newton step (in box mode, projected onto
+            the bounds) below which an accepted step ends the run as converged. Default: ``1e-5``
         ftol (float, optional): stop, as converged, after an accepted step that changes the loss by
             at most ``ftol * max(|f_old|, |f_new|)`` (Ceres's ``function_tolerance``).
             Default: ``0.0``, which is off.
         gtol (float, optional): stop, as converged, once the max-norm of the gradient (in tangent
             coordinates on a manifold) is at most ``gtol``, checked at every point including ``x0``.
             A gradient that is exactly zero always stops the run. Default: ``0.0``
-        xtol (float, optional): like ``step_tol`` but relative: the full distance estimate also counts as
+        xtol (float, optional): like ``step_tol`` but relative: the same distance estimate also counts as
             below tolerance when the 2-norm of the change of ``x`` along it is at most
             ``xtol * (xtol + |x|)``. The norms are those of the stored point: on a manifold, of the
             change of its entries, not of the tangent step. Default: ``0.0``
@@ -510,11 +517,20 @@ def dogleg(
             return self.gn if self.mu_used <= MAX_DISTANCE_MU else None
 
         def box_distance_step(self, state):
-            """The distance estimate along the full feasible dogleg path."""
-            if self.distance_step() is None:
+            """The Gauss-Newton step projected onto the bounds: the distance estimate of the rectangular region.
+
+            Not the dog-leg path: it stops at the first face that it meets, so from just inside a bound it is as short
+            as the gap to that bound, however far the minimiser is along the other coordinates.
+            """
+            d = self.distance_step()
+            if d is None:
                 return None
+            if self.free is not None:
+                full = torch.zeros_like(self.g)
+                full[self.free] = d
+                d = full
             _, lower, upper = state
-            return self.box_step(math.inf, lower, upper)[0]
+            return torch.minimum(torch.maximum(d, lower), upper)
 
         def hess_scaled(self, v):
             return matvec(self.H, v / self.scale) / self.scale
@@ -602,15 +618,20 @@ def dogleg(
         small = s.abs().max().item() < step_tol and fn <= f_val + noise(f_val)
         # No measurable decrease from a trial step below step_tol: no step at that scale can improve
         # the loss. This ends runs whose Gauss-Newton step is no distance estimate (a singular H at the
-        # minimiser), where the trust region collapses instead.
-        stalled = not box and small and math.isfinite(fn) and pred <= noise(f_val)
+        # minimiser), where the trust region collapses instead. In the box, only a step that the radius limits shows the
+        # collapse: a step cut short by a bound just ahead is small whatever the distance to the minimiser.
+        stalled = (
+            (not box or step_norm >= BOX_RADIUS_HIT * radius) and small and math.isfinite(fn) and pred <= noise(f_val)
+        )
         accept = moved and math.isfinite(fn) and (rho > min_gain or (pred <= 0 and fn <= f_val) or small)
         if box and accept:
-            accept = fn < f_val
+            accept = fn < f_val  # a strict decrease of the trial's loss
             if accept and mc_new is None:
                 f_new, aux_new, mc_new = eval_sys(x_new)
                 fn = f_new.item()
-                accept = math.isfinite(fn) and fn < f_val
+                # The system computes the loss on another code path than value_fun: within the rounding noise it is
+                # the same decrease, and rejecting it would throw away the evaluation of the system.
+                accept = math.isfinite(fn) and fn <= f_val + noise(f_val)
         if first_trial == "auto" and rejections == 0:
             full_first = accept  # bet on the full system after a first trial that was accepted, else value-only
         if accept:
@@ -660,7 +681,7 @@ def dogleg(
                 if full_step is not None:
                     full_point = (x + transfer(full_step, x.device, x.dtype)).clamp(*limits)
                     full_pred = predicted_decrease(Hc, gc, full_step)
-                    if unmoved(manifold, x, full_point) or (full_pred >= 0 and below_noise(full_pred, fn, f_val)):
+                    if unmoved(manifold, x, full_point) or below_noise(abs(full_pred), fn, f_val):
                         return result(it + 1, True, "feasible dogleg step below working precision")
             if d_gn is not None and math.isfinite(fn):
                 if gn_unmoved is None:

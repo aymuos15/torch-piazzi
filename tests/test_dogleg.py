@@ -168,6 +168,61 @@ def test_box_dogleg_reduces_rank_deficient_normal_equations(layout):
     assert len({tuple(point.tolist()) for point in calls}) == len(calls)
 
 
+@pytest.mark.parametrize("gap", [1e-15, 1e-7, 1e-6, 3e-6])
+def test_box_dogleg_does_not_stop_at_a_bound_just_ahead(gap):
+    """The dog-leg path stops at the first bound it meets: its length is no distance to the minimiser.
+
+    From ``gap`` above the bound ``x[0] >= 0``, with the minimiser at ``[0, 5]``, the path ends after ``gap`` along
+    ``x[0]``: judged on it, the run stopped as converged near ``[0, 5 * gap]``.
+    """
+    dtype = torch.float64
+    target = torch.tensor([-1.0, 5.0], dtype=dtype)
+    bounds = (torch.tensor([0.0, -math.inf], dtype=dtype), math.inf)
+    x0 = torch.tensor([gap, 0.0], dtype=dtype)
+    res = piazzi.least_squares(lambda x: x - target, x0, method="dogleg", region="box", bounds=bounds)
+    assert res.converged, res.message
+    torch.testing.assert_close(res.x, torch.tensor([0.0, 5.0], dtype=dtype), atol=1e-6, rtol=0)
+    assert res.x[0] == 0.0
+
+
+def test_box_dogleg_keeps_a_system_evaluation_within_rounding_of_value_fun():
+    """A decrease that ``value_fun`` measures and the system, on another code path, rounds away is accepted.
+
+    The loss is ``0.5 * (1 + (1e-5 * (x - 1))^2)``: the step from ``x = 1.001`` changes it by ``5e-17``, below the
+    rounding of ``0.5``, so the system gives the same loss at both points, while ``value_fun`` (which rounds the
+    other way) gives a decrease. Rejecting the trial then threw away the evaluation of the system (CI on Linux:
+    ``n_system`` one more than the accepted steps plus one).
+    """
+    dtype = torch.float64
+    slope = 1e-5
+
+    def residuals(x):
+        return torch.stack([torch.ones_like(x[0]), slope * (x[0] - 1.0)])
+
+    def system(x):
+        r = residuals(x)
+        jac = torch.stack([torch.zeros_like(x), slope * torch.ones_like(x)])
+        return 0.5 * (r @ r), jac.T @ r, jac.T @ jac
+
+    def value_fun(x):
+        r = residuals(x)
+        return 0.5 * (r @ r) * (1.0 - 1e-15)
+
+    infos = []
+    res = piazzi.dogleg(
+        system,
+        torch.tensor([1.001], dtype=dtype),
+        region="box",
+        bounds=(-10.0, 10.0),
+        value_fun=value_fun,
+        first_trial="value",
+        callback=infos.append,
+    )
+    assert res.converged, res.message
+    assert res.n_system == 1 + sum(info.accepted for info in infos)
+    assert res.fun.item() <= 0.5 * (1 + 8 * torch.finfo(dtype).eps)
+
+
 def run_counts(first_trial):
     infos = []
     res = piazzi.least_squares(
