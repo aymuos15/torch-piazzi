@@ -1,0 +1,77 @@
+name: claude
+
+# Mention @claude in an issue, a PR comment, a review or a review comment. Only the maintainers listed in the job's
+# `if` can start it, and the action also checks that they have write access. From an issue it pushes a claude/* branch
+# and opens a draft PR; on a PR it commits to the PR's branch. PRs from forks are skipped.
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted]
+  issues:
+    types: [opened]
+
+# One run at a time per issue or PR: a second mention waits for the first instead of racing it on the same branch.
+concurrency:
+  group: claude-${{ github.event.issue.number || github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  claude:
+    # Only these maintainers can start it, although every collaborator has write access: edit the list to change that.
+    if: |
+      github.actor == github.triggering_actor &&
+      contains(fromJSON('["aymuos15", "tvercaut", "theo-barfoot"]'), github.actor) && (
+      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude')) ||
+      (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude')) ||
+      (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@claude')) ||
+      (github.event_name == 'issues' && (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude')))
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      id-token: write
+      actions: read
+    env:
+      CLAUDE_TOKEN_SECRET_NAME: ${{ format('CLAUDE_CODE_OAUTH_TOKEN_{0}', github.actor_id) }}
+      # uv.lock resolves torch from PyPI (CUDA wheels, gigabytes). Install CPU torch as tests.yml does and stop `uv run`
+      # from re-syncing, so that the commands in AGENTS.md work as written.
+      UV_NO_SYNC: "1"
+      # Best-effort removal of the Claude token and other secrets from the environment of the commands Claude runs
+      # (tests run code that Claude may have edited after reading outsiders' text).
+      CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
+    steps:
+      - name: Check requester Claude credential
+        env:
+          REQUESTER_TOKEN: ${{ secrets[env.CLAUDE_TOKEN_SECRET_NAME] }}
+        run: |
+          if [ -z "$REQUESTER_TOKEN" ]; then
+            echo "::error::Configure $CLAUDE_TOKEN_SECRET_NAME as described in docs/contributing.md."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv venv && uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: uv pip install -e . --group dev --group notebooks
+      # Pinned to a commit (the v1.0.293 release): this step holds the secret, and a tag can be moved.
+      # Dependabot bumps it.
+      - uses: anthropics/claude-code-action@79726e053e92242dd7646f03bbe761ca2a2a6aa6  # v1.0.293
+        with:
+          claude_code_oauth_token: ${{ secrets[env.CLAUDE_TOKEN_SECRET_NAME] }}
+          additional_permissions: |
+            actions: read
+          claude_args: |
+            --model claude-sonnet-5-5
+            --max-turns 60
+            --permission-mode acceptEdits
+            --allowedTools "Bash(uv run pytest *),Bash(uv run ruff check *),Bash(uv run ruff format *),Bash(uv run pyright *),Bash(uv run jupyter nbconvert *),Bash(uv run python scripts/*),Bash(gh pr create *),Bash(gh pr list *)"
+            --disallowedTools "WebFetch,WebSearch"

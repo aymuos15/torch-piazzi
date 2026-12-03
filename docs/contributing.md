@@ -30,6 +30,25 @@ uv run sphinx-build -W --keep-going docs docs/_build/html
 
 piazzi requires Python 3.11 or later and PyTorch 2.15 or later; the optional extras need SciPy 1.11 (`piazzi[scipy]`; the `least_squares` callbacks need SciPy 1.16) and torchsparsegradutils 0.2.7 (`piazzi[sparse]`). CI tests the oldest and newest Pythons that PyTorch supports (3.11 and 3.15) with the latest dependencies, plus Python 3.11 with the lowest version of every direct dependency that `pyproject.toml` allows (`uv pip install --resolution lowest-direct`). Raise a floor in `pyproject.toml` when code needs a newer version, and the lowest-versions job then tests it.
 
+## The @claude bot
+
+Maintainers can mention `@claude` in an issue, a PR comment or a review, and Claude Code works on it in GitHub Actions (`.github/workflows/claude.yml`), following `AGENTS.md`. From an issue it pushes a `claude/...` branch and opens a draft PR; on a PR it commits to the PR's branch. Only the maintainers listed in the workflow can start it (aymuos15, tvercaut and theo-barfoot), and PRs from forks are skipped.
+
+A repository admin installs the [Claude GitHub App](https://github.com/apps/claude) once. Each maintainer who
+wants to use the bot runs `claude setup-token` signed in to their own Claude account and stores the token
+as a repository Actions secret (with an admin's help if needed):
+
+| GitHub account | Actions secret |
+|---|---|
+| `aymuos15` | `CLAUDE_CODE_OAUTH_TOKEN_54958228` |
+| `tvercaut` | `CLAUDE_CODE_OAUTH_TOKEN_1614505` |
+| `theo-barfoot` | `CLAUDE_CODE_OAUTH_TOKEN_44871137` |
+
+Claude usage counts against the requester's subscription. Without a configured token the workflow stops
+before Claude starts. Only the requester can re-run their job. To request work on an existing issue, write
+a new `@claude` comment. Rotate your secret when the token expires; to opt out, remove the secret and revoke
+the token. Only opt in if you are comfortable entrusting your token to this repository's Actions workflows.
+
 ## Releases and versioning
 
 Versions follow PEP 440 and are derived from `v*` git tags by `hatch-vcs` (`src/piazzi/_version.py` is generated at build time and gitignored). Between tags, builds get a `.devN+g<hash>` suffix (plus a `.dYYYYMMDD` date suffix when the working tree has local changes). While the API is settling, releases use `0.x` versions, starting with `0.1.0a1` alpha pre-releases.
