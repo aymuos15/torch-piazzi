@@ -298,6 +298,29 @@ def so3_exp(omega: torch.Tensor) -> torch.Tensor:
     return eye + A * K + B * (K @ K)
 
 
+def _orthonormalise(M: torch.Tensor, R: torch.Tensor) -> torch.Tensor:
+    """One Newton-Schulz step of the polar decomposition: pulls a nearly orthogonal ``M`` back onto SO(3).
+
+    ``1.5 M - 0.5 M M^T M``. If ``M = Q (I + E)`` with ``Q`` orthogonal and ``E`` small and symmetric, the result is
+    ``Q (I - 1.5 E^2 + O(E^3))``: the error is squared, so applied after every update it keeps a rotation orthogonal to
+    working precision instead of letting rounding errors accumulate. At an orthogonal ``M`` its derivative is the
+    orthogonal projection onto the tangent space (it keeps ``M S`` for skew ``S`` and removes ``M Y`` for symmetric
+    ``Y``), so the derivative of ``plus`` at ``delta = 0`` is unchanged. It commutes with rotations on either side and
+    keeps the sign of the determinant. Unlike an SVD it has finite forward-mode derivatives at a rotation (whose
+    singular values are all 1), no branches and no host sync, and costs two ``(3, 3)`` products. It converges only for
+    singular values in ``(0, sqrt(3))``, so it is a correction for rounding, not a projection of arbitrary matrices.
+
+    The step is not a fixed point to the last bit: applied to a rotation it changes it by a few units in the last
+    place. The solvers recognise a step that does not move ``x`` by ``torch.equal(plus(x, d), x)``, so ``M`` is
+    returned unchanged when it equals ``R``, the rotation it was composed from (``plus(x, 0)`` is then ``x`` exactly).
+    The choice is made with :func:`torch.where`, without a host sync and inside :func:`torch.vmap`; the derivative
+    flows through ``M`` in both branches, and both have the same derivative at ``delta = 0``.
+    """
+    corrected = 1.5 * M - 0.5 * (M @ M.mT) @ M
+    unchanged = (M == R).all(dim=-1, keepdim=True).all(dim=-2, keepdim=True)
+    return torch.where(unchanged, M, corrected)
+
+
 def _se3_exp_parts(xi: torch.Tensor, screw: bool):
     rho, omega = xi[..., :3], xi[..., 3:]
     A, B, C = _exp_coeffs(omega)
@@ -421,6 +444,12 @@ def se3_exp(xi: torch.Tensor) -> torch.Tensor:
 class SO3(Manifold):
     """Rotations, stored as ``(3, 3)`` matrices, with 3 degrees of freedom.
 
+    ``plus`` composes the rotation with ``so3_exp(delta)`` and then applies one Newton-Schulz step of the polar
+    decomposition, ``R <- 1.5 R - 0.5 R R^T R``, so that rounding errors do not accumulate over the updates: the result
+    stays orthogonal to working precision however many times ``plus`` is called, in float32 as in float64. The step
+    does not change the derivative of ``plus`` at ``delta = 0``. It only corrects rounding errors: give a starting point
+    that is a rotation to working precision.
+
     Args:
         side (str, optional): ``"right"`` gives ``plus(R, w) = R @ so3_exp(w)``, a rotation
             in the body frame. ``"left"`` gives ``so3_exp(w) @ R``, a rotation in the world
@@ -440,7 +469,7 @@ class SO3(Manifold):
 
     def plus(self, x, delta):
         R, dR = x.reshape(3, 3), so3_exp(delta.reshape(3))
-        return (R @ dR if self.side == "right" else dR @ R).reshape(x.shape)
+        return _orthonormalise(R @ dR if self.side == "right" else dR @ R, R).reshape(x.shape)
 
     def minus(self, y, x):
         Rx, Ry = x.reshape(3, 3), y.reshape(3, 3)
@@ -455,7 +484,8 @@ class SE3(Manifold):
 
     The tangent vector is ``delta = (rho, omega)``: translation first, then a rotation
     vector, as in Sophus and PyPose. It builds an increment
-    ``D = [[so3_exp(omega), u], [0, 1]]``.
+    ``D = [[so3_exp(omega), u], [0, 1]]``. As in :class:`piazzi.SO3`, the rotation block of the result is
+    re-orthonormalised by one Newton-Schulz step, so that rounding errors do not accumulate over the updates.
 
     Args:
         side (str, optional): ``"right"`` composes ``T @ D``: the increment is expressed in
@@ -511,6 +541,7 @@ class SE3(Manifold):
             R_new, t_new = R @ dR, R @ dt + t
         else:
             R_new, t_new = dR @ R, dR @ t + dt
+        R_new = _orthonormalise(R_new, R)
         return torch.cat([torch.cat([R_new, t_new[:, None]], 1), T[3:]], 0).reshape(x.shape)
 
     def minus(self, y, x):

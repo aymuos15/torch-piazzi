@@ -114,6 +114,65 @@ def test_so3_plus(side):
     torch.testing.assert_close(piazzi.SO3(side=side).plus(R, w), expected)
 
 
+@pytest.mark.parametrize(
+    "manifold",
+    [piazzi.SO3(), piazzi.SO3(side="left"), piazzi.SE3(), piazzi.SE3(side="left"), piazzi.SE3(retraction="exp")],
+    ids=["SO3", "SO3-left", "SE3", "SE3-left", "SE3-exp"],
+)
+def test_plus_stays_orthogonal_in_float32(manifold):
+    # Issue #124: composing by R @ dR alone let rounding errors accumulate like a random walk, to about 1e-5 off
+    # orthogonal after 10,000 float32 updates. With the Newton-Schulz step it stays at the level of one update.
+    g = torch.Generator().manual_seed(0)
+    x = torch.eye(manifold.ambient_shape[0], dtype=torch.float32)
+    eye = torch.eye(3, dtype=torch.float32)
+    worst = 0.0
+    for _ in range(10_000):
+        x = manifold.plus(x, 0.1 * torch.randn(manifold.tangent_size(x), generator=g))
+        R = x[:3, :3]
+        worst = max(worst, (R.T @ R - eye).abs().max().item())
+    assert worst < 5 * torch.finfo(torch.float32).eps
+    assert torch.linalg.det(x[:3, :3]).item() == pytest.approx(1.0, abs=1e-6)
+    if manifold.ambient_shape[0] == 4:
+        assert x[3].tolist() == [0.0, 0.0, 0.0, 1.0]
+
+
+@pytest.mark.parametrize("side", ["right", "left"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_reorthonormalisation_keeps_jacobian_at_zero(side, dtype):
+    # The Newton-Schulz step acts on the composed matrix: at delta = 0 its derivative is the identity on the tangent
+    # space, so jacfwd through plus still gives R @ hat(e_i) (right) or hat(e_i) @ R (left).
+    R = piazzi.so3_exp(torch.tensor([0.3, -1.2, 2.0], dtype=dtype))
+    with quiet_jvp_warnings():
+        J = torch.func.jacfwd(piazzi.SO3(side=side).plus, argnums=1)(R, torch.zeros(3, dtype=dtype))
+    K = piazzi.so3_hat(torch.eye(3, dtype=dtype))
+    expected = (R @ K if side == "right" else K @ R).permute(1, 2, 0)
+    tol = 10 * torch.finfo(dtype).eps
+    torch.testing.assert_close(J, expected, atol=tol, rtol=0)
+
+
+@pytest.mark.parametrize("manifold", [piazzi.SO3(), piazzi.SE3(side="left")], ids=["SO3", "SE3-left"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_a_step_below_the_resolution_leaves_x_exactly_unchanged(manifold, dtype):
+    # The solvers detect a step that does not move x with torch.equal(plus(x, d), x). The Newton-Schulz step changes a
+    # rotation by a few ulps, so it must be skipped when the composition left the rotation unchanged.
+    x = random_pose(3).to(dtype)
+    if manifold.ambient_shape == (3, 3):
+        x = x[:3, :3]
+    for size in (0.0, 1e-3 * torch.finfo(dtype).eps):
+        d = torch.full((manifold.tangent_size(x),), size, dtype=dtype)
+        assert manifold.plus(x, d).equal(x)
+
+
+def test_reorthonormalisation_in_vmap():
+    # ResidualBlocks calls plus inside vmap(jacfwd); the step must batch.
+    Rs = piazzi.so3_exp(torch.randn(5, 3, dtype=D, generator=torch.Generator().manual_seed(2)))
+    zero = torch.zeros(5, 3, dtype=D)
+    with quiet_jvp_warnings():
+        J = torch.vmap(torch.func.jacfwd(piazzi.SO3().plus, argnums=1))(Rs, zero)
+    K = piazzi.so3_hat(torch.eye(3, dtype=D))
+    torch.testing.assert_close(J, (Rs[:, None] @ K).permute(0, 2, 3, 1))
+
+
 def test_invalid_options():
     with pytest.raises(ValueError, match="side"):
         piazzi.SE3(side="middle")

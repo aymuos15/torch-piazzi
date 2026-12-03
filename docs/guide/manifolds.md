@@ -10,6 +10,8 @@ Pass `manifold=` to {func}`~piazzi.least_squares`, {func}`~piazzi.gauss_newton`,
 | {class}`~piazzi.SE3` | 4 x 4 rigid transform | 6, `(rho, omega)` | `retraction="exp"` uses the true SE(3) exponential (a screw motion). `pivot` sets the point that rotations turn about. |
 | {class}`~piazzi.Product` | flat vector | sum | Use `M.join(...)` to build `x0` and `M.split(x)` to unpack it, for example a pose plus camera intrinsics. |
 
+After composing, {class}`~piazzi.SO3` and {class}`~piazzi.SE3` re-orthonormalise the rotation with one Newton-Schulz step of the polar decomposition, `R <- 1.5 R - 0.5 R R^T R`. Without it, the rounding errors of the matrix products accumulate: after 10,000 float32 updates a rotation was about 1e-5 off orthogonal, enough for slightly non-rigid cameras to fit bundle-adjustment data better than any rigid ones. With it, the error stays at the level of a single update (about 1e-7 in float32). The step squares the distance to SO(3) and leaves the derivative of `plus` at `delta = 0` unchanged, at the cost of two 3 x 3 products. It corrects rounding, not arbitrary matrices: start from a rotation that is orthogonal to working precision.
+
 The manifolds also provide `minus(y, x)`, which inverts `plus`. The solvers don't use it, but it measures errors between points. {func}`~piazzi.so3_exp`, {func}`~piazzi.so3_log`, {func}`~piazzi.se3_exp`, {func}`~piazzi.se3_log` and {func}`~piazzi.so3_hat` work on batches, with finite derivatives in forward and reverse mode, including at the identity and near a half-turn.
 
 ## Rigid registration
