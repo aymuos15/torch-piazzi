@@ -247,7 +247,7 @@ def test_fixed_chart_projects_x0_onto_the_manifold(backend):
         pytest.skip("pytorch-minimize is not installed")
     if backend.startswith("scipy"):
         pytest.importorskip("scipy.optimize")
-    import piazzi.scipy as pzs
+        import piazzi.scipy as pzs  # only here: the minimal CI job has no SciPy
 
     manifold = piazzi.SO3()
     noise = 1e-4 * torch.randn(3, 3, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
