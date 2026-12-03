@@ -43,6 +43,7 @@ class IterationInfo:
             monotone. Every other solver and wrapper just reports ``fun`` here (the native
             solvers are monotone, up to ``hz_epsilon`` for Hager-Zhang; SciPy's methods are not
             all, so track the minimum in the callback to be sure). It is ``fun`` unless set.
+        n_linear_iter (int): iterations reported by built-in iterative linear solves so far.
     """
 
     iteration: int
@@ -55,6 +56,7 @@ class IterationInfo:
     n_fun: int = 0
     n_system: int = 0
     best_fun: torch.Tensor | None = None
+    n_linear_iter: int = 0
 
     def __post_init__(self):
         if self.best_fun is None:
@@ -129,6 +131,9 @@ class OptimizeResult:
         raw (Any): the backend's own result object for third-party wrappers
             (:mod:`piazzi.scipy`), or the optimiser for :class:`torch.optim.Optimizer`
             methods; ``None`` for the native solvers.
+        n_linear_iter (int): iterations reported by built-in CG, iterative Schur and LSMR,
+            including work on rejected trials, distance checks and CG breakdowns (counted by
+            the operator products made). Direct solves and custom solvers do not add to this count.
     """
 
     x: torch.Tensor
@@ -141,6 +146,7 @@ class OptimizeResult:
     converged: bool = False
     message: str = ""
     raw: Any = None
+    n_linear_iter: int = 0
 
     def evaluation_cost(self, *, fun: float = 1.0, fun_grad: float = 2.0, system: float | None = None) -> float:
         """Weighted count of the run's evaluations, in units of one value-only evaluation.

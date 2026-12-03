@@ -361,7 +361,10 @@ def trf(
         if not bool(((x >= lb) & (x <= ub)).all()):
             raise ValueError("x0 is infeasible: it lies outside the bounds")
         x = _make_strictly_feasible(x, lb, ub, rstep=max(1e-10, 8 * torch.finfo(x.dtype).eps))
-    counts = {"sys": 0, "f": 0}
+    counts = {"sys": 0, "f": 0, "linear": 0}
+
+    def count_linear(iterations):
+        counts["linear"] += iterations
 
     def eval_sys(xv):
         with torch.no_grad():
@@ -403,7 +406,7 @@ def trf(
         return pred <= noise(f_val) and math.isfinite(f_new) and f_new <= f_val + noise(f_val)
 
     def solve(mc, ridge):
-        return mc._solve(ridge, linear_solver)
+        return mc._solve(ridge, linear_solver, report_iterations=count_linear)
 
     def result(n_iter, converged, message):
         return OptimizeResult(
@@ -412,6 +415,7 @@ def trf(
             aux=aux,
             n_iter=n_iter,
             n_system=counts["sys"],
+            n_linear_iter=counts["linear"],
             n_fun=counts["f"],
             converged=converged,
             message=message,
@@ -420,7 +424,17 @@ def trf(
     def notify(it, f_start, accepted):
         if callback is None:
             return False
-        info = IterationInfo(it, x.reshape(shape), f, f_start, aux, accepted, n_fun=counts["f"], n_system=counts["sys"])
+        info = IterationInfo(
+            it,
+            x.reshape(shape),
+            f,
+            f_start,
+            aux,
+            accepted,
+            n_fun=counts["f"],
+            n_system=counts["sys"],
+            n_linear_iter=counts["linear"],
+        )
         return bool(callback(info))
 
     lb_h, ub_h = host(lb), host(ub)
