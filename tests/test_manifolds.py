@@ -114,6 +114,140 @@ def test_so3_plus(side):
     torch.testing.assert_close(piazzi.SO3(side=side).plus(R, w), expected)
 
 
+@pytest.mark.parametrize(
+    "manifold",
+    [piazzi.SO3(), piazzi.SO3(side="left"), piazzi.SE3(), piazzi.SE3(side="left"), piazzi.SE3(retraction="exp")],
+    ids=["SO3", "SO3-left", "SE3", "SE3-left", "SE3-exp"],
+)
+def test_plus_stays_orthogonal_in_float32(manifold):
+    # Issue #124: composing by R @ dR alone let rounding errors accumulate like a random walk, to about 1e-5 off
+    # orthogonal after 10,000 float32 updates. With the Newton-Schulz step it stays at the level of one update.
+    g = torch.Generator().manual_seed(0)
+    x = torch.eye(manifold.ambient_shape[0], dtype=torch.float32)
+    eye = torch.eye(3, dtype=torch.float32)
+    worst = 0.0
+    for _ in range(10_000):
+        x = manifold.plus(x, 0.1 * torch.randn(manifold.tangent_size(x), generator=g))
+        R = x[:3, :3]
+        worst = max(worst, (R.T @ R - eye).abs().max().item())
+    assert worst < 5 * torch.finfo(torch.float32).eps
+    assert torch.linalg.det(x[:3, :3]).item() == pytest.approx(1.0, abs=1e-6)
+    if manifold.ambient_shape[0] == 4:
+        assert x[3].tolist() == [0.0, 0.0, 0.0, 1.0]
+
+
+@pytest.mark.parametrize("side", ["right", "left"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_reorthonormalisation_keeps_jacobian_at_zero(side, dtype):
+    # The Newton-Schulz step acts on the composed matrix: at delta = 0 its derivative is the identity on the tangent
+    # space, so jacfwd through plus still gives R @ hat(e_i) (right) or hat(e_i) @ R (left).
+    R = piazzi.so3_exp(torch.tensor([0.3, -1.2, 2.0], dtype=dtype))
+    with quiet_jvp_warnings():
+        J = torch.func.jacfwd(piazzi.SO3(side=side).plus, argnums=1)(R, torch.zeros(3, dtype=dtype))
+    K = piazzi.so3_hat(torch.eye(3, dtype=dtype))
+    expected = (R @ K if side == "right" else K @ R).permute(1, 2, 0)
+    tol = 10 * torch.finfo(dtype).eps
+    torch.testing.assert_close(J, expected, atol=tol, rtol=0)
+
+
+@pytest.mark.parametrize("manifold", [piazzi.SO3(), piazzi.SE3(side="left")], ids=["SO3", "SE3-left"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_a_step_below_the_resolution_leaves_x_exactly_unchanged(manifold, dtype):
+    # The solvers detect a step that does not move x with torch.equal(plus(x, d), x). The Newton-Schulz step changes a
+    # rotation by a few ulps, so it must be skipped when the composition left the rotation unchanged.
+    x = random_pose(3).to(dtype)
+    if manifold.ambient_shape == (3, 3):
+        x = x[:3, :3]
+    for size in (0.0, 1e-3 * torch.finfo(dtype).eps):
+        d = torch.zeros(manifold.tangent_size(x), dtype=dtype)
+        d[-3:] = size  # the rotation only: a translation step, however small, may legitimately move a small t
+        assert manifold.plus(x, d).equal(x)
+
+
+def nearly_rotation(seed, size, dtype=D):
+    """A rotation times I + E, with E symmetric of entries about ``size``, and the rotation itself."""
+    g = torch.Generator().manual_seed(seed)
+    R = piazzi.so3_exp(torch.randn(3, generator=g, dtype=D))
+    E = torch.randn(3, 3, generator=g, dtype=D)
+    return (R @ (torch.eye(3, dtype=D) + size * (E + E.T) / 2)).to(dtype), R.to(dtype)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("size", [1e-5, 1e-2, 0.5])
+def test_so3_project_gives_the_polar_factor(dtype, size):
+    A, _ = nearly_rotation(0, size, dtype)
+    Q = piazzi.SO3().project(A)
+    U, _, Vh = torch.linalg.svd(A.double())
+    eps = torch.finfo(dtype).eps
+    torch.testing.assert_close(Q.double(), U @ Vh, atol=20 * eps, rtol=0)
+    assert (Q.T @ Q - torch.eye(3, dtype=dtype)).abs().max().item() <= 8 * eps
+    assert Q.shape == A.shape and Q.dtype == dtype
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_project_leaves_a_rotation_unchanged(dtype):
+    R = piazzi.so3_exp(torch.tensor([0.3, -1.2, 2.0], dtype=dtype))
+    assert piazzi.SO3().project(R).equal(R)
+    T = random_pose(4).to(dtype)
+    assert piazzi.SE3().project(T).equal(T)
+    assert piazzi.SE3().project(T.reshape(-1)).equal(T.reshape(-1))
+    M = piazzi.Product(piazzi.SE3(), piazzi.Euclidean(2))
+    x = M.join(T, torch.tensor([1e-30, -7.0], dtype=dtype))
+    assert M.project(x).equal(x)
+
+
+def test_project_batches_and_fixes_the_last_row():
+    A = torch.stack([nearly_rotation(s, 1e-3)[0] for s in range(4)])
+    Q = piazzi.SO3().project(A)
+    for a, q in zip(A, Q, strict=True):
+        assert q.equal(piazzi.SO3().project(a))
+    T = torch.eye(4, dtype=D)
+    T[:3, :3], T[:3, 3], T[3] = A[0], torch.tensor([1.0, 2.0, 3.0], dtype=D), torch.tensor([1e-9, 0, 0, 1], dtype=D)
+    P = piazzi.SE3().project(T)
+    assert P[:3, :3].equal(Q[0]) and P[:3, 3].equal(T[:3, 3]) and P[3].tolist() == [0.0, 0.0, 0.0, 1.0]
+
+
+def test_project_rejects_a_reflection():
+    with pytest.raises(ValueError, match="determinant"):
+        piazzi.SO3().project(-torch.eye(3, dtype=D))
+    with pytest.raises(ValueError, match="not finite"):
+        piazzi.SO3().project(torch.full((3, 3), math.nan, dtype=D))
+
+
+@pytest.mark.parametrize("method", ["lm", "gn", "dogleg", "lbfgs"])  # hzcg stalls here even from a rotation
+def test_a_slightly_non_orthogonal_x0_is_projected(method):
+    # Review of #126: a float32 rotation refined in float64 is orthogonal only to about 1e-7. Here it fits the data
+    # exactly (they come from A = R (I + E)), so without projecting x0 every solver reported converged=True at x0,
+    # "gradient is zero", although x0 is not a rotation; and a trial plus(x0, t d) jumps onto SO(3) by an amount that
+    # does not shrink with t. The solvers now start from the nearest rotation and reach the constrained optimum.
+    A, _ = nearly_rotation(5, 1e-7)
+    P = torch.randn(30, 3, dtype=D, generator=torch.Generator().manual_seed(6))
+    Q = P @ A.T
+
+    def residual(R):
+        return (P @ R.T - Q).reshape(-1)
+
+    M = piazzi.SO3()
+    if method in ("lm", "gn", "dogleg"):
+        res = piazzi.least_squares(residual, A, method=method, manifold=M)
+    else:
+        res = piazzi.minimize(lambda R: 0.5 * residual(R).square().sum(), A, method=method, manifold=M)
+    assert res.converged, res.message
+    assert (res.x.T @ res.x - torch.eye(3, dtype=D)).abs().max().item() < 1e-14
+    U, _, Vh = torch.linalg.svd(Q.T @ P)  # Procrustes: the optimal rotation is the polar factor of Q^T P
+    torch.testing.assert_close(res.x, U @ Vh, atol=1e-10, rtol=0)
+
+
+def test_reorthonormalisation_in_vmap():
+    # ResidualBlocks calls plus inside vmap(jacfwd); the step must batch.
+    Rs = piazzi.so3_exp(torch.randn(5, 3, dtype=D, generator=torch.Generator().manual_seed(2)))
+    zero = torch.zeros(5, 3, dtype=D)
+    with quiet_jvp_warnings():
+        J = torch.vmap(torch.func.jacfwd(piazzi.SO3().plus, argnums=1))(Rs, zero)
+    K = piazzi.so3_hat(torch.eye(3, dtype=D))
+    torch.testing.assert_close(J, (Rs[:, None] @ K).permute(0, 2, 3, 1))
+
+
 def test_invalid_options():
     with pytest.raises(ValueError, match="side"):
         piazzi.SE3(side="middle")

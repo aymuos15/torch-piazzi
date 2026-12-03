@@ -1,3 +1,8 @@
+import concurrent.futures
+import multiprocessing
+import os
+import warnings
+
 import pytest
 import torch
 from problems import fun_rosenbrock, rosen
@@ -253,7 +258,16 @@ def test_lbfgs_float32_converges_at_the_minimiser(start):
     assert torch.allclose(res.x.double(), ref.x, atol=3 * torch.finfo(torch.float32).eps ** 0.5)
 
 
-def registration(seed, dtype):
+# The same residual (P R^T + t), computed in other orders: each rounds differently.
+TRANSFORMS = {
+    "matmul": lambda P, R, t: P @ R.T + t,
+    "einsum": lambda P, R, t: torch.einsum("ij,nj->ni", R, P) + t,
+    "transposed": lambda P, R, t: (R @ P.T).T + t,
+    "elementwise": lambda P, R, t: (P[:, None, :] * R[None]).sum(-1) + t,
+}
+
+
+def registration(seed, dtype, transform="matmul"):
     """Points ~100 from the origin; data perturbed by +-1e-5 (about an ulp) to mimic how float32
     rounding differs across platforms. The residual is zero up to that rounding."""
     g = torch.Generator().manual_seed(0)
@@ -262,7 +276,8 @@ def registration(seed, dtype):
     P = P.float() + 1e-5 * torch.randint(-1, 2, P.shape, generator=torch.Generator().manual_seed(seed))
     Q = (P.double() @ T_true[:3, :3].T + T_true[:3, 3]).float()
     P, Q = P.to(dtype), Q.to(dtype)
-    return (lambda T: (P @ T[:3, :3].T + T[:3, 3] - Q).reshape(-1)), piazzi.SE3(pivot=P.mean(0)), T_true
+    apply = TRANSFORMS[transform]
+    return (lambda T: (apply(P, T[:3, :3], T[:3, 3]) - Q).reshape(-1)), piazzi.SE3(pivot=P.mean(0)), T_true
 
 
 # Seeds 0-7, plus those where L-BFGS once ended on a steepest-descent failure after a
@@ -283,6 +298,159 @@ def test_float32_registration_converges_near_a_zero_residual(solver, seed):
         res = piazzi.least_squares(residuals, T0, manifold=manifold, method=solver, max_step=1e3)
     assert res.converged, res.message
     torch.testing.assert_close(res.x.double(), T_true, atol=1e-3, rtol=1e-3)
+
+
+# Each ended "line search failed twice in a row" at the minimiser on macOS arm64 (#131). In the first
+# three, the last failed search from the memory left the loss unchanged, with a full step of about
+# 100 ulps, more than the resolution of x (test_lbfgs_failed_search_at_a_flat_loss_converges checks
+# this deterministically). In the last, a backtracked step at the noise floor added a curvature pair
+# made of rounding noise (s.y at 3 % of what the rejected trial implied), and the next step from the
+# memory was 3,500 ulps long. Whether a seed fails depends on the platform's rounding: the rate (21 of
+# 8,000 runs over four orders, two sums and 1,000 seeds before the fix) is what reproduces, and
+# test_float32_registration_sweep_converges checks it on any platform.
+@pytest.mark.parametrize(
+    ("transform", "seed"), [("einsum", 165), ("transposed", 169), ("elementwise", 13), ("einsum", 827)]
+)
+def test_float32_registration_converges_near_a_zero_residual_in_any_order(transform, seed):
+    res, T_true = lbfgs_registration(seed, transform)
+    assert res.converged, res.message
+    torch.testing.assert_close(res.x.double(), T_true, atol=1e-3, rtol=1e-3)
+
+
+def lbfgs_registration(seed, transform):
+    residuals, manifold, T_true = registration(seed, torch.float32, transform)
+    options = {"max_iter": 2000, "step_tol": 1e-6}
+    res = piazzi.minimize(lambda T: 0.5 * residuals(T).square().sum(), torch.eye(4), manifold=manifold, options=options)
+    return res, T_true
+
+
+def sweep_failure(case):
+    """``None`` if the run converged at the minimiser, else what went wrong."""
+    transform, seed = case
+    torch.set_num_threads(1)  # one run per process: the pool is the parallelism
+    with warnings.catch_warnings():  # pytest's filterwarnings = ["error"] does not reach the workers
+        warnings.simplefilter("error")
+        res, T_true = lbfgs_registration(seed, transform)
+    error = (res.x.double() - T_true).abs().max().item()
+    return None if res.converged and error <= 1e-3 else (transform, seed, res.message, f"{error:.1e}")
+
+
+@pytest.mark.slow
+def test_float32_registration_sweep_converges():
+    """The rate behind #131, on any platform: 1,000 seeds for each order of computing the residual
+    (about 9 minutes of CPU, spread over at most 8 processes, each of which loads torch). Before the
+    fix, 12 of these 4,000 runs ended "line search failed" at the minimiser on macOS arm64 (at least
+    one per order), and 1 after the first half of it (the failed-search verdict, without skipping
+    noise-made curvature pairs). A converged run must also be at the minimiser."""
+    cases = [(transform, seed) for transform in TRANSFORMS for seed in range(1000)]
+    context = multiprocessing.get_context("spawn")  # fork is unsafe once torch has started its threads
+    workers = min(os.cpu_count() or 1, 8)
+    with concurrent.futures.ProcessPoolExecutor(workers, mp_context=context) as pool:
+        failures = [f for f in pool.map(sweep_failure, cases, chunksize=50) if f is not None]
+    assert not failures, failures
+
+
+class _Floored(torch.autograd.Function):
+    """``max(q, floor)``, with the gradient of ``q`` everywhere: where the loss is flat, the
+    gradient is small but not zero, as at a noise floor near a zero residual."""
+
+    @staticmethod
+    def forward(ctx, q, floor):
+        return torch.maximum(q, floor)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad, None
+
+
+def test_lbfgs_failed_search_at_a_flat_loss_converges():
+    """Once the loss is flat (exactly 1e-9 within about 250 ulps of the minimiser), every trial of
+    the search from the memory leaves it unchanged and fails Armijo by less than an ulp of the loss.
+    The full step (the distance to the minimiser) is within NEAR_ULPS, the last trial below step_tol:
+    had the trial passed, the step would have counted as converged, so the failure must too (#131)."""
+    a, m = torch.tensor([1.0, 100.0]), torch.tensor([1.0, 2.0])
+    floor = torch.tensor(1e-9)
+
+    def fun(x):
+        return _Floored.apply(0.5 * (a * (x - m) ** 2).sum(), floor)
+
+    res = piazzi.lbfgs(fun, torch.zeros(2), max_iter=500, step_tol=1e-6)
+    assert res.converged and res.message == "step below step_tol", res.message
+    assert res.fun.item() == floor.item()
+    torch.testing.assert_close(res.x, m, atol=1e-4, rtol=0)
+
+
+def test_lbfgs_failed_search_needs_a_finite_full_step():
+    """As above, with the loss NaN within 1e-6 of the minimiser, where the full step of the failed
+    search lands: a non-finite trial estimates no distance, so the failure is no convergence (review
+    of #132; Gauss-Newton has the same rule, test_resolution_rule_needs_a_finite_trial_value)."""
+    a, m = torch.tensor([1.0, 100.0]), torch.tensor([1.0, 2.0])
+    floor = torch.tensor(1e-9)
+
+    def fun(x):
+        loss = _Floored.apply(0.5 * (a * (x - m) ** 2).sum(), floor)
+        return torch.where((x[0] - m[0]).abs() < 1e-6, torch.nan, loss)
+
+    res = piazzi.lbfgs(fun, torch.zeros(2), max_iter=500, step_tol=1e-6)
+    assert not res.converged and res.message == "line search failed twice in a row", res.message
+
+
+def _hash_noise(x):
+    """Pseudo-random values in [-1, 1) from the bits of ``x`` (float32): integer arithmetic only, so
+    that they are the same on every platform, unlike real rounding noise."""
+    h = (x.detach().view(torch.int32).to(torch.int64) * 2654435761 + 40503) % 4294967296
+    h = (h ^ (h >> 15)) * 2246822519 % 4294967296
+    return (h.to(torch.float64) / 2147483648.0 - 1.0).to(x.dtype)
+
+
+def noisy_floored_quadratic(a, m, floor, amplitude):
+    """``max(q, floor)`` for ``q = 0.5 * sum(a (x - m)^2)`` (summed in a fixed order), whose gradient
+    has deterministic noise of size ``amplitude`` added: a noise floor that does not depend on how the
+    platform rounds."""
+
+    class Noisy(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            ctx.save_for_backward(x)
+            terms, q = 0.5 * a * (x - m) ** 2, torch.zeros((), dtype=x.dtype)
+            for term in terms:
+                q = q + term
+            return torch.maximum(q, floor)
+
+        @staticmethod
+        def backward(ctx, grad):
+            (x,) = ctx.saved_tensors
+            return grad * (a * (x - m) + amplitude * _hash_noise(x))
+
+    return Noisy.apply
+
+
+@pytest.mark.parametrize(("n", "amplitude"), [(3, 3e-4), (6, 1e-4)])
+def test_lbfgs_skips_curvature_pairs_made_of_noise(n, amplitude):
+    """At the noise floor, a backtracked step can keep a curvature pair whose gradient change is
+    noise; it inflated the inverse Hessian, the next step from the memory was far too long and failed,
+    and the run ended "line search failed twice in a row" at the minimiser (#131). Such a pair is far
+    below the curvature that the rejected first trial implies, and is now skipped."""
+    g = torch.Generator().manual_seed(9)
+    a, m = 1 + 99 * torch.rand(n, generator=g), 1 + torch.rand(n, generator=g)
+    fun = noisy_floored_quadratic(a, m, torch.tensor(1e-10), amplitude)
+    res = piazzi.lbfgs(fun, torch.zeros(n), max_iter=500, step_tol=1e-6)
+    assert res.converged, res.message
+    torch.testing.assert_close(res.x, m, atol=1e-5, rtol=0)
+
+
+def test_lbfgs_keeps_curvature_pairs_after_a_non_finite_trial():
+    """A full step that lands beyond a log barrier (NaN) bounds no curvature: the pair of the step it
+    is cut back to must be kept, or the memory goes stale and the run slows down (review of #132: 245
+    evaluations instead of 170 here)."""
+    n = 20
+    g = torch.Generator().manual_seed(n)
+    w = 100 * (1 + torch.rand(n, generator=g, dtype=torch.float64))
+    x0 = -3 * torch.rand(n, generator=g, dtype=torch.float64)
+    res = piazzi.lbfgs(lambda x: -(w * x).sum() - torch.log(1 - x).sum(), x0, max_iter=500)
+    assert res.converged, res.message
+    torch.testing.assert_close(res.x, 1 - 1 / w, atol=1e-5, rtol=0)
+    assert res.n_fun_grad + res.n_fun <= 200, (res.n_fun_grad, res.n_fun)
 
 
 def pinned_quadratic(x0, minimum, penalty):

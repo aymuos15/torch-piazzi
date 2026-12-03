@@ -317,7 +317,7 @@ def gauss_newton(
     # Only a solver that works on J (QR) needs the Jacobian of a least-squares system; for the others, H is
     # formed at once and J is let go, so that a large Jacobian does not outlive the assembly of H.
     needs_jacobian = "J" in getattr(linear_solver, "requires", ())
-    x, shape = check_x0(x0)
+    x, shape = check_x0(x0, manifold)
     counts = {"sys": 0, "f": 0, "linear": 0}
 
     def count_linear(iterations):

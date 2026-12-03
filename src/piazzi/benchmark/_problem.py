@@ -52,7 +52,9 @@ class BenchmarkProblem:
             ``system`` and the ``value`` function that :func:`piazzi.least_squares_system` takes, or ``None``.
         metadata (dict): What else the family says about the problem: the NIST difficulty ``"level"`` and data
             ``"x"`` and ``"y"``, the sizes of a bundle adjustment, and so on. ``"parameters"`` holds the parameters
-            of a problem that has some (the same name stands for every ``n`` of ``"scipy.rosen"``).
+            of a problem that has some (the same name stands for every ``n`` of ``"scipy.rosen"``). A bundle
+            adjustment, which has no certified minimum (``optimal_cost`` is ``None``), has the lowest cost known in
+            ``"best_known_cost"``, or ``None`` until one is computed.
         reference (str): Where the problem, its bounds and its optimum come from.
     """
 
