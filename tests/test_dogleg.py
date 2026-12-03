@@ -182,8 +182,9 @@ def test_ridge_is_relative_to_each_diagonal_entry(dogleg_type, dtype):
     problem = pytest.importorskip("piazzi.benchmark").get_problem("mgh.pb3", dtype=torch.float64)
 
     def residuals(x):
-        # The problem's residuals in the dtype of x. Vector operations and tensor constants: under jacfwd, PyTorch
-        # 2.15 promotes a 0-d float32 tensor combined with a Python float to float64.
+        # The problem's residuals in the dtype of x, with vector operations and tensor constants: under jacfwd, a 0-d
+        # float32 tensor combined with a Python scalar gets a float64 tangent (pytorch/pytorch#207479, see the
+        # workarounds in docs/contributing.md).
         terms = torch.stack([x[0] * x[1], torch.exp(-x).sum()])
         return terms * x.new_tensor([1e4, 1.0]) - x.new_tensor([1.0, 1.0001])
 
