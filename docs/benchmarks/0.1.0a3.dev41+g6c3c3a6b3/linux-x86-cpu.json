@@ -1,0 +1,2045 @@
+{
+  "schema_version": 1,
+  "run": {
+    "runner": "linux-x86-cpu",
+    "date": "2026-12-03T06:20:05.418452+00:00",
+    "piazzi": {
+      "version": "0.1.0a3.dev41+g6c3c3a6b3",
+      "commit": "6c3c3a6b339c94469c07b99e3ae45102b1a51d34",
+      "dirty": false
+    },
+    "software": {
+      "python": "3.12.13",
+      "torch": "2.15.0+cpu",
+      "scipy": "1.18.1",
+      "pypose": "0.9.5",
+      "torchmin": "0.1.0",
+      "torchsparsegradutils": "0.2.7"
+    },
+    "system": {
+      "cpu": "Intel(R) Core(TM) i7-6800K CPU @ 3.40GHz",
+      "cores": 12,
+      "os": "Linux-6.8.0-151-generic-x86_64-with-glibc2.39",
+      "ram_bytes": 33568813056,
+      "torch_threads": 1,
+      "torch_interop_threads": 6
+    },
+    "device": "cpu",
+    "dtype": "float64",
+    "solve_device": "cpu",
+    "solve_dtype": "float64",
+    "smoke": false,
+    "nist_settings": false,
+    "mgh_settings": true
+  },
+  "problems": [
+    {
+      "name": "scipy.rosen",
+      "parameters": {
+        "n": 2
+      },
+      "nvar": 2,
+      "m": null,
+      "ncon": 0,
+      "has_bounds": false,
+      "objtype": "least_squares",
+      "optimal_cost": 0.0
+    },
+    {
+      "name": "mgh.pb12",
+      "parameters": {
+        "m": 3,
+        "bounded": false
+      },
+      "nvar": 3,
+      "m": 3,
+      "ncon": 0,
+      "has_bounds": false,
+      "objtype": "least_squares",
+      "optimal_cost": 0.0
+    },
+    {
+      "name": "mgh.pb16",
+      "parameters": {
+        "m": 20,
+        "bounded": false
+      },
+      "nvar": 4,
+      "m": 20,
+      "ncon": 0,
+      "has_bounds": false,
+      "objtype": "least_squares",
+      "optimal_cost": 42911.1
+    },
+    {
+      "name": "mgh.pb24",
+      "parameters": {
+        "n": 4
+      },
+      "nvar": 4,
+      "m": null,
+      "ncon": 0,
+      "has_bounds": false,
+      "objtype": "least_squares",
+      "optimal_cost": 4.688145e-06
+    },
+    {
+      "name": "mgh.pb33",
+      "parameters": {
+        "n": 5,
+        "m": 10
+      },
+      "nvar": 5,
+      "m": 10,
+      "ncon": 0,
+      "has_bounds": false,
+      "objtype": "least_squares",
+      "optimal_cost": 1.0714285714285714
+    }
+  ],
+  "runs": [
+    {
+      "problem": "scipy.rosen",
+      "solver": "trf",
+      "start": 0,
+      "settings": {
+        "method": "trf",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 0.0,
+      "dual_feas": null,
+      "elapsed_time": 2.870439794001868,
+      "digits": 300.0,
+      "solved": true,
+      "converged": true,
+      "iter": 25,
+      "n_fun_grad": 0,
+      "n_fun": 14,
+      "n_system": 24,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 2
+      },
+      "nvar": 2,
+      "ncon": 0
+    },
+    {
+      "problem": "scipy.rosen",
+      "solver": "lm",
+      "start": 0,
+      "settings": {
+        "method": "lm",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 8.312494579082169e-18,
+      "dual_feas": null,
+      "elapsed_time": 0.03979884799628053,
+      "digits": 16.779238629245967,
+      "solved": true,
+      "converged": true,
+      "iter": 16,
+      "n_fun_grad": 0,
+      "n_fun": 2,
+      "n_system": 17,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 2
+      },
+      "nvar": 2,
+      "ncon": 0
+    },
+    {
+      "problem": "scipy.rosen",
+      "solver": "gn",
+      "start": 0,
+      "settings": {
+        "method": "gn",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 4.40301394351693e-21,
+      "dual_feas": null,
+      "elapsed_time": 0.04786871000396786,
+      "digits": 20.055219943545385,
+      "solved": true,
+      "converged": true,
+      "iter": 12,
+      "n_fun_grad": 0,
+      "n_fun": 14,
+      "n_system": 21,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 2
+      },
+      "nvar": 2,
+      "ncon": 0
+    },
+    {
+      "problem": "scipy.rosen",
+      "solver": "dogleg",
+      "start": 0,
+      "settings": {
+        "method": "dogleg",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 3.2225214497311214e-27,
+      "dual_feas": null,
+      "elapsed_time": 0.04452553099690704,
+      "digits": 26.190774187552204,
+      "solved": true,
+      "converged": true,
+      "iter": 22,
+      "n_fun_grad": 0,
+      "n_fun": 16,
+      "n_system": 17,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 2
+      },
+      "nvar": 2,
+      "ncon": 0
+    },
+    {
+      "problem": "scipy.rosen",
+      "solver": "lbfgs",
+      "start": 0,
+      "settings": {
+        "method": "lbfgs",
+        "backend": "native",
+        "budget": 5000,
+        "line_search": "strong_wolfe"
+      },
+      "objective": 3.407957604247987e-17,
+      "dual_feas": null,
+      "elapsed_time": 0.0441813179932069,
+      "digits": 16.166475820927882,
+      "solved": true,
+      "converged": true,
+      "iter": 36,
+      "n_fun_grad": 45,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 2
+      },
+      "nvar": 2,
+      "ncon": 0
+    },
+    {
+      "problem": "scipy.rosen",
+      "solver": "bfgs",
+      "start": 0,
+      "settings": {
+        "method": "bfgs",
+        "backend": "native",
+        "budget": 5000
+      },
+      "objective": 2.7449347137596735e-17,
+      "dual_feas": null,
+      "elapsed_time": 0.034858512997743674,
+      "digits": 16.260437984799854,
+      "solved": true,
+      "converged": true,
+      "iter": 42,
+      "n_fun_grad": 43,
+      "n_fun": 11,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 2
+      },
+      "nvar": 2,
+      "ncon": 0
+    },
+    {
+      "problem": "scipy.rosen",
+      "solver": "hzcg",
+      "start": 0,
+      "settings": {
+        "method": "hzcg",
+        "backend": "native",
+        "budget": 5000
+      },
+      "objective": 2.465190328815662e-32,
+      "dual_feas": null,
+      "elapsed_time": 0.13103183099883609,
+      "digits": 31.307119549054043,
+      "solved": true,
+      "converged": true,
+      "iter": 102,
+      "n_fun_grad": 190,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "gradient below rounding tolerance",
+      "parameters": {
+        "n": 2
+      },
+      "nvar": 2,
+      "ncon": 0
+    },
+    {
+      "problem": "scipy.rosen",
+      "solver": "trf",
+      "start": 1,
+      "settings": {
+        "method": "trf",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 0.0,
+      "dual_feas": null,
+      "elapsed_time": 0.1427084399983869,
+      "digits": 300.0,
+      "solved": true,
+      "converged": true,
+      "iter": 44,
+      "n_fun_grad": 0,
+      "n_fun": 8,
+      "n_system": 43,
+      "status": "first_order",
+      "message": "gradient is zero",
+      "parameters": {
+        "n": 2
+      },
+      "nvar": 2,
+      "ncon": 0
+    },
+    {
+      "problem": "scipy.rosen",
+      "solver": "lm",
+      "start": 1,
+      "settings": {
+        "method": "lm",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 0.0,
+      "dual_feas": null,
+      "elapsed_time": 0.08015343500301242,
+      "digits": 300.0,
+      "solved": true,
+      "converged": true,
+      "iter": 32,
+      "n_fun_grad": 0,
+      "n_fun": 0,
+      "n_system": 33,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 2
+      },
+      "nvar": 2,
+      "ncon": 0
+    },
+    {
+      "problem": "scipy.rosen",
+      "solver": "gn",
+      "start": 1,
+      "settings": {
+        "method": "gn",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 5.713903985470479e-19,
+      "dual_feas": null,
+      "elapsed_time": 0.10897017800016329,
+      "digits": 17.94203706596705,
+      "solved": true,
+      "converged": true,
+      "iter": 45,
+      "n_fun_grad": 0,
+      "n_fun": 0,
+      "n_system": 46,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 2
+      },
+      "nvar": 2,
+      "ncon": 0
+    },
+    {
+      "problem": "scipy.rosen",
+      "solver": "dogleg",
+      "start": 1,
+      "settings": {
+        "method": "dogleg",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 6.538917347183543e-30,
+      "dual_feas": null,
+      "elapsed_time": 0.02648286600015126,
+      "digits": 28.883464156480667,
+      "solved": true,
+      "converged": true,
+      "iter": 9,
+      "n_fun_grad": 0,
+      "n_fun": 2,
+      "n_system": 10,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 2
+      },
+      "nvar": 2,
+      "ncon": 0
+    },
+    {
+      "problem": "scipy.rosen",
+      "solver": "lbfgs",
+      "start": 1,
+      "settings": {
+        "method": "lbfgs",
+        "backend": "native",
+        "budget": 5000,
+        "line_search": "strong_wolfe"
+      },
+      "objective": 3.604366079809277e-20,
+      "dual_feas": null,
+      "elapsed_time": 0.08662469199771294,
+      "digits": 19.14214111038442,
+      "solved": true,
+      "converged": true,
+      "iter": 65,
+      "n_fun_grad": 89,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 2
+      },
+      "nvar": 2,
+      "ncon": 0
+    },
+    {
+      "problem": "scipy.rosen",
+      "solver": "bfgs",
+      "start": 1,
+      "settings": {
+        "method": "bfgs",
+        "backend": "native",
+        "budget": 5000
+      },
+      "objective": 9.1754956421893,
+      "dual_feas": null,
+      "elapsed_time": 0.01163176899717655,
+      "digits": -1.2636595289536547,
+      "solved": false,
+      "converged": true,
+      "iter": 14,
+      "n_fun_grad": 15,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 2
+      },
+      "nvar": 2,
+      "ncon": 0
+    },
+    {
+      "problem": "scipy.rosen",
+      "solver": "hzcg",
+      "start": 1,
+      "settings": {
+        "method": "hzcg",
+        "backend": "native",
+        "budget": 5000
+      },
+      "objective": 5.159826990238774e-24,
+      "dual_feas": null,
+      "elapsed_time": 0.21140590499999234,
+      "digits": 22.986334864422815,
+      "solved": true,
+      "converged": true,
+      "iter": 172,
+      "n_fun_grad": 311,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "gradient below rounding tolerance",
+      "parameters": {
+        "n": 2
+      },
+      "nvar": 2,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb12",
+      "solver": "trf",
+      "start": 0,
+      "settings": {
+        "method": "trf",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 1.232595164407831e-32,
+      "dual_feas": null,
+      "elapsed_time": 0.025312464997114148,
+      "digits": 31.608149544718025,
+      "solved": true,
+      "converged": true,
+      "iter": 5,
+      "n_fun_grad": 0,
+      "n_fun": 0,
+      "n_system": 6,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "m": 3,
+        "bounded": false
+      },
+      "nvar": 3,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb12",
+      "solver": "lm",
+      "start": 0,
+      "settings": {
+        "method": "lm",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 3.0435917110601004e-25,
+      "dual_feas": null,
+      "elapsed_time": 0.07854423999378923,
+      "digits": 24.21558361166666,
+      "solved": true,
+      "converged": true,
+      "iter": 21,
+      "n_fun_grad": 0,
+      "n_fun": 0,
+      "n_system": 22,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "m": 3,
+        "bounded": false
+      },
+      "nvar": 3,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb12",
+      "solver": "gn",
+      "start": 0,
+      "settings": {
+        "method": "gn",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 7.29339787068751e-19,
+      "dual_feas": null,
+      "elapsed_time": 0.08228026299912017,
+      "digits": 17.836040098419957,
+      "solved": true,
+      "converged": true,
+      "iter": 22,
+      "n_fun_grad": 0,
+      "n_fun": 0,
+      "n_system": 23,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "m": 3,
+        "bounded": false
+      },
+      "nvar": 3,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb12",
+      "solver": "dogleg",
+      "start": 0,
+      "settings": {
+        "method": "dogleg",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 1.3327712549071664e-26,
+      "dual_feas": null,
+      "elapsed_time": 0.0473723270042683,
+      "digits": 25.574214386997365,
+      "solved": true,
+      "converged": true,
+      "iter": 11,
+      "n_fun_grad": 0,
+      "n_fun": 0,
+      "n_system": 12,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "m": 3,
+        "bounded": false
+      },
+      "nvar": 3,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb12",
+      "solver": "lbfgs",
+      "start": 0,
+      "settings": {
+        "method": "lbfgs",
+        "backend": "native",
+        "budget": 5000,
+        "line_search": "strong_wolfe"
+      },
+      "objective": 1.713390352396456e-21,
+      "dual_feas": null,
+      "elapsed_time": 0.0622840849973727,
+      "digits": 20.465113687150424,
+      "solved": true,
+      "converged": true,
+      "iter": 57,
+      "n_fun_grad": 61,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "m": 3,
+        "bounded": false
+      },
+      "nvar": 3,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb12",
+      "solver": "bfgs",
+      "start": 0,
+      "settings": {
+        "method": "bfgs",
+        "backend": "native",
+        "budget": 5000
+      },
+      "objective": 8.117692666069586e-19,
+      "dual_feas": null,
+      "elapsed_time": 0.049145896002301015,
+      "digits": 17.7895373993302,
+      "solved": true,
+      "converged": true,
+      "iter": 73,
+      "n_fun_grad": 74,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "m": 3,
+        "bounded": false
+      },
+      "nvar": 3,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb12",
+      "solver": "hzcg",
+      "start": 0,
+      "settings": {
+        "method": "hzcg",
+        "backend": "native",
+        "budget": 5000
+      },
+      "objective": 5.454856063062678e-27,
+      "dual_feas": null,
+      "elapsed_time": 0.6367160409936332,
+      "digits": 25.962186708961127,
+      "solved": true,
+      "converged": true,
+      "iter": 484,
+      "n_fun_grad": 906,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "gradient below rounding tolerance",
+      "parameters": {
+        "m": 3,
+        "bounded": false
+      },
+      "nvar": 3,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb12",
+      "solver": "trf",
+      "start": 1,
+      "settings": {
+        "method": "trf",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 2.302592755856288e-28,
+      "dual_feas": null,
+      "elapsed_time": 0.07014121699467069,
+      "digits": 27.33675287033351,
+      "solved": true,
+      "converged": false,
+      "iter": 24,
+      "n_fun_grad": 0,
+      "n_fun": 19,
+      "n_system": 6,
+      "status": "unknown",
+      "message": "too many rejected steps in a row",
+      "parameters": {
+        "m": 3,
+        "bounded": false
+      },
+      "nvar": 3,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb12",
+      "solver": "lm",
+      "start": 1,
+      "settings": {
+        "method": "lm",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 3.0814879110195774e-32,
+      "dual_feas": null,
+      "elapsed_time": 1.1924574590011616,
+      "digits": 31.210209536045987,
+      "solved": true,
+      "converged": true,
+      "iter": 246,
+      "n_fun_grad": 0,
+      "n_fun": 0,
+      "n_system": 247,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "m": 3,
+        "bounded": false
+      },
+      "nvar": 3,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb12",
+      "solver": "gn",
+      "start": 1,
+      "settings": {
+        "method": "gn",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 2.179017860327007e-20,
+      "dual_feas": null,
+      "elapsed_time": 1.1567013509993558,
+      "digits": 19.360709214379035,
+      "solved": true,
+      "converged": true,
+      "iter": 288,
+      "n_fun_grad": 0,
+      "n_fun": 0,
+      "n_system": 289,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "m": 3,
+        "bounded": false
+      },
+      "nvar": 3,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb12",
+      "solver": "dogleg",
+      "start": 1,
+      "settings": {
+        "method": "dogleg",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 7.108281991876493e-23,
+      "dual_feas": null,
+      "elapsed_time": 0.0875249509990681,
+      "digits": 21.84720535601217,
+      "solved": true,
+      "converged": true,
+      "iter": 27,
+      "n_fun_grad": 0,
+      "n_fun": 12,
+      "n_system": 22,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "m": 3,
+        "bounded": false
+      },
+      "nvar": 3,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb12",
+      "solver": "lbfgs",
+      "start": 1,
+      "settings": {
+        "method": "lbfgs",
+        "backend": "native",
+        "budget": 5000,
+        "line_search": "strong_wolfe"
+      },
+      "objective": 0.007041711429402823,
+      "dual_feas": null,
+      "elapsed_time": 0.3501155839985586,
+      "digits": 1.8512917807029428,
+      "solved": false,
+      "converged": true,
+      "iter": 217,
+      "n_fun_grad": 381,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "m": 3,
+        "bounded": false
+      },
+      "nvar": 3,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb12",
+      "solver": "bfgs",
+      "start": 1,
+      "settings": {
+        "method": "bfgs",
+        "backend": "native",
+        "budget": 5000
+      },
+      "objective": 0.007041711240391853,
+      "dual_feas": null,
+      "elapsed_time": 0.18840598299721023,
+      "digits": 1.851291792360112,
+      "solved": false,
+      "converged": true,
+      "iter": 229,
+      "n_fun_grad": 230,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "m": 3,
+        "bounded": false
+      },
+      "nvar": 3,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb12",
+      "solver": "hzcg",
+      "start": 1,
+      "settings": {
+        "method": "hzcg",
+        "backend": "native",
+        "budget": 5000
+      },
+      "objective": 3.0284863189500406e-29,
+      "dual_feas": null,
+      "elapsed_time": 1.578527853002015,
+      "digits": 28.217744388237943,
+      "solved": true,
+      "converged": true,
+      "iter": 1298,
+      "n_fun_grad": 2174,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "gradient below rounding tolerance",
+      "parameters": {
+        "m": 3,
+        "bounded": false
+      },
+      "nvar": 3,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb16",
+      "solver": "trf",
+      "start": 0,
+      "settings": {
+        "method": "trf",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 42911.100813178164,
+      "dual_feas": null,
+      "elapsed_time": 0.20353713299846277,
+      "digits": 7.722383938795292,
+      "solved": true,
+      "converged": true,
+      "iter": 41,
+      "n_fun_grad": 0,
+      "n_fun": 26,
+      "n_system": 38,
+      "status": "first_order",
+      "message": "predicted decrease below rounding noise",
+      "parameters": {
+        "m": 20,
+        "bounded": false
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb16",
+      "solver": "lm",
+      "start": 0,
+      "settings": {
+        "method": "lm",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 42911.10081317814,
+      "dual_feas": null,
+      "elapsed_time": 0.7252553069993155,
+      "digits": 7.722383950452915,
+      "solved": true,
+      "converged": true,
+      "iter": 167,
+      "n_fun_grad": 0,
+      "n_fun": 13,
+      "n_system": 159,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "m": 20,
+        "bounded": false
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb16",
+      "solver": "gn",
+      "start": 0,
+      "settings": {
+        "method": "gn",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 42911.1008131793,
+      "dual_feas": null,
+      "elapsed_time": 8.009408769001311,
+      "digits": 7.7223833325993025,
+      "solved": true,
+      "converged": true,
+      "iter": 786,
+      "n_fun_grad": 0,
+      "n_fun": 3782,
+      "n_system": 1455,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "m": 20,
+        "bounded": false
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb16",
+      "solver": "dogleg",
+      "start": 0,
+      "settings": {
+        "method": "dogleg",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 42911.10081317843,
+      "dual_feas": null,
+      "elapsed_time": 1.129742006000015,
+      "digits": 7.7223837950179615,
+      "solved": true,
+      "converged": true,
+      "iter": 268,
+      "n_fun_grad": 0,
+      "n_fun": 6,
+      "n_system": 268,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "m": 20,
+        "bounded": false
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb16",
+      "solver": "lbfgs",
+      "start": 0,
+      "settings": {
+        "method": "lbfgs",
+        "backend": "native",
+        "budget": 5000,
+        "line_search": "strong_wolfe"
+      },
+      "objective": 42911.100813178185,
+      "dual_feas": null,
+      "elapsed_time": 0.0558851039968431,
+      "digits": 7.722383927137669,
+      "solved": true,
+      "converged": true,
+      "iter": 48,
+      "n_fun_grad": 50,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "m": 20,
+        "bounded": false
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb16",
+      "solver": "bfgs",
+      "start": 0,
+      "settings": {
+        "method": "bfgs",
+        "backend": "native",
+        "budget": 5000
+      },
+      "objective": 42911.100813178164,
+      "dual_feas": null,
+      "elapsed_time": 0.04820689799817046,
+      "digits": 7.722383938795292,
+      "solved": true,
+      "converged": true,
+      "iter": 63,
+      "n_fun_grad": 64,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "m": 20,
+        "bounded": false
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb16",
+      "solver": "hzcg",
+      "start": 0,
+      "settings": {
+        "method": "hzcg",
+        "backend": "native",
+        "budget": 5000
+      },
+      "objective": 42911.10081317814,
+      "dual_feas": null,
+      "elapsed_time": 0.14642317200195976,
+      "digits": 7.722383950452915,
+      "solved": true,
+      "converged": true,
+      "iter": 140,
+      "n_fun_grad": 195,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "gradient below rounding tolerance",
+      "parameters": {
+        "m": 20,
+        "bounded": false
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb16",
+      "solver": "trf",
+      "start": 1,
+      "settings": {
+        "method": "trf",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 42911.100813178185,
+      "dual_feas": null,
+      "elapsed_time": 0.18470495500514517,
+      "digits": 7.722383927137669,
+      "solved": true,
+      "converged": true,
+      "iter": 47,
+      "n_fun_grad": 0,
+      "n_fun": 24,
+      "n_system": 42,
+      "status": "first_order",
+      "message": "predicted decrease below rounding noise",
+      "parameters": {
+        "m": 20,
+        "bounded": false
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb16",
+      "solver": "lm",
+      "start": 1,
+      "settings": {
+        "method": "lm",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 44695.72896282463,
+      "dual_feas": null,
+      "elapsed_time": 1.418377595997299,
+      "digits": 1.3810217106587022,
+      "solved": false,
+      "converged": false,
+      "iter": 461,
+      "n_fun_grad": 0,
+      "n_fun": 19,
+      "n_system": 443,
+      "status": "unknown",
+      "message": "too many rejected steps in a row",
+      "parameters": {
+        "m": 20,
+        "bounded": false
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb16",
+      "solver": "gn",
+      "start": 1,
+      "settings": {
+        "method": "gn",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 42911.100813831945,
+      "dual_feas": null,
+      "elapsed_time": 5.846308535998105,
+      "digits": 7.722034913834214,
+      "solved": true,
+      "converged": false,
+      "iter": 1000,
+      "n_fun_grad": 0,
+      "n_fun": 3160,
+      "n_system": 1555,
+      "status": "max_iter",
+      "message": "max_iter reached",
+      "parameters": {
+        "m": 20,
+        "bounded": false
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb16",
+      "solver": "dogleg",
+      "start": 1,
+      "settings": {
+        "method": "dogleg",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 42911.100813178375,
+      "dual_feas": null,
+      "elapsed_time": 1.0325675169951865,
+      "digits": 7.722383826104948,
+      "solved": true,
+      "converged": true,
+      "iter": 269,
+      "n_fun_grad": 0,
+      "n_fun": 14,
+      "n_system": 261,
+      "status": "first_order",
+      "message": "predicted decrease below rounding noise",
+      "parameters": {
+        "m": 20,
+        "bounded": false
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb16",
+      "solver": "lbfgs",
+      "start": 1,
+      "settings": {
+        "method": "lbfgs",
+        "backend": "native",
+        "budget": 5000,
+        "line_search": "strong_wolfe"
+      },
+      "objective": 42911.10081317816,
+      "dual_feas": null,
+      "elapsed_time": 0.3032015830031014,
+      "digits": 7.722383942681166,
+      "solved": true,
+      "converged": true,
+      "iter": 275,
+      "n_fun_grad": 286,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "m": 20,
+        "bounded": false
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb16",
+      "solver": "bfgs",
+      "start": 1,
+      "settings": {
+        "method": "bfgs",
+        "backend": "native",
+        "budget": 5000
+      },
+      "objective": 42911.100813178185,
+      "dual_feas": null,
+      "elapsed_time": 0.3028664169978583,
+      "digits": 7.722383927137669,
+      "solved": true,
+      "converged": true,
+      "iter": 309,
+      "n_fun_grad": 310,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "m": 20,
+        "bounded": false
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb16",
+      "solver": "hzcg",
+      "start": 1,
+      "settings": {
+        "method": "hzcg",
+        "backend": "native",
+        "budget": 5000
+      },
+      "objective": 42911.10081317816,
+      "dual_feas": null,
+      "elapsed_time": 0.3164962970040506,
+      "digits": 7.722383942681166,
+      "solved": true,
+      "converged": true,
+      "iter": 375,
+      "n_fun_grad": 426,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "gradient below rounding tolerance",
+      "parameters": {
+        "m": 20,
+        "bounded": false
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb24",
+      "solver": "trf",
+      "start": 0,
+      "settings": {
+        "method": "trf",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 4.688146503677761e-06,
+      "dual_feas": null,
+      "elapsed_time": 0.19736118899891153,
+      "digits": 6.4938462588479595,
+      "solved": true,
+      "converged": true,
+      "iter": 39,
+      "n_fun_grad": 0,
+      "n_fun": 30,
+      "n_system": 26,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 4
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb24",
+      "solver": "lm",
+      "start": 0,
+      "settings": {
+        "method": "lm",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 4.688146503678469e-06,
+      "dual_feas": null,
+      "elapsed_time": 0.561962626001332,
+      "digits": 6.493846054327851,
+      "solved": true,
+      "converged": true,
+      "iter": 74,
+      "n_fun_grad": 0,
+      "n_fun": 0,
+      "n_system": 75,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 4
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb24",
+      "solver": "gn",
+      "start": 0,
+      "settings": {
+        "method": "gn",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 4.6881465037039325e-06,
+      "dual_feas": null,
+      "elapsed_time": 0.07272690899844747,
+      "digits": 6.493838699985769,
+      "solved": true,
+      "converged": true,
+      "iter": 10,
+      "n_fun_grad": 0,
+      "n_fun": 0,
+      "n_system": 11,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 4
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb24",
+      "solver": "dogleg",
+      "start": 0,
+      "settings": {
+        "method": "dogleg",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 4.68814650367777e-06,
+      "dual_feas": null,
+      "elapsed_time": 0.4934223290038062,
+      "digits": 6.493846256156904,
+      "solved": true,
+      "converged": true,
+      "iter": 106,
+      "n_fun_grad": 0,
+      "n_fun": 90,
+      "n_system": 62,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 4
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb24",
+      "solver": "lbfgs",
+      "start": 0,
+      "settings": {
+        "method": "lbfgs",
+        "backend": "native",
+        "budget": 5000,
+        "line_search": "strong_wolfe"
+      },
+      "objective": 4.7337716111576285e-06,
+      "dual_feas": null,
+      "elapsed_time": 0.016420829997514375,
+      "digits": 2.011782822091584,
+      "solved": false,
+      "converged": true,
+      "iter": 10,
+      "n_fun_grad": 12,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 4
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb24",
+      "solver": "bfgs",
+      "start": 0,
+      "settings": {
+        "method": "bfgs",
+        "backend": "native",
+        "budget": 5000
+      },
+      "objective": 4.726241426854332e-06,
+      "dual_feas": null,
+      "elapsed_time": 0.01833661300042877,
+      "digits": 2.0901167913716043,
+      "solved": false,
+      "converged": true,
+      "iter": 14,
+      "n_fun_grad": 15,
+      "n_fun": 1,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 4
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb24",
+      "solver": "hzcg",
+      "start": 0,
+      "settings": {
+        "method": "hzcg",
+        "backend": "native",
+        "budget": 5000
+      },
+      "objective": 4.688146503677723e-06,
+      "dual_feas": null,
+      "elapsed_time": 3.3099613989979844,
+      "digits": 6.493846269856819,
+      "solved": true,
+      "converged": true,
+      "iter": 2100,
+      "n_fun_grad": 3381,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "gradient below rounding tolerance",
+      "parameters": {
+        "n": 4
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb24",
+      "solver": "trf",
+      "start": 1,
+      "settings": {
+        "method": "trf",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 4.6881465036777906e-06,
+      "dual_feas": null,
+      "elapsed_time": 0.2872017660047277,
+      "digits": 6.493846250285513,
+      "solved": true,
+      "converged": true,
+      "iter": 42,
+      "n_fun_grad": 0,
+      "n_fun": 24,
+      "n_system": 36,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 4
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb24",
+      "solver": "lm",
+      "start": 1,
+      "settings": {
+        "method": "lm",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 4.688146503678393e-06,
+      "dual_feas": null,
+      "elapsed_time": 0.9411341209997772,
+      "digits": 6.493846076345561,
+      "solved": true,
+      "converged": true,
+      "iter": 133,
+      "n_fun_grad": 0,
+      "n_fun": 0,
+      "n_system": 134,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 4
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb24",
+      "solver": "gn",
+      "start": 1,
+      "settings": {
+        "method": "gn",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 4.688146503693079e-06,
+      "dual_feas": null,
+      "elapsed_time": 0.1508644439963973,
+      "digits": 6.493841834776589,
+      "solved": true,
+      "converged": true,
+      "iter": 21,
+      "n_fun_grad": 0,
+      "n_fun": 0,
+      "n_system": 22,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 4
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb24",
+      "solver": "dogleg",
+      "start": 1,
+      "settings": {
+        "method": "dogleg",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 4.688146503679698e-06,
+      "dual_feas": null,
+      "elapsed_time": 0.5367947679987992,
+      "digits": 6.493845699353586,
+      "solved": true,
+      "converged": true,
+      "iter": 108,
+      "n_fun_grad": 0,
+      "n_fun": 79,
+      "n_system": 71,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 4
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb24",
+      "solver": "lbfgs",
+      "start": 1,
+      "settings": {
+        "method": "lbfgs",
+        "backend": "native",
+        "budget": 5000,
+        "line_search": "strong_wolfe"
+      },
+      "objective": 4.8697716869213715e-06,
+      "dual_feas": null,
+      "elapsed_time": 0.030738657995243557,
+      "digits": 1.4118213745587602,
+      "solved": false,
+      "converged": true,
+      "iter": 22,
+      "n_fun_grad": 23,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 4
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb24",
+      "solver": "bfgs",
+      "start": 1,
+      "settings": {
+        "method": "bfgs",
+        "backend": "native",
+        "budget": 5000
+      },
+      "objective": 5.878977957383968e-06,
+      "dual_feas": null,
+      "elapsed_time": 0.052180216000124346,
+      "digits": 0.5951501899100895,
+      "solved": false,
+      "converged": true,
+      "iter": 44,
+      "n_fun_grad": 45,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 4
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb24",
+      "solver": "hzcg",
+      "start": 1,
+      "settings": {
+        "method": "hzcg",
+        "backend": "native",
+        "budget": 5000
+      },
+      "objective": 4.688146503677777e-06,
+      "dual_feas": null,
+      "elapsed_time": 3.610336798999924,
+      "digits": 6.493846254199774,
+      "solved": true,
+      "converged": true,
+      "iter": 2392,
+      "n_fun_grad": 4047,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "gradient below rounding tolerance",
+      "parameters": {
+        "n": 4
+      },
+      "nvar": 4,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb33",
+      "solver": "trf",
+      "start": 0,
+      "settings": {
+        "method": "trf",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 1.0714285714285714,
+      "dual_feas": null,
+      "elapsed_time": 0.07031594100408256,
+      "digits": 300.0,
+      "solved": true,
+      "converged": true,
+      "iter": 16,
+      "n_fun_grad": 0,
+      "n_fun": 12,
+      "n_system": 10,
+      "status": "first_order",
+      "message": "predicted decrease below rounding noise",
+      "parameters": {
+        "n": 5,
+        "m": 10
+      },
+      "nvar": 5,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb33",
+      "solver": "lm",
+      "start": 0,
+      "settings": {
+        "method": "lm",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 1.0714285714285714,
+      "dual_feas": null,
+      "elapsed_time": 0.022960611997405067,
+      "digits": 300.0,
+      "solved": true,
+      "converged": true,
+      "iter": 4,
+      "n_fun_grad": 0,
+      "n_fun": 0,
+      "n_system": 5,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 5,
+        "m": 10
+      },
+      "nvar": 5,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb33",
+      "solver": "gn",
+      "start": 0,
+      "settings": {
+        "method": "gn",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 1.0714285714285714,
+      "dual_feas": null,
+      "elapsed_time": 0.013627901003928855,
+      "digits": 300.0,
+      "solved": true,
+      "converged": true,
+      "iter": 3,
+      "n_fun_grad": 0,
+      "n_fun": 0,
+      "n_system": 4,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 5,
+        "m": 10
+      },
+      "nvar": 5,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb33",
+      "solver": "dogleg",
+      "start": 0,
+      "settings": {
+        "method": "dogleg",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 1.0714285714285716,
+      "dual_feas": null,
+      "elapsed_time": 0.01077735400031088,
+      "digits": 15.683522997904465,
+      "solved": true,
+      "converged": true,
+      "iter": 3,
+      "n_fun_grad": 0,
+      "n_fun": 0,
+      "n_system": 4,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 5,
+        "m": 10
+      },
+      "nvar": 5,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb33",
+      "solver": "lbfgs",
+      "start": 0,
+      "settings": {
+        "method": "lbfgs",
+        "backend": "native",
+        "budget": 5000,
+        "line_search": "strong_wolfe"
+      },
+      "objective": 1.0714285714285714,
+      "dual_feas": null,
+      "elapsed_time": 0.0024796010038699023,
+      "digits": 300.0,
+      "solved": true,
+      "converged": true,
+      "iter": 4,
+      "n_fun_grad": 5,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 5,
+        "m": 10
+      },
+      "nvar": 5,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb33",
+      "solver": "bfgs",
+      "start": 0,
+      "settings": {
+        "method": "bfgs",
+        "backend": "native",
+        "budget": 5000
+      },
+      "objective": 1.0714285714285714,
+      "dual_feas": null,
+      "elapsed_time": 0.0023614460005774163,
+      "digits": 300.0,
+      "solved": true,
+      "converged": true,
+      "iter": 4,
+      "n_fun_grad": 5,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 5,
+        "m": 10
+      },
+      "nvar": 5,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb33",
+      "solver": "hzcg",
+      "start": 0,
+      "settings": {
+        "method": "hzcg",
+        "backend": "native",
+        "budget": 5000
+      },
+      "objective": 1.0714285714285716,
+      "dual_feas": null,
+      "elapsed_time": 0.0030823199995211326,
+      "digits": 15.683522997904465,
+      "solved": true,
+      "converged": true,
+      "iter": 5,
+      "n_fun_grad": 7,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "gradient below rounding tolerance",
+      "parameters": {
+        "n": 5,
+        "m": 10
+      },
+      "nvar": 5,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb33",
+      "solver": "trf",
+      "start": 1,
+      "settings": {
+        "method": "trf",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 1.0714285714285714,
+      "dual_feas": null,
+      "elapsed_time": 0.04710356699797558,
+      "digits": 300.0,
+      "solved": true,
+      "converged": true,
+      "iter": 16,
+      "n_fun_grad": 0,
+      "n_fun": 8,
+      "n_system": 15,
+      "status": "first_order",
+      "message": "predicted decrease below rounding noise",
+      "parameters": {
+        "n": 5,
+        "m": 10
+      },
+      "nvar": 5,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb33",
+      "solver": "lm",
+      "start": 1,
+      "settings": {
+        "method": "lm",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 1.0714285714285714,
+      "dual_feas": null,
+      "elapsed_time": 0.040754517998720985,
+      "digits": 300.0,
+      "solved": true,
+      "converged": true,
+      "iter": 15,
+      "n_fun_grad": 0,
+      "n_fun": 0,
+      "n_system": 16,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 5,
+        "m": 10
+      },
+      "nvar": 5,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb33",
+      "solver": "gn",
+      "start": 1,
+      "settings": {
+        "method": "gn",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 1.0714285714285714,
+      "dual_feas": null,
+      "elapsed_time": 0.06832353100617183,
+      "digits": 300.0,
+      "solved": true,
+      "converged": true,
+      "iter": 15,
+      "n_fun_grad": 0,
+      "n_fun": 0,
+      "n_system": 16,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 5,
+        "m": 10
+      },
+      "nvar": 5,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb33",
+      "solver": "dogleg",
+      "start": 1,
+      "settings": {
+        "method": "dogleg",
+        "backend": "native",
+        "budget": 1000
+      },
+      "objective": 1.0714285714285714,
+      "dual_feas": null,
+      "elapsed_time": 0.017219361005118117,
+      "digits": 300.0,
+      "solved": true,
+      "converged": true,
+      "iter": 5,
+      "n_fun_grad": 0,
+      "n_fun": 0,
+      "n_system": 6,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 5,
+        "m": 10
+      },
+      "nvar": 5,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb33",
+      "solver": "lbfgs",
+      "start": 1,
+      "settings": {
+        "method": "lbfgs",
+        "backend": "native",
+        "budget": 5000,
+        "line_search": "strong_wolfe"
+      },
+      "objective": 1.0714285714285714,
+      "dual_feas": null,
+      "elapsed_time": 0.019195563996618148,
+      "digits": 300.0,
+      "solved": true,
+      "converged": true,
+      "iter": 15,
+      "n_fun_grad": 17,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "step below step_tol",
+      "parameters": {
+        "n": 5,
+        "m": 10
+      },
+      "nvar": 5,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb33",
+      "solver": "bfgs",
+      "start": 1,
+      "settings": {
+        "method": "bfgs",
+        "backend": "native",
+        "budget": 5000
+      },
+      "objective": 1.0714285714285712,
+      "dual_feas": null,
+      "elapsed_time": 0.010750177003501449,
+      "digits": 15.683522997904465,
+      "solved": true,
+      "converged": true,
+      "iter": 16,
+      "n_fun_grad": 17,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "predicted decrease below rounding noise",
+      "parameters": {
+        "n": 5,
+        "m": 10
+      },
+      "nvar": 5,
+      "ncon": 0
+    },
+    {
+      "problem": "mgh.pb33",
+      "solver": "hzcg",
+      "start": 1,
+      "settings": {
+        "method": "hzcg",
+        "backend": "native",
+        "budget": 5000
+      },
+      "objective": 1.0714285714285714,
+      "dual_feas": null,
+      "elapsed_time": 0.018646201999217737,
+      "digits": 300.0,
+      "solved": true,
+      "converged": true,
+      "iter": 18,
+      "n_fun_grad": 22,
+      "n_fun": 0,
+      "n_system": 0,
+      "status": "first_order",
+      "message": "gradient below rounding tolerance",
+      "parameters": {
+        "n": 5,
+        "m": 10
+      },
+      "nvar": 5,
+      "ncon": 0
+    }
+  ],
+  "failures": []
+}
