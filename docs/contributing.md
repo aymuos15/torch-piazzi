@@ -31,10 +31,20 @@ piazzi requires Python 3.11 or later and PyTorch 2.15 or later; the optional ext
 
 Maintainers can mention `@claude` in an issue, a PR comment or a review, and Claude Code works on it in GitHub Actions (`.github/workflows/claude.yml`), following `AGENTS.md`. From an issue it pushes a `claude/...` branch and opens a draft PR; on a PR it commits to the PR's branch. Only the maintainers listed in the workflow can start it (aymuos15, tvercaut and theo-barfoot), and PRs from forks are skipped.
 
-One-time setup, by a repository admin:
+A repository admin installs the [Claude GitHub App](https://github.com/apps/claude) once. Each maintainer who
+wants to use the bot runs `claude setup-token` signed in to their own Claude account and stores the token
+as a repository Actions secret (with an admin's help if needed):
 
-1. Install the [Claude GitHub App](https://github.com/apps/claude) on this repository.
-2. Run `claude setup-token` with the Claude account that pays for the runs, and store the token as the Actions secret `CLAUDE_CODE_OAUTH_TOKEN`. It expires after a year: make a new one and replace the secret.
+| GitHub account | Actions secret |
+|---|---|
+| `aymuos15` | `CLAUDE_CODE_OAUTH_TOKEN_54958228` |
+| `tvercaut` | `CLAUDE_CODE_OAUTH_TOKEN_1614505` |
+| `theo-barfoot` | `CLAUDE_CODE_OAUTH_TOKEN_44871137` |
+
+Claude usage counts against the requester's subscription. Without a configured token the workflow stops
+before Claude starts. Only the requester can re-run their job. To request work on an existing issue, write
+a new `@claude` comment. Rotate your secret when the token expires; to opt out, remove the secret and revoke
+the token. Only opt in if you are comfortable entrusting your token to this repository's Actions workflows.
 
 ## Releases and versioning
 

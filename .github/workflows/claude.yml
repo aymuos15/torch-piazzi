@@ -11,7 +11,7 @@ on:
   pull_request_review:
     types: [submitted]
   issues:
-    types: [opened, assigned]
+    types: [opened]
 
 # One run at a time per issue or PR: a second mention waits for the first instead of racing it on the same branch.
 concurrency:
@@ -22,6 +22,7 @@ jobs:
   claude:
     # Only these maintainers can start it, although every collaborator has write access: edit the list to change that.
     if: |
+      github.actor == github.triggering_actor &&
       contains(fromJSON('["aymuos15", "tvercaut", "theo-barfoot"]'), github.actor) && (
       (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude')) ||
       (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude')) ||
@@ -37,6 +38,7 @@ jobs:
       id-token: write
       actions: read
     env:
+      CLAUDE_TOKEN_SECRET_NAME: ${{ format('CLAUDE_CODE_OAUTH_TOKEN_{0}', github.actor_id) }}
       # uv.lock resolves torch from PyPI (CUDA wheels, gigabytes). Install CPU torch as tests.yml does and stop `uv run`
       # from re-syncing, so that the commands in AGENTS.md work as written.
       UV_NO_SYNC: "1"
@@ -44,6 +46,14 @@ jobs:
       # (tests run code that Claude may have edited after reading outsiders' text).
       CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
     steps:
+      - name: Check requester Claude credential
+        env:
+          REQUESTER_TOKEN: ${{ secrets[env.CLAUDE_TOKEN_SECRET_NAME] }}
+        run: |
+          if [ -z "$REQUESTER_TOKEN" ]; then
+            echo "::error::Configure $CLAUDE_TOKEN_SECRET_NAME as described in docs/contributing.md."
+            exit 1
+          fi
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -56,8 +66,7 @@ jobs:
       # Dependabot bumps it.
       - uses: anthropics/claude-code-action@79726e053e92242dd7646f03bbe761ca2a2a6aa6  # v1.0.293
         with:
-          # From `claude setup-token`; runs count against the plan of whoever made it. It expires after a year.
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          claude_code_oauth_token: ${{ secrets[env.CLAUDE_TOKEN_SECRET_NAME] }}
           additional_permissions: |
             actions: read
           claude_args: |
