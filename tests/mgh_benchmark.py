@@ -1,9 +1,11 @@
 """The Moré-Garbow-Hillstrom benchmark of the regression test: piazzi's solvers on the 35 problems from three starts.
 
 The problems are those of ``piazzi.benchmark`` (``mgh.pb1`` to ``mgh.pb35``, at their default sizes) and the starts are
-the first three of each: ``x0``, ``10 x0`` and ``100 x0``. A run is scored as Ceres Solver scores it, by the correct
-digits of the final cost (:meth:`piazzi.benchmark.BenchmarkProblem.log_relative_error`), and is *solved* at
-``SOLVED`` digits.
+the first three of each: ``x0``, ``10 x0`` and ``100 x0``. The ten problems with D. M. Gay's bounds
+(``get_problem(name, bounded=True)``) also run with them, named ``mgh.pb3:bounded``, by the solvers that take bounds
+(``BOUNDED_SOLVERS``), from the same starts projected onto the bounds, and are scored against the constrained optimum.
+A run is scored as Ceres Solver scores it, by the correct digits of the final cost
+(:meth:`piazzi.benchmark.BenchmarkProblem.log_relative_error`), and is *solved* at ``SOLVED`` digits.
 
 The baseline, ``tests/mgh_baseline.json``, holds for every run (solver, problem, start) the correct digits, whether the
 solver reported convergence, and the evaluations used; a run that raised a ``LinAlgError`` has its name as ``error``.
@@ -41,6 +43,15 @@ def _least_squares(method: str) -> Callable[[piazzi.benchmark.BenchmarkProblem, 
     return run
 
 
+def _bounded_least_squares(
+    **options,
+) -> Callable[[piazzi.benchmark.BenchmarkProblem, torch.Tensor], piazzi.OptimizeResult]:
+    def run(problem, x0):
+        return piazzi.least_squares(problem.fun, x0, bounds=problem.bounds, max_iter=1000, **options)
+
+    return run
+
+
 def _half_square(problem):
     return lambda x: 0.5 * problem.fun(x).square().sum()
 
@@ -55,6 +66,12 @@ SOLVERS = {
     "bfgs": lambda problem, x0: piazzi.bfgs(_half_square(problem), x0, max_iter=5000),
     "hzcg": lambda problem, x0: piazzi.hzcg(_half_square(problem), x0, max_iter=5000),
 }
+# The solvers of the bounded problems (Gay's bounds): name -> run(problem, x0), as for SOLVERS.
+BOUNDED_SOLVERS = {
+    "trf": _bounded_least_squares(method="trf"),
+    "dogleg-box": _bounded_least_squares(method="dogleg", region="box"),
+}
+BOUNDED_PROBLEMS = [f"mgh.pb{k}:bounded" for k in (3, 4, 5, 7, 9, 11, 12, 14, 16, 18)]  # the problems Gay bounds
 DEFAULT_SOLVERS = ("trf", "lm", "lbfgs")  # the solvers whose solved runs are in the fast test
 
 # Runs whose result depends on rounding: another platform's last bits send them to another end, or to the same end in
@@ -69,12 +86,19 @@ PLATFORM_SENSITIVE = {
 
 def run(solver: str, problem: str, start: int) -> dict:
     """Solve ``problem`` from start ``start`` (0, 1 or 2) with ``solver``."""
-    pb = piazzi.benchmark.get_problem(problem, dtype=torch.float64)
+    name, _, variant = problem.partition(":")
+    bounded = variant == "bounded"
+    # Only the bounded problems take the parameter: some unbounded ones are aliases, which take none.
+    pb = piazzi.benchmark.get_problem(name, dtype=torch.float64, **({"bounded": True} if bounded else {}))
+    x0 = pb.starts[start].clone()
+    if bounded:
+        assert pb.bounds is not None  # get_problem(bounded=True) gives the bounds
+        x0 = torch.minimum(torch.maximum(x0, pb.bounds[0]), pb.bounds[1])  # the paper's start, projected
     with warnings.catch_warnings():
         # Solvers may warn about the cases they cannot solve (a singular system, an overflow): the score is the result.
         warnings.simplefilter("ignore")
         try:
-            result = SOLVERS[solver](pb, pb.starts[start].clone())
+            result = (BOUNDED_SOLVERS if bounded else SOLVERS)[solver](pb, x0)
         except torch.linalg.LinAlgError as err:  # singular normal equations of lm (issue 97); any other error is a bug
             return {"lre": 0.0, "converged": False, "evals": 0, "error": type(err).__name__}
     cost = result.fun.item()
@@ -90,7 +114,8 @@ def key(solver: str, problem: str, start: int) -> str:
 
 
 def all_keys() -> list[str]:
-    return [key(s, p, st) for s in SOLVERS for p in PROBLEMS for st in STARTS]
+    unbounded = [key(s, p, st) for s in SOLVERS for p in PROBLEMS for st in STARTS]
+    return unbounded + [key(s, p, st) for s in BOUNDED_SOLVERS for p in BOUNDED_PROBLEMS for st in STARTS]
 
 
 def in_default_run(run_key: str, entry: dict) -> bool:

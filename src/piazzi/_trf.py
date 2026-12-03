@@ -318,7 +318,7 @@ def trf(
     See Also:
         - :func:`piazzi.least_squares`: the high-level interface, which runs this method with
           ``method="trf"`` and ``bounds``.
-        - :func:`piazzi.dogleg`: a trust-region method without bounds, with Powell's path.
+        - :func:`piazzi.dogleg`: Powell's trust-region method, with bounds in rectangular mode.
 
     Example::
 
