@@ -98,8 +98,10 @@ DEFAULT = Config()
 # by Config.name: a failure is an xfail, not a regression, as PLATFORM_SENSITIVE in mgh_benchmark.py. Found by
 # repeating the run: do not loosen the slack for every run instead.
 PLATFORM_SENSITIVE = {
-    # 23 to 49 evaluations over twelve runs of the same code, with converged=True or False (5.1 to 7.0 digits)
-    "mps-float32": {"lm|bal.ladybug_73|1"},
+    # lm on Ladybug 73: 23 to 49 evaluations over twelve runs of the same code, with converged=True or False (5.1 to
+    # 7.0 digits). lm on Trafalgar 50: 13 to 19 evaluations over twelve runs (baseline 13), and 22 in one run of the
+    # benchmark, above its limit of 21.
+    "mps-float32": {"lm|bal.ladybug_73|1", "lm|bal.trafalgar_50|1"},
 }
 
 
@@ -163,27 +165,6 @@ SOLVERS = {
 }
 
 
-def on_se3(problem: piazzi.benchmark.BenchmarkProblem, x: torch.Tensor) -> torch.Tensor:
-    """``x`` (float64) with each camera's rotation replaced by the nearest rotation matrix, and the last row of its
-    pose set to ``(0, 0, 0, 1)``.
-
-    A run in float32 leaves its rotations orthogonal only to about ``1e-7``. Evaluated as they are in float64, those
-    slightly non-rigid cameras can fit the data better than any rigid one (a float32 run on MPS ended ``2e-6``
-    below the best known cost of ``bal.dubrovnik_16``), so the score would count the rounding. Projected, it does not.
-    """
-    T, _, _ = problem.metadata["unpack"](x)
-    U, _, Vh = torch.linalg.svd(T[:, :3, :3])
-    sign = torch.linalg.det(U @ Vh)  # -1 would make a reflection: flip the last singular direction
-    U = torch.cat([U[..., :2], U[..., 2:] * sign[:, None, None]], -1)
-    T = T.clone()
-    T[:, :3, :3] = U @ Vh
-    T[:, 3] = torch.tensor([0.0, 0.0, 0.0, 1.0], dtype=x.dtype)
-    n = T.shape[0]
-    x = x.clone()
-    x[: 19 * n].view(n, 19)[:, :16] = T.reshape(n, 16)
-    return x
-
-
 def run(solver: str, problem: str, start: int, config: Config = DEFAULT) -> dict:
     """Solve ``problem`` from start ``start`` (0, its only one) with ``solver``, in the configuration ``config``.
 
@@ -200,9 +181,13 @@ def run(solver: str, problem: str, start: int, config: Config = DEFAULT) -> dict
         cost = result.fun.item()
     else:  # scored in float64 on the CPU, so that the digits do not count the rounding of the run's dtype
         pb64 = piazzi.benchmark.get_problem(problem)
-        assert pb64.fun is not None  # every BAL problem has residuals
-        x = on_se3(pb64, result.x.detach().to(device="cpu").to(torch.float64))  # to the CPU first: no float64 on MPS
-        cost = (0.5 * pb64.fun(x).square().sum()).item()
+        assert pb64.fun is not None and pb64.blocks is not None  # every BAL problem has residuals and blocks
+        x = result.x.detach().to(device="cpu").to(torch.float64)  # to the CPU first: no float64 on MPS
+        # The rotations of a float32 run are orthogonal only to float32 precision, about 1e-7. Read as they are in
+        # float64, those slightly non-rigid cameras can fit the data better than any rigid one (float32 runs of lm on
+        # MPS end 5e-7 below the best known cost of bal.trafalgar_21), so the score would count the rounding. On the
+        # nearest rigid cameras, which the manifold's project gives, it does not.
+        cost = (0.5 * pb64.fun(pb64.blocks.manifold.project(x)).square().sum()).item()
     # Rounded down, so that a run just below the threshold (3.96 digits) is unsolved here too.
     lre = cost_digits(pb, cost)
     return {"lre": math.floor(lre * 10) / 10, "converged": bool(result.converged), "evals": evals, "cost": cost}

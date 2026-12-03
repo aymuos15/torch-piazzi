@@ -412,7 +412,7 @@ def dogleg(
     check_tolerances(ftol, gtol, xtol)
     callback = with_progress(callback, verbose)
     linear_solver = resolve_linear_solver(linear_solver)
-    x, shape = check_x0(x0)
+    x, shape = check_x0(x0, manifold)
     limits = parse_bounds((None, None) if bounds is None else bounds, x, shape) if box else None
     # Outside, not "not inside": a NaN in x0 is neither, and reaches the check that the objective is finite at x0.
     if limits is not None and bool(((x < limits[0]) | (x > limits[1])).any()):

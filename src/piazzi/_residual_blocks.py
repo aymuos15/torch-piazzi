@@ -57,6 +57,15 @@ class _BlockManifold(Manifold):
         # The tangent vectors at x that reach y, one per block: they come back in the tangent layout.
         return self._apply(lambda m: m.minus, y, x)
 
+    def project(self, x):
+        # Once per solve, outside vmap: each group's manifold projects its blocks as one batch (n, *shape).
+        out, offset = [], 0
+        for g in self.groups:
+            xb = x.reshape(-1)[offset : offset + g.n * g.size].reshape(g.n, *g.shape)
+            out.append(g.manifold.project(xb).reshape(-1))
+            offset += g.n * g.size
+        return torch.cat(out).reshape(x.shape)
+
     def entry_scale(self, x):
         return self._apply(lambda m: m.entry_scale, x).reshape(x.shape)
 

@@ -233,7 +233,7 @@ def hzcg(
         raise ValueError("max_step must be positive")
     check_tolerances(ftol, 0.0 if gtol is None else gtol, xtol)
     callback = with_progress(callback, verbose)
-    x, shape = check_x0(x0)
+    x, shape = check_x0(x0, manifold)
     manifold = scaled_manifold(manifold, x_scale)
     n_fun_grad = 0
     # At most two search budgets: retain a failed conjugate search through its retry.

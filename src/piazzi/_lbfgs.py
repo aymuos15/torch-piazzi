@@ -190,7 +190,7 @@ def quasi_newton(
         raise ValueError(f"hager_zhang needs c1 < 1/2 and hz_epsilon >= 0, got c1={c1!r}, hz_epsilon={hz_epsilon!r}")
     check_tolerances(ftol, gtol, xtol)
     callback = with_progress(callback, verbose)
-    x, shape = check_x0(x0)
+    x, shape = check_x0(x0, manifold)
     if x_scale is not None and bounds is not None:
         raise ValueError("x_scale does not combine with bounds")
     manifold = scaled_manifold(manifold, x_scale)
