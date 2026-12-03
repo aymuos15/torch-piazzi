@@ -1,0 +1,6 @@
+# Changes to what runs in CI, or to what tells the @claude bot how to behave, need a review from a code owner.
+# The workflows hold the maintainers' Claude tokens (see docs/contributing.md), so a workflow change can leak them.
+# This only has an effect when the branch ruleset for `main` requires review from code owners.
+/.github/        @tvercaut
+/AGENTS.md       @tvercaut
+/CLAUDE.md       @tvercaut
