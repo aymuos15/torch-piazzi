@@ -166,3 +166,18 @@ def test_singular_minimiser_ends_converged(dogleg_type):
     )
     assert res.converged, res.message
     assert res.x.abs().item() < 1e-6
+
+
+@pytest.mark.parametrize("dogleg_type", ["traditional", "subspace"])
+def test_ridge_is_relative_to_each_diagonal_entry(dogleg_type):
+    """Powell badly scaled (MGH 3) from its standard start: ``diag(H)`` spans about ``[1e8, 1e-2]``.
+
+    A ridge of ``mu * mean(diag H)`` on every variable swamped the curvature of ``x[1]``, so every accepted
+    Gauss-Newton step went a small fraction of the way: the run reached ``max_iter`` (1000 iterations) with 2.7
+    correct digits. With ``mu * diag(H)``, as in Ceres, it solves the problem in a few dozen evaluations.
+    """
+    problem = pytest.importorskip("piazzi.benchmark").get_problem("mgh.pb3", dtype=torch.float64)
+    res = piazzi.least_squares(problem.fun, problem.starts[0].clone(), method="dogleg", dogleg_type=dogleg_type)
+    assert res.converged, res.message
+    assert problem.log_relative_error(res.fun.item()) >= 6
+    assert res.n_system + res.n_fun <= 60
