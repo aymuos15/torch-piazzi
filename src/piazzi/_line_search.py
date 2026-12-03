@@ -14,9 +14,9 @@ evaluation counting and graph management stay in the solver.  The common return 
 
 ``g_new_or_None`` is ``None`` only from :func:`armijo_search` when the accepted point came
 from a ``value_fun`` evaluation (the caller must call its full evaluator to get the gradient).
-``first_unmoved`` is ``True`` when the first trial left ``x`` unmoved within the resolution of
-the dtype, which signals a minimiser to working precision when the search was from memory.
-``search_ok`` is ``False`` when no sufficient decrease was found.
+``search_ok`` is ``False`` when no sufficient decrease was found. Only then is ``first_unmoved``
+meaningful: a finite first trial that left ``x`` unmoved within the resolution of the dtype
+can signal a minimiser to working precision when the search was from memory.
 """
 
 from __future__ import annotations
@@ -150,17 +150,18 @@ def armijo_search(
         value_fun: the value-only callable, or ``None``.
 
     Returns:
-        tuple: ``(x_new, f_new, aux_new, g_new_or_None, t, x_first, first_unmoved, search_ok)``
+        tuple: ``(x_new, f_new, aux_new, g_new_or_None, t, x_first, first_unmoved, search_ok)``.
+            ``first_unmoved`` is ``False`` on success and only checked on failure.
     """
     x_new = retract(manifold, x, t * d)
     f_new, aux_new, pending = eval_trial(x_new)
-    first_unmoved = used_memory and math.isfinite(f_new.item()) and unmoved(manifold, x, x_new)
+    f_new_value = first_value = f_new.item()
     x_first = x_new
     n_bt = 0
-    while not _armijo_ok(f_new.item(), f_val + c1 * t * gtd) and n_bt < max_backtracks:
+    while not _armijo_ok(f_new_value, f_val + c1 * t * gtd) and n_bt < max_backtracks:
         reject(pending)
         pending = None  # free the rejected trial's graph before the next forward pass
-        denom = 2.0 * (f_new.item() - f_val - gtd * t)
+        denom = 2.0 * (f_new_value - f_val - gtd * t)
         t_q = -gtd * t * t / denom if denom > 0 else 0.5 * t
         t = min(max(t_q, 0.1 * t), 0.5 * t)
         x_new = retract(manifold, x, t * d)
@@ -168,14 +169,16 @@ def armijo_search(
             f_new, aux_new, pending = eval_trial(x_new)
         else:
             f_new, pending = eval_value(x_new), None
+        f_new_value = f_new.item()
         n_bt += 1
-    if not _armijo_ok(f_new.item(), f_val + c1 * t * gtd):  # no sufficient decrease found
+    if not _armijo_ok(f_new_value, f_val + c1 * t * gtd):  # no sufficient decrease found
+        first_unmoved = used_memory and math.isfinite(first_value) and unmoved(manifold, x, x_first)
         reject(pending)
         return x_new, f_new, aux_new, None, t, x_first, first_unmoved, False
     # Accepted.  Resolve the deferred backward pass, or flag that the caller must re-evaluate.
     # pending is None when the accepted point came from a value_fun evaluation (no graph kept).
     g_new = None if pending is None else accept(pending)
-    return x_new, f_new, aux_new, g_new, t, x_first, first_unmoved, True
+    return x_new, f_new, aux_new, g_new, t, x_first, False, True
 
 
 def wolfe_search(

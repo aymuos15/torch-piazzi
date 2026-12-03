@@ -50,7 +50,7 @@ res = piazzi.pypose.least_squares(fun, x0, method="lm", solver="cholesky", strat
 ```
 
 - `solver` takes `"pinv"`, `"lstsq"`, `"cholesky"` or `"cg"` (or a PyPose solver object), and `strategy` the damping strategy of Levenberg-Marquardt, `"constant"`, `"adaptive"` or `"trust_region"` (or a PyPose strategy object). `solver_options` and `strategy_options` hold their constructor arguments.
-- `x0` can be a `pypose.LieTensor`: PyPose then updates it on the left, `X <- Exp(delta) X`, and `fun` receives a `LieTensor`. This takes the place of `manifold=`, which this wrapper does not accept: PyPose applies its own updates, so a {class}`piazzi.Manifold` cannot be used.
+- With a plain tensor `x0`, `manifold=` and `x_scale=` use a fixed tangent chart. With a `pypose.LieTensor`, PyPose updates it on the left, `X <- Exp(delta) X`, and `fun` receives a `LieTensor`. The native path does not combine with the chart options.
 - Everything runs on the device and in the dtype of `x0`, including PyPose's linear solves (piazzi's native solvers solve in float64 on the CPU by default).
 - The cost is `0.5 * sum(r^2)` as in {func}`piazzi.least_squares` (PyPose's own loss is twice that), and `callback(info)` works as for the native solvers. Robust kernels and weights are not wrapped.
 
@@ -69,7 +69,7 @@ PyPose's Gauss-Newton and Levenberg-Marquardt are the same algorithms as {func}`
 
 - Nothing leaves PyTorch: `fun` and the solver run on the device and in the dtype of `x0`, with gradients, Hessians and Hessian-vector products from autograd (the Newton-type and trust-region methods need a twice-differentiable objective).
 - `has_aux`, and `callback(info)` with the value and `aux` at each iterate, work as for the native solvers. torchmin's own callback only receives `x`; the wrapper looks the value up among the evaluations it has made, so the callback costs no extra evaluation.
-- `manifold=` raises {class}`ValueError`: torchmin has no retraction. Use {func}`piazzi.lbfgs` for manifolds.
+- `manifold=` and `x_scale=` use a fixed tangent chart. The objective, callbacks and public result use ambient points; `raw.x` remains in tangent coordinates.
 - Every evaluation torchmin makes is a value-and-gradient one, so `n_fun_grad` is the number of calls to `fun`, and `n_fun` and `n_system` are zero: Hessian-vector products are backward passes through the graph kept from an evaluation, which the wrapper cannot see, so they are not counted.
 - `result.converged` is torchmin's `success` and a finite value, plus a check of the gradient at the result (at most `options["gtol"]`, or torchmin's default for the method, or 1e-3 of the gradient at `x0`). BFGS, L-BFGS, Newton-CG and Newton-exact also report success when a step or a decrease falls below `xtol`; a stall at a large gradient is reported as not converged, and `message` says so. They stop before moving to the last trial point, so `x` can then differ from the last `info.x` the callback saw.
 

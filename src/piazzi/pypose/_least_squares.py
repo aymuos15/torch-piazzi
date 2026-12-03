@@ -11,6 +11,8 @@ import torch
 from torch import nn
 
 from .._common import Callback, IterationInfo, OptimizeResult, detach_tree, split_aux
+from .._fixed_anchor import FixedAnchor
+from .._manifolds import Manifold, XScale
 
 __all__ = ["least_squares"]
 
@@ -108,6 +110,8 @@ def least_squares(
     reject: int | None = None,
     vectorize: bool = True,
     has_aux: bool = False,
+    manifold: Manifold | None = None,
+    x_scale: XScale | None = None,
     max_iter: int = 100,
     step_tol: float = 1e-5,
     callback: Callback | None = None,
@@ -123,7 +127,9 @@ def least_squares(
 
     ``x0`` is either a plain tensor, updated by addition, or a ``pypose.LieTensor``, updated
     on the left by PyPose, ``X <- Exp(delta) X``, so ``fun`` receives a ``LieTensor`` and the
-    result ``x`` is one. This replaces ``manifold=``: a :class:`piazzi.Manifold` cannot be used.
+    result ``x`` is one. With a plain tensor, ``manifold`` and ``x_scale`` use a fixed tangent
+    chart at ``x0``; ``fun``, callbacks and the public result receive ambient points.
+    A ``LieTensor`` cannot combine its native retraction with this chart.
 
     PyPose has no stopping rules: its ``step`` takes one step and returns the loss. The wrapper
     runs up to ``max_iter`` steps and applies piazzi's rules to the loss each returns:
@@ -179,6 +185,10 @@ def least_squares(
             Default: ``True``
         has_aux (bool, optional): whether ``fun`` also returns an auxiliary output (any tree of
             tensors), returned detached in ``result.aux`` and ``info.aux``. Default: ``False``
+        manifold (Manifold, optional): a fixed-anchor parametrisation for a plain tensor ``x0``.
+            Default: ``None``
+        x_scale (float or Tensor, optional): positive scale in the tangent coordinates, a
+            scalar or one entry per tangent parameter. Default: ``None``
         max_iter (int, optional): maximum number of PyPose steps. Default: ``100``
         step_tol (float, optional): convergence tolerance on the size of an accepted step, relative to
             ``max|x|`` (absolute in the tangent space of a ``LieTensor``).
@@ -212,6 +222,12 @@ def least_squares(
         raise ValueError("strategy, strategy_options and reject apply to method='lm' only")
     if max_iter < 0:
         raise ValueError("max_iter must be non-negative")
+    chart = None
+    if manifold is not None or x_scale is not None:
+        if isinstance(x0, pp.LieTensor):
+            raise ValueError("manifold= and x_scale= require a plain Tensor x0; LieTensor uses PyPose's retraction")
+        chart = FixedAnchor(x0, manifold, x_scale)
+        fun, x0, callback = chart.wrap_fun(fun), chart.x0, chart.wrap_callback(callback)
 
     pp_solver = _make(_SOLVERS, pp.optim.solver, "solver", solver, solver_options)
     if pp_solver is None:  # PyPose's default: PINV for Gauss-Newton, Cholesky for Levenberg-Marquardt
@@ -234,6 +250,10 @@ def least_squares(
     def current():
         return model.x.detach().clone()
 
+    def result(cost_t, aux, n_iter, converged, message):
+        output = _result(model, opt, cost_t, aux, n_iter, converged, message, current())
+        return output if chart is None else chart.result(output)
+
     def tangent_step(x_new, x_old):
         if is_lie:
             return (x_new @ x_old.Inv()).Log().tensor().abs().max().item()
@@ -247,9 +267,9 @@ def least_squares(
     cost = float(cost_t)
     n_iter, converged, message = 0, False, f"reached max_iter={max_iter}"
     if not math.isfinite(cost):
-        return _result(model, opt, cost_t, aux, 0, False, "the cost at x0 is not finite", current())
+        return result(cost_t, aux, 0, False, "the cost at x0 is not finite")
     if cost == 0.0:
-        return _result(model, opt, cost_t, aux, 0, True, "the cost is zero", current())
+        return result(cost_t, aux, 0, True, "the cost is zero")
 
     for it in range(max_iter):
         x_old, cost_old, cost_old_t, aux_old = current(), cost, cost_t, aux
@@ -310,7 +330,7 @@ def least_squares(
                 stop = True
         if stop:
             break
-    return _result(model, opt, cost_t, aux, n_iter, converged, message, current())
+    return result(cost_t, aux, n_iter, converged, message)
 
 
 def _result(model, opt, cost_t, aux, n_iter, converged, message, x):

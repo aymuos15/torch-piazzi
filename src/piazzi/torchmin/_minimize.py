@@ -12,7 +12,8 @@ import torch
 import torchmin
 
 from .._common import Callback, IterationInfo, OptimizeResult, check_x0, detach_tree, split_aux
-from .._manifolds import Manifold
+from .._fixed_anchor import FixedAnchor
+from .._manifolds import Manifold, XScale
 
 __all__ = ["METHODS", "minimize"]
 
@@ -61,6 +62,7 @@ def minimize(
     *,
     has_aux: bool = False,
     manifold: Manifold | None = None,
+    x_scale: XScale | None = None,
     callback: Callback | None = None,
     options: dict[str, Any] | None = None,
 ) -> OptimizeResult:
@@ -85,9 +87,11 @@ def minimize(
     Keyword Args:
         has_aux (bool, optional): whether ``fun`` also returns an auxiliary output (any tree
             of tensors), returned detached in ``result.aux`` and ``info.aux``. Default: ``False``
-        manifold (Manifold, optional): not supported, since torchmin has no retraction: giving
-            one raises :class:`ValueError`. Use :func:`piazzi.lbfgs` for manifolds.
+        manifold (Manifold, optional): an ambient parametrisation through a fixed tangent chart
+            at ``x0``. The objective, callbacks and public result receive ambient points.
             Default: ``None``
+        x_scale (float or Tensor, optional): positive scale in the tangent coordinates, a
+            scalar or one entry per tangent parameter. Default: ``None``
         callback (Callable, optional): called after every iteration with an
             :class:`piazzi.IterationInfo` (tensors, with the evaluation counts so far), as for
             the native solvers; returning ``True`` stops the run. ``info.accepted`` is
@@ -132,8 +136,6 @@ def minimize(
         >>> res.x
         tensor([1.0000, 1.0000], dtype=torch.float64)
     """
-    if manifold is not None:
-        raise ValueError("manifold= is not supported by piazzi.torchmin; use method='lbfgs'")
     if not isinstance(method, str) or method.lower() not in METHODS:
         raise ValueError(f"method must be one of {list(METHODS)}, got {method!r}")
     method = method.lower()
@@ -141,6 +143,10 @@ def minimize(
     for key in ("callback", "return_all"):
         if key in options:
             raise ValueError(f"options[{key!r}] is not supported: pass callback= to piazzi.torchmin.minimize")
+    chart = None
+    if manifold is not None or x_scale is not None:
+        chart = FixedAnchor(x0, manifold, x_scale)
+        fun, x0, callback = chart.wrap_fun(fun), chart.x0, chart.wrap_callback(callback)
     like, shape = check_x0(x0)  # like: an owned flat copy
     counts = {"fg": 0}
     first_grad: list[float] = []  # max-norm of the gradient at x0, the scale for the convergence check
@@ -228,7 +234,7 @@ def minimize(
         if not gmax <= limit:
             converged = False
             message += f" (but the gradient max-norm is {gmax:.2e}, above {limit:.2e}: not a minimiser)"
-    return OptimizeResult(
+    result = OptimizeResult(
         x=xflat.reshape(shape),
         fun=loss,
         aux=_clone_tree(aux),
@@ -240,3 +246,4 @@ def minimize(
         message=message,
         raw=res,
     )
+    return result if chart is None else chart.result(result)

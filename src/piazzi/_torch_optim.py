@@ -114,9 +114,10 @@ def torch_optimizer(
         _, loss, grad, _ = evaluate()
         if not usable(loss, grad):
             # A non-finite value (or gradient) is an uphill step to the optimiser. Returned as it is, NaN
-            # compares false everywhere and leaves torch's strong Wolfe bracket empty, which raises an
-            # IndexError (torch/optim/lbfgs.py, _strong_wolfe), and +inf makes its cubic interpolation return
-            # a NaN step. A large finite value above the current one, with a zero gradient, makes it shrink.
+            # compares false everywhere, so torch's strong Wolfe search picks low_pos = 1 for a one-element
+            # bracket and raises an IndexError (torch/optim/lbfgs.py, _strong_wolfe), and +inf makes its cubic
+            # interpolation return a NaN step (https://github.com/pytorch/pytorch/issues/207480; remove this
+            # once fixed). A large finite value above the current one, with a zero gradient, makes it shrink.
             param.grad = torch.zeros_like(param)
             # (Clamped, so that it cannot overflow to inf in float32.)
             return (f + 10 * (f.abs() + 1)).clamp(max=torch.finfo(f.dtype).max)
