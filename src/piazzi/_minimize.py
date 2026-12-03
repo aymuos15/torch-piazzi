@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 from collections.abc import Callable
 from typing import Any
 
@@ -82,10 +83,11 @@ def minimize(
     ``max_eval`` (default ``max_iter * 5 // 4``) and its ``tolerance_grad`` and
     ``tolerance_change`` tests applied to the whole run, so it follows the same path as a
     single upstream ``step`` call. The point its line search accepts is not evaluated twice.
-    ``result.raw`` is the optimiser. With ``manifold`` or ``x_scale``, a
-    :class:`torch.optim.Optimizer` works in tangent coordinates about the fixed anchor ``x0``.
-    ``fun``, the callback and ``result.x`` see ambient points; the parameters in ``result.raw``
-    remain tangent vectors. The tangent space must have at least one free parameter.
+    ``result.raw`` is the optimiser. :class:`torch.optim.Optimizer` methods have neither ``x_scale``
+    nor manifolds of their own: with ``x_scale`` alone, the optimiser works in ``y = x / x_scale``, an
+    exact change of variables; with ``manifold``, it works in the tangent coordinates of a chart fixed
+    at ``x0``, reliable only near ``x0`` (see the manifolds guide). ``fun``, the callback and
+    ``result.x`` see ``x``; the parameters in ``result.raw`` are the optimiser's own variables.
 
     The result and every :class:`piazzi.IterationInfo` count the evaluations by kind, since
     their costs differ: ``n_fun_grad`` for value-and-gradient evaluations and ``n_fun`` for
@@ -114,11 +116,13 @@ def minimize(
             of tensors), returned detached in ``result.aux`` and ``info.aux``.
             Default: ``False``
         manifold (Manifold, optional): keeps ``x`` on a manifold such as
-            :class:`piazzi.SE3`; see :func:`piazzi.lbfgs`. A :class:`torch.optim.Optimizer` uses
-            a fixed-anchor chart. Default: ``None``
+            :class:`piazzi.SE3`; see :func:`piazzi.lbfgs`. A :class:`torch.optim.Optimizer` and the
+            pytorch-minimize methods work in a chart fixed at ``x0``. Default: ``None``
         x_scale (float or Tensor, optional): the characteristic size of each variable, as in
             :func:`scipy.optimize.least_squares`; see :func:`piazzi.lbfgs`.
-            Supported by native L-BFGS, BFGS and HZCG, torchmin and :class:`torch.optim.Optimizer` methods.
+            Supported by every method that takes the keyword: the native ``"lbfgs"``, ``"bfgs"``
+            and ``"hzcg"``, the pytorch-minimize methods and :class:`torch.optim.Optimizer` methods
+            (the last two by an exact change of variables, or in the chart with a manifold).
             It does not combine with ``bounds``. Default: ``None``
         bounds (tuple or Tensor, optional): as in :func:`piazzi.lbfgs`: ``(lb, ub)``, an ``(n, 2)`` tensor or a
             :class:`scipy.optimize.Bounds`, to
@@ -174,7 +178,8 @@ def minimize(
         raise ValueError(f"method must be one of {sorted(MINIMIZE_METHODS)}, got {method!r}")
     extra: dict[str, Any] = {} if manifold is None else {"manifold": manifold}  # methods need not know manifolds
     if x_scale is not None:
-        if key not in ("lbfgs", "bfgs", "hzcg") and not key.startswith("torchmin-"):
+        # A method supports x_scale if it takes the keyword: the native ones and those of the backends do.
+        if "x_scale" not in inspect.signature(MINIMIZE_METHODS[key]).parameters:
             raise ValueError(f"x_scale= is not supported with method={method!r}")
         extra["x_scale"] = x_scale
     if bounds is not None:

@@ -130,3 +130,51 @@ def test_scipy_nelder_mead_in_a_chart_starts_from_a_unit_sized_simplex():
     ref = pzs.minimize(fun, x0, "Nelder-Mead", manifold=manifold, options={**options, "initial_simplex": simplex})
     assert torch.equal(res.x, ref.x) and res.n_fun == ref.n_fun
     assert res.converged and torch.allclose(res.x, target, atol=1e-4, rtol=0)
+
+
+@pytest.mark.parametrize("method", ["torch-lbfgs", "torch-adam", "torchmin-bfgs", "torchmin-trust-exact", "lbfgs"])
+def test_x_scale_on_plain_vectors_is_an_exact_change_of_variables(method):
+    # Backends with no x_scale of their own work in y = x / x_scale, with x = x0 + x_scale * (y - y0): the run must
+    # be the one on that objective in y, and fun must receive x0 itself first. (The native lbfgs, which scales its
+    # tangent steps instead, is here to check that the capability test lets it through.)
+    if method.startswith("torchmin-") and find_spec("torchmin") is None:
+        pytest.skip("pytorch-minimize is not installed")
+    x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
+    scale = torch.tensor([10.0, 0.1], dtype=torch.float64)
+
+    def rosen(x):
+        return 100 * (x[1] - x[0] ** 2) ** 2 + (1 - x[0]) ** 2
+
+    seen = []
+
+    def recording(x):
+        seen.append(x.detach().clone())
+        return rosen(x)
+
+    if method == "torch-lbfgs":
+        solver, options = torch.optim.LBFGS, {"line_search_fn": "strong_wolfe", "max_iter": 200}
+    elif method == "torch-adam":
+        solver, options = torch.optim.Adam, {"lr": 1e-2, "max_iter": 50}
+    else:
+        solver, options = method, {}
+    res = piazzi.minimize(recording, x0, solver, x_scale=scale, options=options)
+    if method == "lbfgs":
+        assert res.converged
+        return
+    y0 = x0 / scale
+    ref = piazzi.minimize(lambda y: rosen(x0 + scale * (y - y0)), y0, solver, options=options)
+    assert torch.equal(seen[0], x0)
+    torch.testing.assert_close(res.x, x0 + scale * (ref.x - y0))
+    assert (res.n_iter, res.n_fun_grad) == (ref.n_iter, ref.n_fun_grad)
+
+
+def test_minimize_rejects_x_scale_for_a_method_without_it():
+    def plain(fun, x0, *, has_aux, callback):
+        raise AssertionError("not called")
+
+    piazzi.MINIMIZE_METHODS["plain_x_scale_test"] = plain
+    try:
+        with pytest.raises(ValueError, match="x_scale= is not supported"):
+            piazzi.minimize(torch.sum, torch.ones(2), "plain_x_scale_test", x_scale=2.0)
+    finally:
+        del piazzi.MINIMIZE_METHODS["plain_x_scale_test"]

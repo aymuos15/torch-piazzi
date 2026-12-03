@@ -21,7 +21,7 @@ import torch
 from ._common import Callback, IterationInfo, OptimizeResult, check_x0
 from ._manifolds import Euclidean, Manifold, Scaled, XScale, scaled_manifold
 
-__all__ = ["FixedAnchor", "ScaledVariables"]
+__all__ = ["FixedAnchor", "ScaledVariables", "chart_for"]
 
 
 class _Chart:
@@ -102,3 +102,19 @@ class FixedAnchor(_Chart):
 
     def point(self, y: torch.Tensor) -> torch.Tensor:
         return self.manifold.plus(self.anchor, y.reshape(-1)).reshape(self.shape).clone()
+
+
+def chart_for(
+    x0: torch.Tensor, manifold: Manifold | None, x_scale: XScale | None
+) -> ScaledVariables | FixedAnchor | None:
+    """The chart for a backend with neither ``x_scale`` nor manifolds of its own, or ``None`` if none is needed.
+
+    :class:`piazzi.Euclidean` counts as no manifold. ``x_scale`` alone is an exact change of variables
+    (:class:`ScaledVariables`); a manifold needs a chart fixed at ``x0`` (:class:`FixedAnchor`), which ``x_scale``
+    then scales.
+    """
+    if type(manifold) is Euclidean:
+        manifold = None
+    if manifold is None:
+        return None if x_scale is None else ScaledVariables(x0, x_scale)
+    return FixedAnchor(x0, manifold, x_scale)

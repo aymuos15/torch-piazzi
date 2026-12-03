@@ -8,7 +8,7 @@ from typing import Any, cast
 
 import torch
 
-from ._charts import FixedAnchor
+from ._charts import chart_for
 from ._common import Callback, IterationInfo, OptimizeResult, check_x0, detach_tree, split_aux
 from ._manifolds import Manifold, XScale
 
@@ -53,11 +53,10 @@ def torch_optimizer(
     ends the run with ``converged=False`` and a message, also at the best point; any other exception, and
     every exception raised by ``fun``, propagates.
     """
-    chart = None
-    if manifold is None and x_scale is None:
+    chart = chart_for(x0, manifold, x_scale)  # torch.optim has neither x_scale nor manifolds of its own
+    if chart is None:
         x, shape = check_x0(x0)
     else:
-        chart = FixedAnchor(x0, manifold, x_scale)
         x, shape = chart.x0, chart.x0.shape
         fun = chart.wrap_fun(fun)
         callback = chart.wrap_callback(callback)

@@ -114,9 +114,9 @@ The wrappers of other libraries ({doc}`backends` and {doc}`torch-optim`) keep pi
 | Backend | `x_scale` | `manifold=` |
 |---|---|---|
 | {func}`piazzi.scipy.least_squares` | SciPy's own, including `"jac"` | fixed chart at `x0` |
-| {func}`piazzi.scipy.minimize` | exact change of variables, `y = x / x_scale` | fixed chart at `x0` |
+| {func}`piazzi.scipy.minimize` | exact change of variables, `y = x / x_scale` (scaled tangent coordinates with a manifold) | fixed chart at `x0` |
 | {func}`piazzi.pypose.least_squares` | exact change of variables, plain vectors only | PyPose's own Lie group updates, where they are the manifold's `plus`; otherwise an error |
-| pytorch-minimize, `torch.optim` | fixed chart at `x0` (scaled tangent coordinates) | fixed chart at `x0` |
+| pytorch-minimize, `torch.optim` | exact change of variables (scaled tangent coordinates with a manifold) | fixed chart at `x0` |
 
 **PyPose's own updates.** PyPose updates a `LieTensor` on the left with the group exponential, `X <- Exp(delta) X`, and re-centres its chart at every step, as piazzi does. {func}`piazzi.pypose.least_squares` converts the point to a `LieTensor` and back when that update is exactly the manifold's `plus`: {class}`piazzi.pypose.SE3` (`SE3(side="left", retraction="exp")`, with or without a pivot) and {class}`piazzi.pypose.SO3` (`SO3(side="left")`). Any other manifold, the default `SE3()` included, raises rather than being emulated.
 

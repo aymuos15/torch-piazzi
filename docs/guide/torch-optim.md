@@ -13,10 +13,6 @@ Each iteration is one optimiser step, so `callback` sees every iterate. {class}`
 
 A non-finite value or gradient (a correlation of a constant image, say) is treated as an uphill step. Torch's own strong-Wolfe line search raises an `IndexError` on NaN, so the objective passed to it reports a large finite value and a zero gradient there, and the line search shrinks the step and goes on. A run that ends on a non-finite point (the optimisers without a line search can step onto one) stops with the message `"non-finite value"`, and one whose line search gives up without moving with `"line search failed: non-finite value"`, both with `converged=False` and the best point so far. Neither returns a non-finite point. An exception raised by the optimiser after it met a non-finite point (torch's search can fail on one) ends the run the same way, with its message; any other exception, and every one raised by your function, propagates. A wrong option, say, is an error and not a result.
 
-With `manifold=` or `x_scale=`, `torch.optim` methods work in a fixed tangent
-chart anchored at `x0`. The objective, callbacks and `result.x` see ambient
-points; `result.raw` holds the optimiser and its tangent parameters. The
-anchor stays fixed for the whole run, so the chart is most useful for local
-fits. Bounds are still unsupported by this backend.
+`torch.optim` has neither `x_scale` nor manifolds of its own, so the wrapper changes the variables the optimiser sees (see [Third-party backends](manifolds.md#third-party-backends)). With `x_scale=` alone, it works in `y = x / x_scale`, an exact change of variables. With `manifold=`, it works in the tangent coordinates `delta` of a chart fixed at `x0`, `x = manifold.plus(x0, delta)`, reliable only near `x0`, so suited to local fits. The objective, callbacks and `result.x` see `x`; `result.raw` holds the optimiser and its own variables. Bounds are not supported by this backend.
 
 The {doc}`Rosenbrock notebook <../examples/rosenbrock>` compares piazzi's L-BFGS with PyTorch's, with and without the strong-Wolfe line search.
