@@ -325,7 +325,7 @@ def dogleg(
     check_tolerances(ftol, gtol, xtol)
     callback = with_progress(callback, verbose)
     linear_solver = resolve_linear_solver(linear_solver)
-    x, shape = check_x0(x0)
+    x, shape = check_x0(x0, manifold)
     counts = {"sys": 0, "f": 0, "linear": 0}
 
     def count_linear(iterations):

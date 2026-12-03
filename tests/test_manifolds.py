@@ -159,8 +159,83 @@ def test_a_step_below_the_resolution_leaves_x_exactly_unchanged(manifold, dtype)
     if manifold.ambient_shape == (3, 3):
         x = x[:3, :3]
     for size in (0.0, 1e-3 * torch.finfo(dtype).eps):
-        d = torch.full((manifold.tangent_size(x),), size, dtype=dtype)
+        d = torch.zeros(manifold.tangent_size(x), dtype=dtype)
+        d[-3:] = size  # the rotation only: a translation step, however small, may legitimately move a small t
         assert manifold.plus(x, d).equal(x)
+
+
+def nearly_rotation(seed, size, dtype=D):
+    """A rotation times I + E, with E symmetric of entries about ``size``, and the rotation itself."""
+    g = torch.Generator().manual_seed(seed)
+    R = piazzi.so3_exp(torch.randn(3, generator=g, dtype=D))
+    E = torch.randn(3, 3, generator=g, dtype=D)
+    return (R @ (torch.eye(3, dtype=D) + size * (E + E.T) / 2)).to(dtype), R.to(dtype)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("size", [1e-5, 1e-2, 0.5])
+def test_so3_project_gives_the_polar_factor(dtype, size):
+    A, _ = nearly_rotation(0, size, dtype)
+    Q = piazzi.SO3().project(A)
+    U, _, Vh = torch.linalg.svd(A.double())
+    eps = torch.finfo(dtype).eps
+    torch.testing.assert_close(Q.double(), U @ Vh, atol=20 * eps, rtol=0)
+    assert (Q.T @ Q - torch.eye(3, dtype=dtype)).abs().max().item() <= 8 * eps
+    assert Q.shape == A.shape and Q.dtype == dtype
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_project_leaves_a_rotation_unchanged(dtype):
+    R = piazzi.so3_exp(torch.tensor([0.3, -1.2, 2.0], dtype=dtype))
+    assert piazzi.SO3().project(R).equal(R)
+    T = random_pose(4).to(dtype)
+    assert piazzi.SE3().project(T).equal(T)
+    assert piazzi.SE3().project(T.reshape(-1)).equal(T.reshape(-1))
+    M = piazzi.Product(piazzi.SE3(), piazzi.Euclidean(2))
+    x = M.join(T, torch.tensor([1e-30, -7.0], dtype=dtype))
+    assert M.project(x).equal(x)
+
+
+def test_project_batches_and_fixes_the_last_row():
+    A = torch.stack([nearly_rotation(s, 1e-3)[0] for s in range(4)])
+    Q = piazzi.SO3().project(A)
+    for a, q in zip(A, Q, strict=True):
+        assert q.equal(piazzi.SO3().project(a))
+    T = torch.eye(4, dtype=D)
+    T[:3, :3], T[:3, 3], T[3] = A[0], torch.tensor([1.0, 2.0, 3.0], dtype=D), torch.tensor([1e-9, 0, 0, 1], dtype=D)
+    P = piazzi.SE3().project(T)
+    assert P[:3, :3].equal(Q[0]) and P[:3, 3].equal(T[:3, 3]) and P[3].tolist() == [0.0, 0.0, 0.0, 1.0]
+
+
+def test_project_rejects_a_reflection():
+    with pytest.raises(ValueError, match="determinant"):
+        piazzi.SO3().project(-torch.eye(3, dtype=D))
+    with pytest.raises(ValueError, match="not finite"):
+        piazzi.SO3().project(torch.full((3, 3), math.nan, dtype=D))
+
+
+@pytest.mark.parametrize("method", ["lm", "gn", "dogleg", "lbfgs"])  # hzcg stalls here even from a rotation
+def test_a_slightly_non_orthogonal_x0_is_projected(method):
+    # Review of #126: a float32 rotation refined in float64 is orthogonal only to about 1e-7. Here it fits the data
+    # exactly (they come from A = R (I + E)), so without projecting x0 every solver reported converged=True at x0,
+    # "gradient is zero", although x0 is not a rotation; and a trial plus(x0, t d) jumps onto SO(3) by an amount that
+    # does not shrink with t. The solvers now start from the nearest rotation and reach the constrained optimum.
+    A, _ = nearly_rotation(5, 1e-7)
+    P = torch.randn(30, 3, dtype=D, generator=torch.Generator().manual_seed(6))
+    Q = P @ A.T
+
+    def residual(R):
+        return (P @ R.T - Q).reshape(-1)
+
+    M = piazzi.SO3()
+    if method in ("lm", "gn", "dogleg"):
+        res = piazzi.least_squares(residual, A, method=method, manifold=M)
+    else:
+        res = piazzi.minimize(lambda R: 0.5 * residual(R).square().sum(), A, method=method, manifold=M)
+    assert res.converged, res.message
+    assert (res.x.T @ res.x - torch.eye(3, dtype=D)).abs().max().item() < 1e-14
+    U, _, Vh = torch.linalg.svd(Q.T @ P)  # Procrustes: the optimal rotation is the polar factor of Q^T P
+    torch.testing.assert_close(res.x, U @ Vh, atol=1e-10, rtol=0)
 
 
 def test_reorthonormalisation_in_vmap():

@@ -157,6 +157,29 @@ class Manifold:
         """
         return x.abs()
 
+    def project(self, x: torch.Tensor) -> torch.Tensor:
+        """The point of the manifold nearest to ``x``: what the solvers start from when given ``x0 = x``.
+
+        The solvers call it once, on ``x0``, before evaluating anything, so that a starting point that is only roughly
+        on the manifold (a rotation rounded in float32 and refined in float64, say) does not make the first step
+        jump back onto it, a jump that the step's model does not predict and that does not shrink with the step.
+        ``plus`` then keeps the point on the manifold. A point already on it to working precision must come back
+        unchanged, bit for bit. Optional: the default returns ``x``, which suits manifolds whose ``plus`` does not
+        correct the point (:class:`piazzi.Euclidean`, :class:`piazzi.Subset`).
+
+        Args:
+            x (Tensor): a point, flattened or in ``ambient_shape``, or a batch of points of shape
+                ``(n, *ambient_shape)``.
+
+        Returns:
+            Tensor: the projected point or points, with the shape of ``x``.
+
+        Raises:
+            ValueError: if ``x`` cannot be projected (for :class:`piazzi.SO3`, a matrix with a determinant that is not
+                positive).
+        """
+        return x
+
 
 class Euclidean(Manifold):
     """Plain vector space, with ``plus(x, delta) = x + delta``.
@@ -321,6 +344,51 @@ def _orthonormalise(M: torch.Tensor, R: torch.Tensor) -> torch.Tensor:
     return torch.where(unchanged, M, corrected)
 
 
+def _cross(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    ax, ay, az = a.unbind(-1)
+    bx, by, bz = b.unbind(-1)
+    return torch.stack([ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx], -1)
+
+
+# A rotation is returned unchanged by _project_rotations when max abs(M^T M - I) is within this many eps: the
+# Newton-Schulz step of plus then moves it by about half that, well below the solvers' resolution (RESOLUTION_ULPS).
+_ORTHOGONAL_ULPS = 8
+_POLAR_MAX_ITER = 30
+
+
+def _project_rotations(M: torch.Tensor) -> torch.Tensor:
+    """The nearest rotations (polar factors) of ``(n, 3, 3)`` matrices with positive determinants.
+
+    Newton's iteration for the polar decomposition, ``X <- (g X + (g X)^-T) / 2``, with the determinant scaling
+    ``g = abs(det X)^(-1/3)`` (Higham, *Functions of Matrices*, 2008, section 8.6): it converges quadratically from any
+    nonsingular matrix, here in a few iterations. ``X^-T`` comes from cross products of the columns, so there is no
+    inverse, SVD or float64 (MPS has neither float64 nor an SVD). Matrices already orthogonal to
+    ``_ORTHOGONAL_ULPS`` eps come back unchanged. Runs once per solve (it syncs to test convergence).
+    """
+    eps = torch.finfo(M.dtype).eps
+    if M.numel() == 0:
+        return M
+    if not bool(torch.isfinite(M).all()):
+        raise ValueError("a rotation of x0 is not finite")
+    c1, c2, c3 = M.unbind(-1)
+    if not bool(((c1 * _cross(c2, c3)).sum(-1) > 0).all()):
+        raise ValueError("a rotation of x0 has a determinant that is not positive: it is not near a rotation")
+    eye = torch.eye(3, dtype=M.dtype, device=M.device)
+    ok = (M.mT @ M - eye).abs().amax((-2, -1)) <= _ORTHOGONAL_ULPS * eps
+    X = M
+    for _ in range(_POLAR_MAX_ITER):
+        c1, c2, c3 = X.unbind(-1)
+        cof = torch.stack([_cross(c2, c3), _cross(c3, c1), _cross(c1, c2)], -1)  # det(X) X^-T
+        det = (c1 * cof[..., 0]).sum(-1)[..., None, None]
+        g = det.abs().pow(-1 / 3)
+        X_new = 0.5 * (g * X + cof / (g * det))
+        moved = (X_new - X).abs().max().item()
+        X = X_new
+        if moved <= 4 * eps:
+            break
+    return torch.where(ok[..., None, None], M, X)
+
+
 def _se3_exp_parts(xi: torch.Tensor, screw: bool):
     rho, omega = xi[..., :3], xi[..., 3:]
     A, B, C = _exp_coeffs(omega)
@@ -447,8 +515,9 @@ class SO3(Manifold):
     ``plus`` composes the rotation with ``so3_exp(delta)`` and then applies one Newton-Schulz step of the polar
     decomposition, ``R <- 1.5 R - 0.5 R R^T R``, so that rounding errors do not accumulate over the updates: the result
     stays orthogonal to working precision however many times ``plus`` is called, in float32 as in float64. The step
-    does not change the derivative of ``plus`` at ``delta = 0``. It only corrects rounding errors: give a starting point
-    that is a rotation to working precision.
+    does not change the derivative of ``plus`` at ``delta = 0``. It only corrects rounding errors, so the solvers first
+    move ``x0`` to the nearest rotation with :meth:`project` (a float32 rotation refined in float64, for example, is
+    only orthogonal to about ``1e-7``); a rotation that is orthogonal to working precision is left unchanged.
 
     Args:
         side (str, optional): ``"right"`` gives ``plus(R, w) = R @ so3_exp(w)``, a rotation
@@ -474,6 +543,14 @@ class SO3(Manifold):
     def minus(self, y, x):
         Rx, Ry = x.reshape(3, 3), y.reshape(3, 3)
         return so3_log(Rx.T @ Ry if self.side == "right" else Ry @ Rx.T)
+
+    def project(self, x):
+        """The nearest rotation (the polar factor), or ``x`` itself if it is orthogonal to working precision.
+
+        Raises:
+            ValueError: if a matrix is not finite or its determinant is not positive.
+        """
+        return _project_rotations(x.reshape(-1, 3, 3)).reshape(x.shape)
 
     def entry_scale(self, x):
         return torch.ones_like(x)  # rows of norm 1
@@ -555,6 +632,21 @@ class SE3(Manifold):
         if self.retraction == "exp":
             dt = torch.linalg.solve(_se3_V(omega), dt)
         return torch.cat([dt, omega])
+
+    def project(self, x):
+        """``x`` with its rotation block replaced by the nearest rotation and its last row by ``[0, 0, 0, 1]``.
+
+        A rotation block that is orthogonal to working precision, and a last row that is already ``[0, 0, 0, 1]``, are
+        left unchanged.
+
+        Raises:
+            ValueError: if a rotation block is not finite or its determinant is not positive.
+        """
+        T = x.reshape(-1, 4, 4)
+        R = _project_rotations(T[:, :3, :3])
+        last = torch.zeros_like(T[:, 3:])
+        last[..., 3] = 1
+        return torch.cat([torch.cat([R, T[:, :3, 3:]], -1), last], -2).reshape(x.shape)
 
     def entry_scale(self, x):
         # Rotation entries (and the constant bottom row) at 1; the translation at the size of
@@ -642,6 +734,17 @@ class Product(Manifold):
         pairs = zip(self.manifolds, self._blocks(y), self._blocks(x), strict=True)
         return torch.cat([m.minus(by, bx).reshape(-1) for m, by, bx in pairs])
 
+    def project(self, x):
+        # x is one flat point or a batch (n, ambient_size): project each factor's block over the batch.
+        points = x.reshape(-1, self.ambient_size)
+        shapes = [cast(tuple[int, ...], m.ambient_shape) for m in self.manifolds]  # fixed: checked in __init__
+        blocks = points.split(self.sizes, dim=-1)
+        out = [
+            m.project(b.reshape(-1, *s)).reshape(b.shape)
+            for m, b, s in zip(self.manifolds, blocks, shapes, strict=True)
+        ]
+        return torch.cat(out, -1).reshape(x.shape)
+
     def entry_scale(self, x):
         blocks = zip(self.manifolds, self._blocks(x), strict=True)
         return torch.cat([m.entry_scale(b).reshape(-1) for m, b in blocks]).reshape(x.shape)
@@ -714,6 +817,9 @@ class Scaled(Manifold):
     def minus(self, y, x):
         delta = self.manifold.minus(y, x)
         return delta / self._scale_for(x, delta)
+
+    def project(self, x):
+        return self.manifold.project(x)
 
     def entry_scale(self, x):
         return self.manifold.entry_scale(x)
