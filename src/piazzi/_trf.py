@@ -361,7 +361,10 @@ def trf(
         if not bool(((x >= lb) & (x <= ub)).all()):
             raise ValueError("x0 is infeasible: it lies outside the bounds")
         x = _make_strictly_feasible(x, lb, ub, rstep=max(1e-10, 8 * torch.finfo(x.dtype).eps))
-    counts = {"sys": 0, "f": 0}
+    counts = {"sys": 0, "f": 0, "linear": 0}
+
+    def count_linear(iterations):
+        counts["linear"] += iterations
 
     def eval_sys(xv):
         with torch.no_grad():
@@ -403,7 +406,7 @@ def trf(
         return pred <= noise(f_val) and math.isfinite(f_new) and f_new <= f_val + noise(f_val)
 
     def solve(mc, ridge):
-        return mc._solve(ridge, linear_solver)
+        return mc._solve(ridge, linear_solver, report_iterations=count_linear)
 
     def result(n_iter, converged, message):
         return OptimizeResult(
@@ -412,6 +415,7 @@ def trf(
             aux=aux,
             n_iter=n_iter,
             n_system=counts["sys"],
+            n_linear_iter=counts["linear"],
             n_fun=counts["f"],
             converged=converged,
             message=message,
@@ -420,7 +424,17 @@ def trf(
     def notify(it, f_start, accepted):
         if callback is None:
             return False
-        info = IterationInfo(it, x.reshape(shape), f, f_start, aux, accepted, n_fun=counts["f"], n_system=counts["sys"])
+        info = IterationInfo(
+            it,
+            x.reshape(shape),
+            f,
+            f_start,
+            aux,
+            accepted,
+            n_fun=counts["f"],
+            n_system=counts["sys"],
+            n_linear_iter=counts["linear"],
+        )
         return bool(callback(info))
 
     lb_h, ub_h = host(lb), host(ub)
@@ -432,21 +446,19 @@ def trf(
         def __init__(self, mc, x_h, radius):
             Hc, gc = mc.H, mc.g
             n = gc.numel()
-            self.H, self.g = Hc, gc
+            self.H = Hc
             v, dv = _cl_scaling(x_h, gc, lb_h, ub_h)
             self.g_norm = (gc * v).abs().max().item()
             scale_inv = _scale_inverse(Hc, damping, scale_inv_state[0])
             scale_inv_state[0] = scale_inv
             scale = 1.0 / scale_inv
-            self.v, self.dv, self.scale_inv = v, dv, scale_inv
             v_s = v.clone()
             v_s[dv != 0] *= scale_inv[dv != 0]
             self.d = v_s.sqrt() * scale
             self.diag_h = gc * dv * scale
             self.g_h = self.d * gc
             self.theta = max(THETA_MIN, 1.0 - self.g_norm)
-            self.dense = not is_sparse(Hc)
-            self.exact = tr_solver == "exact" or (tr_solver == "auto" and self.dense)
+            self.exact = tr_solver == "exact" or (tr_solver == "auto" and not is_sparse(Hc))
             self.alpha: float | None = None
             self.gn_h = self.gn_pred = None
             self.distance = None  # the Gauss-Newton step in x coordinates, when it estimates the distance
@@ -578,16 +590,17 @@ def trf(
     aux_new, mc_new = aux, mc
     for it in range(max_iter):
         f_val, f_start = f.item(), f
+        x_h = host(x)
         if new_model:
-            if not (all_finite(gc) and all_finite(Hc)):
+            # Checks the H read into Hc above (mc caches it), not J: J^T J can overflow where J is finite.
+            if not mc._is_finite():
                 return result(it, False, "gradient or curvature is not finite")
-            model, gn_unmoved, new_model = Model(mc, host(x), radius), None, False
+            model, gn_unmoved, new_model = Model(mc, x_h, radius), None, False
             if model.g_norm == 0:
                 return result(it, True, "gradient is zero")
             if gradient_small(gtol, model.g_norm):
                 return result(it, True, "gradient below gtol")
         assert model is not None
-        x_h = host(x)
         step, step_h, pred = model.select(x_h, radius)
         step_h_norm = step_h.norm().item()
         x_new = x + transfer(step, x.device, x.dtype)

@@ -22,10 +22,11 @@ can signal a minimiser to working precision when the search was from memory.
 from __future__ import annotations
 
 import math
+from collections import deque
 
 import torch
 
-from ._common import unmoved, within
+from ._common import detach_tree, unmoved, within
 
 __all__: list[str] = []  # private module; nothing exported directly
 
@@ -108,6 +109,63 @@ def _armijo_ok(fn: float, bound: float) -> bool:
     return math.isfinite(fn) and fn <= bound
 
 
+NONMONOTONE_SEARCHES = ("gll", "zh_average")
+
+
+def check_nonmonotone(line_search: str, gll_memory: int, zh_eta: float) -> None:
+    """Validate the parameter of the non-monotone search that ``line_search`` selects."""
+    if line_search == "gll" and (not isinstance(gll_memory, int) or isinstance(gll_memory, bool) or gll_memory < 1):
+        raise ValueError(f"gll_memory must be a positive integer, got {gll_memory!r}")
+    if line_search == "zh_average" and not 0 <= zh_eta < 1:
+        raise ValueError(f"zh_eta must be in [0, 1), got {zh_eta!r}")
+
+
+class NonmonotoneTracker:
+    """The reference loss of a non-monotone Armijo search and the point that the run returns.
+
+    The reference is the largest of the last ``gll_memory`` accepted losses (Grippo, Lampariello and Lucidi), or
+    the Zhang-Hager weighted average ``C`` with ``Q_new = 1 + zh_eta * Q`` and
+    ``C_new = (zh_eta * Q * C + f_new) / Q_new``, from ``C = f(x0)`` and ``Q = 1``.
+
+    The point returned is the latest accepted one whose loss is within rounding noise (``8 * eps * |loss|`` in
+    the loss's dtype) of the lowest accepted loss: the lowest itself, unless a later iterate ties it to working
+    precision. A stopping rule at such a later iterate then applies to the point returned, which a stop at a point
+    other than the returned one does not.
+    """
+
+    def __init__(self, line_search: str, gll_memory: int, zh_eta: float, x, f, aux):
+        self.recent = deque([f.item()], maxlen=gll_memory) if line_search == "gll" else None
+        self.average, self.weight, self.eta = f.item(), 1.0, zh_eta
+        self.noise = 8 * torch.finfo(f.dtype).eps
+        self.lowest = f.item()
+        self.point = x.clone(), f.clone(), detach_tree(aux, clone=True)
+
+    @classmethod
+    def create(cls, line_search: str, gll_memory: int, zh_eta: float, x, f, aux) -> NonmonotoneTracker | None:
+        """A tracker, or ``None`` for ordinary Armijo, which ``gll_memory=1`` and ``zh_eta=0`` are."""
+        if (line_search == "gll" and gll_memory > 1) or (line_search == "zh_average" and zh_eta > 0):
+            return cls(line_search, gll_memory, zh_eta, x, f, aux)
+        return None
+
+    @property
+    def reference(self) -> float:
+        """The loss that the Armijo condition compares a trial with, instead of the current loss."""
+        return max(self.recent) if self.recent is not None else self.average
+
+    def accept(self, x, f, aux) -> None:
+        """Record an accepted point with a finite loss."""
+        fn = f.item()
+        if self.recent is not None:
+            self.recent.append(fn)
+        else:
+            old = self.eta * self.weight
+            self.weight = old + 1.0
+            self.average = (old / self.weight) * self.average + fn / self.weight
+        self.lowest = min(self.lowest, fn)
+        if fn <= self.lowest + self.noise * abs(self.lowest):
+            self.point = x.clone(), f.clone(), detach_tree(aux, clone=True)
+
+
 def armijo_search(
     x: torch.Tensor,
     f_val: float,
@@ -124,6 +182,8 @@ def armijo_search(
     reject,
     retract,
     value_fun,
+    *,
+    f_ref: float | None = None,
 ):
     """Armijo backtracking line search.
 
@@ -148,6 +208,8 @@ def armijo_search(
         reject: ``reject(pending)``; counts the rejected forward pass.
         retract: ``retract(manifold, x, delta)`` → ``x_new``.
         value_fun: the value-only callable, or ``None``.
+        f_ref (float, optional): reference loss for sufficient decrease. Interpolation still uses
+            the current loss ``f_val``. Default: ``None``, which uses ``f_val``.
 
     Returns:
         tuple: ``(x_new, f_new, aux_new, g_new_or_None, t, x_first, first_unmoved, search_ok)``.
@@ -158,7 +220,8 @@ def armijo_search(
     f_new_value = first_value = f_new.item()
     x_first = x_new
     n_bt = 0
-    while not _armijo_ok(f_new_value, f_val + c1 * t * gtd) and n_bt < max_backtracks:
+    reference = f_val if f_ref is None else f_ref
+    while not _armijo_ok(f_new_value, reference + c1 * t * gtd) and n_bt < max_backtracks:
         reject(pending)
         pending = None  # free the rejected trial's graph before the next forward pass
         denom = 2.0 * (f_new_value - f_val - gtd * t)
@@ -171,7 +234,7 @@ def armijo_search(
             f_new, pending = eval_value(x_new), None
         f_new_value = f_new.item()
         n_bt += 1
-    if not _armijo_ok(f_new_value, f_val + c1 * t * gtd):  # no sufficient decrease found
+    if not _armijo_ok(f_new_value, reference + c1 * t * gtd):  # no sufficient decrease found
         first_unmoved = used_memory and math.isfinite(first_value) and unmoved(manifold, x, x_first)
         reject(pending)
         return x_new, f_new, aux_new, None, t, x_first, first_unmoved, False
@@ -263,7 +326,7 @@ def wolfe_search(
         if not math.isfinite(f_new_v) or f_new_v > f_val + c1 * t * gtd or (ls_iter > 0 and f_new_v >= f_prev):
             bracket = [t_prev, t]
             bracket_f = [f_prev, f_new_v]
-            bracket_g = [g_prev.clone(), g_new_v.clone()]
+            bracket_g = [g_prev, g_new_v]
             bracket_aux = [aux_prev, aux_new]
             bracket_x = [x_prev, x_new]
             bracket_gtd = [gtd_prev, gtd_new]
@@ -281,7 +344,7 @@ def wolfe_search(
             # Derivative turned positive: bracket is [t, t_prev].
             bracket = [t, t_prev]
             bracket_f = [f_new_v, f_prev]
-            bracket_g = [g_new_v.clone(), g_prev.clone()]
+            bracket_g = [g_new_v, g_prev]
             bracket_aux = [aux_new, aux_prev]
             bracket_x = [x_new, x_prev]
             bracket_gtd = [gtd_new, gtd_prev]
@@ -294,7 +357,7 @@ def wolfe_search(
         max_step = min(t * 10.0, t_max)
         t_new = cubic_interp(t_prev, f_prev, gtd_prev, t, f_new_v, gtd_new, min_step, max_step)
         t_prev, f_prev, gtd_prev = t, f_new_v, gtd_new
-        g_prev = g_new_v.clone()
+        g_prev = g_new_v
         aux_prev = aux_new
         x_prev = x_new
         t = t_new
@@ -379,7 +442,7 @@ def wolfe_search(
             # Armijo failed or not better than the current low: update the high end.
             bracket[high_pos] = t
             bracket_f[high_pos] = f_new_v
-            bracket_g[high_pos] = g_new_v.clone()
+            bracket_g[high_pos] = g_new_v
             bracket_aux[high_pos] = aux_new
             bracket_x[high_pos] = x_new
             bracket_gtd[high_pos] = gtd_new

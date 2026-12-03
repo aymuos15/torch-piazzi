@@ -414,7 +414,14 @@ class LocalQuadraticModel:
                 caps.add("J_dense")
         return frozenset(caps)
 
-    def _solve(self, damping: torch.Tensor, linear_solver: LinearSolver | None = None) -> torch.Tensor:
+    def _solve(
+        self,
+        damping: torch.Tensor,
+        linear_solver: LinearSolver | None = None,
+        *,
+        report_iterations: Callable[[int], None] | None = None,
+        tolerance: float | None = None,
+    ) -> torch.Tensor:
         """The step ``d`` that solves ``(H + diag(damping)) d = -g``.
 
         The model chooses the algorithm unless ``linear_solver`` prescribes one: CG
@@ -432,6 +439,10 @@ class LocalQuadraticModel:
             damping (Tensor): diagonal damping of shape ``(n,)``, in the dtype and on the device of ``H``.
             linear_solver (LinearSolver, optional): ``solver(model, damping) -> d``, see
                 :data:`piazzi.LinearSolver`. Default: ``None``, the model's own choice.
+            report_iterations (Callable, optional): record the iteration count of a built-in iterative solve.
+                Default: ``None``
+            tolerance (float, optional): relax the relative tolerance of a built-in iterative solve.
+                Default: ``None``
 
         Returns:
             Tensor: the step, of shape ``(n,)``.
@@ -443,7 +454,12 @@ class LocalQuadraticModel:
                 f"the linear solver needs {sorted(missing)}, which this model does not provide "
                 f"(it provides {sorted(self.capabilities)})"
             )
+        with_options = getattr(solver, "_solve_with_options", None)
+        if tolerance is not None and with_options is None:
+            raise ValueError("inexact_linear requires a built-in iterative linear solver")
         with torch.no_grad():
+            if with_options is not None and (report_iterations is not None or tolerance is not None):
+                return with_options(self, damping, report_iterations, tolerance)
             return solver(self, damping)
 
 
@@ -466,8 +482,3 @@ def _checked_diag(diag: torch.Tensor, n: int) -> torch.Tensor:
     if diag.numel() != n:
         raise ValueError(f"diag has {diag.numel()} entries, the model has {n} variables")
     return diag
-
-
-def system_loss(out: Any) -> torch.Tensor:
-    """The loss of what a ``system`` returned (a model, or a tuple whose first element is the loss)."""
-    return out.loss if isinstance(out, LocalQuadraticModel) else out[0]

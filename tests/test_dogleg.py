@@ -295,7 +295,8 @@ def test_a_rejected_trial_costs_no_linear_solve():
     assert len(solves) <= accepted + 1  # at most one per linearisation, none per rejected trial
 
 
-def test_never_steps_uphill_with_an_indefinite_curvature():
+@pytest.mark.parametrize("damping", ["identity", "marquardt"])
+def test_never_steps_uphill_with_an_indefinite_curvature(damping):
     # f = x^4 / 16 - x^2 / 2 per coordinate: negative curvature around 0, minima at +-sqrt(4).
     # H is a negative definite matrix at the start, so there is no Gauss-Newton descent step and
     # the Cauchy (steepest-descent) fallback has to make progress.
@@ -305,7 +306,8 @@ def test_never_steps_uphill_with_an_indefinite_curvature():
 
     x0 = torch.tensor([0.1, -0.2], dtype=torch.float64)
     steps = []
-    res = piazzi.dogleg(system, x0, callback=steps.append, initial_radius=0.5)
+    # With damping='marquardt' the scale was the square root of a negative diag(H): NaN, and the run never moved.
+    res = piazzi.dogleg(system, x0, callback=steps.append, initial_radius=0.5, damping=damping)
     accepted = [i for i in steps if i.accepted]
     assert accepted
     assert all(i.fun <= i.fun_start for i in accepted)  # no accepted step goes uphill
@@ -367,3 +369,43 @@ def test_singular_minimiser_ends_converged(dogleg_type):
     )
     assert res.converged, res.message
     assert res.x.abs().item() < 1e-6
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("dogleg_type", ["traditional", "subspace"])
+def test_ridge_is_relative_to_each_diagonal_entry(dogleg_type, dtype):
+    """Powell badly scaled (MGH 3) from its standard start: ``diag(H)`` spans about ``[1e8, 1e-2]``.
+
+    A ridge of ``mu * mean(diag H)`` on every variable swamped the curvature of ``x[1]``, so every accepted
+    Gauss-Newton step went a small fraction of the way: the run reached ``max_iter`` (1000 iterations) with 2.7
+    correct digits. With ``mu * diag(H)``, as in Ceres, it solves the problem in a few dozen evaluations.
+    """
+    benchmark = pytest.importorskip("piazzi.benchmark")
+    problem = benchmark.get_problem("mgh.pb3", dtype=dtype)
+    res = piazzi.least_squares(problem.fun, problem.starts[0].clone(), method="dogleg", dogleg_type=dogleg_type)
+    assert res.converged, res.message
+    # Scored in float64 at the point found. Float32 resolves x[0] (about 1e-5) to about 7 digits, and the optimum is
+    # a zero residual, so fewer digits of the cost are reachable than in float64.
+    reference = benchmark.get_problem("mgh.pb3", dtype=torch.float64)
+    cost = 0.5 * reference.fun(res.x.double()).square().sum().item()
+    assert reference.log_relative_error(cost) >= (6 if dtype == torch.float64 else 4)
+    assert res.n_system + res.n_fun <= 60
+
+
+def test_ridge_cures_a_negative_diagonal_entry_of_an_indefinite_h():
+    """A stiff convex variable next to one of negative curvature: ``H = diag(10, 0.75 x1^2 - 1)`` near ``x1 = 0``.
+
+    A ridge of ``mu * diag(H)`` floored at a tiny value can never make the negative pivot positive, so every solve
+    failed and the run fell back to Cauchy steps (22 evaluations of the system against 11 before the per-entry
+    ridge). The mean magnitude of the diagonal, as the ridge of a negative entry, cures it once mu is raised.
+    """
+
+    def system(x):
+        loss = 5 * x[0] ** 2 + x[1] ** 4 / 16 - x[1] ** 2 / 2
+        g = torch.stack([10 * x[0], x[1] ** 3 / 4 - x[1]])
+        return loss, g, torch.diag(torch.stack([torch.full_like(x[0], 10.0), 0.75 * x[1] ** 2 - 1.0]))
+
+    res = piazzi.dogleg(system, torch.tensor([0.01, 0.1], dtype=torch.float64))
+    assert res.converged, res.message
+    torch.testing.assert_close(res.x, torch.tensor([0.0, 2.0], dtype=torch.float64), atol=1e-6, rtol=0)
+    assert res.n_system <= 12

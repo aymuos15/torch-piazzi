@@ -4,6 +4,7 @@ import pytest
 import torch
 
 import piazzi
+import piazzi.benchmark
 from piazzi._local_quadratic_model import LocalQuadraticModel
 
 # What every model with a stored H gives a linear solver.
@@ -342,3 +343,34 @@ def test_robust_weights_refuse_a_negative_derivative_with_the_irls_weights_only(
     d1 = torch.where(z <= 1, torch.ones_like(z), torch.full_like(z, -0.5))
     torch.testing.assert_close(J.T @ (scale * r_w), J.T @ (d1 * r))
     assert torch.isfinite(r_w).all() and (scale > 0).all()
+
+
+# pytorch/pytorch#207479: under jacfwd, a 0-d float32 tensor combined with a Python scalar gets a float64 tangent.
+# Every benchmark problem with residuals and no manifold, in float32. Seven MGH problems (3, 4, 7, 13, 14, 23 and 24)
+# combine 0-d tensors with Python scalars and raised before; the others guard against a new one written that way.
+# BAL problems are left out: they need a download.
+BENCHMARK_RESIDUALS = [name for name in piazzi.benchmark.list_problems() if not name.startswith("bal.")]
+
+
+def test_float32_residuals_with_scalar_arithmetic_give_a_float32_jacobian():
+    """Powell badly scaled written with indexing and Python scalars: J came out float64, and the model raised."""
+
+    def residuals(x):
+        return torch.stack([1e4 * x[0] * x[1] - 1.0, torch.exp(-x[0]) + torch.exp(-x[1]) - 1.0001])
+
+    x0 = torch.tensor([0.0, 1.0])
+    model = piazzi.residual_model(residuals)(x0)
+    assert model.g.dtype == torch.float32 and model.H.dtype == torch.float32
+    # A few iterations, not convergence: this badly scaled problem's float32 path depends on the platform's rounding.
+    res = piazzi.least_squares(residuals, x0, max_iter=5)
+    assert res.x.dtype == torch.float32 and torch.isfinite(res.fun) and res.fun < model.loss
+
+
+@pytest.mark.parametrize("name", BENCHMARK_RESIDUALS)
+def test_float32_benchmark_problems_run(name):
+    """Every benchmark problem with residuals runs in float32 (pytorch/pytorch#207479)."""
+    problem = piazzi.benchmark.get_problem(name, dtype=torch.float32)
+    if problem.fun is None or problem.manifold is not None:
+        pytest.skip("a scalar objective or a manifold problem: not a residual for least_squares")
+    res = piazzi.least_squares(problem.fun, problem.starts[0].clone(), max_iter=2)
+    assert res.x.dtype == torch.float32 and torch.isfinite(res.fun)

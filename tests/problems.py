@@ -32,7 +32,7 @@ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVE
 OF THE POSSIBILITY OF SUCH DAMAGE.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import torch
 
@@ -45,7 +45,6 @@ rosen = get_problem("scipy.rosen").objective  # scipy.optimize.rosen: the n-dime
 fun_rosenbrock = get_problem("scipy.rosen").fun  # its residuals; for two parameters, [10 * (x[1] - x[0]**2), 1 - x[0]]
 fun_trivial = get_problem("scipy.trivial").fun
 fun_2d_trivial = get_problem("scipy.trivial_2d").fun
-fun_bvp = get_problem("scipy.bvp").fun
 fun_broyden_tridiagonal = get_problem("scipy.broyden_tridiagonal").fun
 entropy = get_problem("scipy.entropy").objective
 
@@ -57,7 +56,6 @@ class LsqProblem:
     x0: torch.Tensor
     x_opt: torch.Tensor | None = None  # known minimiser, if unique
     max_cost: float | None = None  # otherwise, the cost the solver must reach
-    tol: dict = field(default_factory=dict)  # extra solver options
 
 
 def _lsq(label, name, start=0, max_cost=None):
