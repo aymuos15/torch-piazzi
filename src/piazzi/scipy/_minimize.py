@@ -13,7 +13,7 @@ import torch
 
 from .._charts import FixedAnchor, ScaledVariables
 from .._common import OptimizeResult, check_x0, detach_tree, split_aux
-from .._manifolds import Manifold, XScale
+from .._manifolds import Euclidean, Manifold, XScale
 from .._progress import with_progress
 from ._convert import bounds_limits, bounds_to_scipy, iteration_callback, n2t, t2n
 from ._least_squares import _bind
@@ -182,6 +182,8 @@ def minimize(
         tensor([1.0000, 1.0000], dtype=torch.float64)
     """
     callback = with_progress(callback, verbose)
+    if type(manifold) is Euclidean:  # plain vectors: no chart, so bounds and SciPy's tolerances keep their meaning
+        manifold = None
     chart: FixedAnchor | ScaledVariables | None = None
     if manifold is None and x_scale is None:
         like, shape = check_x0(x0)

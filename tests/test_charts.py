@@ -24,9 +24,16 @@ import piazzi
 )
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize(
-    "device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA"))]
+    "device",
+    [
+        "cpu",
+        pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA")),
+        pytest.param("mps", marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="no MPS")),
+    ],
 )
 def test_fixed_anchor_backends_match_an_explicit_retraction(backend, dtype, device):
+    if device == "mps" and dtype == torch.float64:
+        pytest.skip("MPS has no float64")
     manifold = piazzi.SE3()
     x0 = torch.eye(4, dtype=dtype, device=device)
     scale = x0.new_tensor([0.5, 2.0, 1.0, 0.5, 1.0, 2.0])
@@ -229,3 +236,78 @@ def test_torch_optim_manifold_recentering_moves_the_chart_at_no_evaluation_cost(
 def test_torch_optim_manifold_recentering_needs_a_manifold():
     with pytest.raises(ValueError, match="manifold_recentering=True needs a manifold"):
         piazzi.minimize(torch.sum, torch.ones(2), torch.optim.Adam, options={"manifold_recentering": True})
+
+
+@pytest.mark.parametrize("backend", ["torch", "torchmin", "scipy-minimize", "scipy-least-squares"])
+def test_fixed_chart_projects_x0_onto_the_manifold(backend):
+    # Regression: the fixed chart used x0 as it was, so a rotation that was only roughly orthogonal (a float32
+    # rotation refined in float64, say) reached fun unchanged, and the first step jumped onto SO(3). Like the
+    # native solvers, the chart now starts from manifold.project(x0).
+    if backend == "torchmin" and find_spec("torchmin") is None:
+        pytest.skip("pytorch-minimize is not installed")
+    if backend.startswith("scipy"):
+        pytest.importorskip("scipy.optimize")
+    import piazzi.scipy as pzs
+
+    manifold = piazzi.SO3()
+    noise = 1e-4 * torch.randn(3, 3, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    x0 = piazzi.so3_exp(torch.tensor([0.3, 0.2, -0.1], dtype=torch.float64)) + noise
+    target = piazzi.so3_exp(torch.tensor([0.1, -0.2, 0.3], dtype=torch.float64))
+    seen = []
+
+    def cost(R):
+        seen.append(R.detach().clone())
+        return 0.5 * (R - target).square().sum()
+
+    if backend == "torch":
+        piazzi.minimize(cost, x0, torch.optim.Adam, manifold=manifold, options={"max_iter": 3})
+    elif backend == "torchmin":
+        piazzi.minimize(cost, x0, "torchmin-bfgs", manifold=manifold)
+    elif backend == "scipy-minimize":
+        pzs.minimize(cost, x0, "BFGS", manifold=manifold)
+    else:
+        pzs.least_squares(
+            lambda R: (seen.append(R.detach().clone()), (R - target).reshape(-1))[1], x0, manifold=manifold
+        )
+    eye = torch.eye(3, dtype=torch.float64)
+    torch.testing.assert_close(seen[0], manifold.project(x0), atol=0, rtol=0)
+    assert max((R.T @ R - eye).abs().max().item() for R in seen) < 1e-12
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA")),
+        pytest.param("mps", marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="no MPS")),
+    ],
+)
+@pytest.mark.parametrize("recentre", [False, True])
+def test_charts_stay_on_the_device_and_dtype_of_x0(device, recentre):
+    # The charts cast x_scale (a float64 tensor here) and, when re-centring, pull gradients back through plus: all of
+    # it must stay in the dtype and on the device of x0, float32 on MPS included.
+    x0 = torch.eye(4, device=device)
+    target = piazzi.se3_exp(torch.tensor([0.3, -0.2, 0.1, 0.1, 0.05, -0.15])).to(device)
+    seen = []
+
+    def cost(T):
+        seen.append((T.dtype, T.device.type))
+        return 0.5 * (T - target).square().sum()
+
+    scale = torch.tensor([1.0, 1.0, 1.0, 0.5, 0.5, 0.5], dtype=torch.float64)
+    res = piazzi.minimize(
+        cost,
+        x0,
+        torch.optim.LBFGS,
+        manifold=piazzi.SE3(),
+        x_scale=scale,
+        options={"line_search_fn": "strong_wolfe", "manifold_recentering": recentre},
+    )
+    assert set(seen) == {(torch.float32, x0.device.type)}
+    assert res.x.dtype == torch.float32 and res.x.device.type == x0.device.type
+    torch.testing.assert_close(res.x.cpu(), target.cpu(), atol=1e-4, rtol=0)
+    y = piazzi.minimize(
+        lambda v: (v - 3).square().sum(), torch.ones(3, device=device), torch.optim.LBFGS, x_scale=scale[:3]
+    )
+    assert y.x.device.type == x0.device.type
+    torch.testing.assert_close(y.x.cpu(), torch.full((3,), 3.0), atol=1e-4, rtol=0)

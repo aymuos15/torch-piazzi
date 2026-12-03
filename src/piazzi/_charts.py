@@ -89,13 +89,16 @@ class ScaledVariables(_Chart):
 class FixedAnchor(_Chart):
     """A manifold through a chart fixed at ``x0``: ``x = plus(x0, delta)``, with ``delta`` starting at zero.
 
-    With ``x_scale``, the tangent coordinates are scaled as for the native solvers, ``delta = x_scale * y``.
+    ``x0`` is first moved onto the manifold with ``manifold.project``. With ``x_scale``, the tangent coordinates are
+    scaled as for the native solvers, ``delta = x_scale * y``.
     """
 
     def __init__(self, x0: torch.Tensor, manifold: Manifold | None, x_scale: XScale | None = None):
         chart = scaled_manifold(manifold, x_scale)
         assert chart is not None  # callers construct a chart only for manifold or scaled runs
-        self.anchor, self.shape = check_x0(x0)
+        # On the manifold first, as for the native solvers: plus only corrects rounding, so an x0 that is only roughly
+        # on it would be given to fun as it is, and the first step would jump onto the manifold unpredicted.
+        self.anchor, self.shape = check_x0(x0, chart)
         self.manifold = chart
         self.x0 = self.anchor.new_zeros(chart.tangent_size(self.anchor))
         if self.x0.numel() == 0:

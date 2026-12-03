@@ -510,3 +510,13 @@ def test_x_scale_rejects_constraints(x0):
     constraint = {"type": "ineq", "fun": lambda x: 1 - x[0]}
     with pytest.raises(ValueError, match="constraints"):
         pzs.minimize(rosen, x0, "SLSQP", x_scale=SCALE, constraints=[constraint])
+
+
+@needs_scipy
+def test_euclidean_manifold_is_plain_vectors(x0):
+    # piazzi.Euclidean is no manifold: SciPy gets the plain variables, so bounds still work and the run is the
+    # same as without it (it used to go through a chart fixed at x0, which rejected bounds).
+    pairs = [(-2.0, 0.5), (None, 2.0)]
+    res = pzs.minimize(rosen, x0, "L-BFGS-B", bounds=pairs, manifold=piazzi.Euclidean())
+    ref = pzs.minimize(rosen, x0, "L-BFGS-B", bounds=pairs)
+    assert torch.equal(res.x, ref.x) and res.n_fun_grad == ref.n_fun_grad

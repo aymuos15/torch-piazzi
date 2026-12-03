@@ -13,7 +13,7 @@ import torch
 from .._charts import FixedAnchor
 from .._common import OptimizeResult, check_x0, detach_tree, quiet_jvp_warnings, split_aux
 from .._losses import Loss, check_loss, rho_and_derivatives, robust_cost
-from .._manifolds import Manifold, XScale
+from .._manifolds import Euclidean, Manifold, XScale
 from .._progress import with_progress
 from ._convert import bounds_limits, bounds_to_scipy, iteration_callback, n2t, t2n, to_scipy_array
 
@@ -95,7 +95,7 @@ def least_squares(
             positive float, a tensor of shape ``(n,)`` (with ``n`` the size of ``x0``, or the number of
             tangent coordinates with a manifold), or ``"jac"`` for SciPy's scaling by the Jacobian's
             columns. SciPy works in ``x / x_scale``, as the native solvers do. Default: ``None``
-            (SciPy's default: ``"jac"`` for ``method="lm"``, 1 otherwise)
+            (SciPy's default: 1, or ``"jac"`` for ``method="lm"`` from SciPy 1.16)
         has_aux (bool, optional): whether ``fun`` also returns an auxiliary output (any tree
             of tensors), as for :func:`piazzi.least_squares` (the coefficients of
             :func:`piazzi.varpro_residual`, say). It comes from the last evaluation at SciPy's
@@ -142,6 +142,8 @@ def least_squares(
     """
     check_loss(loss, f_scale, curvature=None)
     callback = with_progress(callback, verbose)
+    if type(manifold) is Euclidean:  # plain vectors: no chart, so SciPy's xtol and bounds keep their meaning
+        manifold = None
     chart = None
     if manifold is None:
         like, shape = check_x0(x0)

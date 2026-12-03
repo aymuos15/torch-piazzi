@@ -256,3 +256,17 @@ def test_least_squares_x_scale_jac_with_a_manifold():
     torch.testing.assert_close(res.x, manifold.plus(x0, ref.x))
     assert (res.n_fun, res.n_system) == (ref.n_fun, ref.n_system)
     torch.testing.assert_close(res.x, target)
+
+
+@needs_scipy
+def test_least_squares_euclidean_manifold_is_plain_vectors():
+    t = torch.linspace(0, 4, 40, dtype=torch.float64)
+    y = 2.5 * torch.exp(-1.3 * t)
+
+    def fun(p):
+        return p[0] * torch.exp(-p[1] * t) - y
+
+    x0 = torch.tensor([1.0, 0.5], dtype=torch.float64)
+    res = pzs.least_squares(fun, x0, manifold=piazzi.Euclidean(), bounds=(0.0, 3.0))
+    ref = pzs.least_squares(fun, x0, bounds=(0.0, 3.0))
+    assert torch.equal(res.x, ref.x) and (res.n_fun, res.n_system) == (ref.n_fun, ref.n_system)
