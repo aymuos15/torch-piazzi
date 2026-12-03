@@ -27,7 +27,7 @@ def torch_optimizer(
     callback: Callback | None = None,
     manifold: Manifold | None = None,
     x_scale: XScale | None = None,
-    recentre: bool = False,
+    manifold_recentering: bool = False,
     **optimizer_options,
 ) -> OptimizeResult:
     """Minimise ``fun`` with a ``torch.optim`` optimiser; see :func:`piazzi.minimize`.
@@ -55,16 +55,16 @@ def torch_optimizer(
     every exception raised by ``fun``, propagates.
 
     With a manifold, the optimiser works in the tangent coordinates ``delta`` of a chart at ``x0``,
-    ``x = manifold.plus(x0, delta)``. With ``recentre=True``, the chart is moved to the new point after every
-    iteration, as piazzi's own solvers do, and ``delta`` restarts at zero; the gradient there comes from the
-    gradient with respect to ``x`` at the last evaluation, pulled back through ``plus``, so it costs no
+    ``x = manifold.plus(x0, delta)``. With ``manifold_recentering=True``, the chart is moved to the new point
+    after every iteration, as piazzi's own solvers do, and ``delta`` restarts at zero; the gradient there comes
+    from the gradient with respect to ``x`` at the last evaluation, pulled back through ``plus``, so it costs no
     evaluation. The optimiser's state (L-BFGS's history, Adam's moments, momentum) is kept as it is from one
     chart to the next, without transport, as :func:`piazzi.lbfgs` keeps its curvature pairs.
     """
     chart = chart_for(x0, manifold, x_scale)  # torch.optim has neither x_scale nor manifolds of its own
-    moving = isinstance(chart, FixedAnchor) and recentre
-    if recentre and not moving:
-        raise ValueError("recentre=True needs a manifold (other than piazzi.Euclidean)")
+    moving = isinstance(chart, FixedAnchor) and manifold_recentering
+    if manifold_recentering and not moving:
+        raise ValueError("manifold_recentering=True needs a manifold (other than piazzi.Euclidean)")
     user_fun = fun
     if chart is None:
         x, shape = check_x0(x0)

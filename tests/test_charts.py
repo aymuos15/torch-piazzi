@@ -182,10 +182,10 @@ def test_minimize_rejects_x_scale_for_a_method_without_it():
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("optimizer", ["lbfgs", "adam"])
-def test_torch_optim_recentre_moves_the_chart_at_no_evaluation_cost(dtype, optimizer):
-    # With recentre=True, each iteration starts at delta = 0 in a chart at the current point: every evaluation is
-    # one call of fun (the gradient in the new chart is pulled back through plus), fun sees points on SE(3), and
-    # the run reaches the pose rotated by 150 degrees.
+def test_torch_optim_manifold_recentering_moves_the_chart_at_no_evaluation_cost(dtype, optimizer):
+    # With manifold_recentering=True, each iteration starts at delta = 0 in a chart at the current point: every
+    # evaluation is one call of fun (the gradient in the new chart is pulled back through plus), fun sees points
+    # on SE(3), and the run reaches the pose rotated by 150 degrees.
     g = torch.Generator().manual_seed(0)
     P = torch.randn(40, 3, dtype=dtype, generator=g) * 0.5 + torch.tensor([20.0, 0.0, 0.0], dtype=dtype)
     axis = torch.tensor([1.0, 2.0, -1.0], dtype=dtype)
@@ -211,7 +211,7 @@ def test_torch_optim_recentre_moves_the_chart_at_no_evaluation_cost(dtype, optim
         method,
         manifold=manifold,
         x_scale=scale,
-        options={**options, "recentre": True},
+        options={**options, "manifold_recentering": True},
         callback=seen.append,
     )
     assert res.n_fun_grad == len(calls)
@@ -226,6 +226,6 @@ def test_torch_optim_recentre_moves_the_chart_at_no_evaluation_cost(dtype, optim
         assert res.fun < 0.5 * seen[0].fun_start  # Adam at a fixed rate is slow here, but it descends
 
 
-def test_torch_optim_recentre_needs_a_manifold():
-    with pytest.raises(ValueError, match="recentre=True needs a manifold"):
-        piazzi.minimize(torch.sum, torch.ones(2), torch.optim.Adam, options={"recentre": True})
+def test_torch_optim_manifold_recentering_needs_a_manifold():
+    with pytest.raises(ValueError, match="manifold_recentering=True needs a manifold"):
+        piazzi.minimize(torch.sum, torch.ones(2), torch.optim.Adam, options={"manifold_recentering": True})

@@ -87,8 +87,8 @@ def minimize(
     nor manifolds of their own: with ``x_scale`` alone, the optimiser works in ``y = x / x_scale``, an
     exact change of variables; with ``manifold``, it works in the tangent coordinates of a chart at
     ``x0``, fixed by default, or moved to the new point after every iteration with
-    ``options={"recentre": True}`` (see the manifolds guide). ``fun``, the callback and ``result.x``
-    see ``x``; the parameters in ``result.raw`` are the optimiser's own variables.
+    ``options={"manifold_recentering": True}`` (see the manifolds guide). ``fun``, the callback and
+    ``result.x`` see ``x``; the parameters in ``result.raw`` are the optimiser's own variables.
 
     The result and every :class:`piazzi.IterationInfo` count the evaluations by kind, since
     their costs differ: ``n_fun_grad`` for value-and-gradient evaluations and ``n_fun`` for
