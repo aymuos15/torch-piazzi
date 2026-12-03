@@ -370,43 +370,13 @@ def quasi_newton(
                 value_fun,
                 f_ref=reference,
             )
-        elif line_search == "hager_zhang":
-            x_new, f_new, aux_new, g_new, t, x_first, first_unmoved, search_ok = hager_zhang_search(
-                x,
-                f_val,
-                g,
-                aux,
-                d,
-                t,
-                t_cap,
-                gtd,
-                used_memory,
-                manifold,
-                c1,
-                c2,
-                hz_epsilon,
-                max_backtracks,
-                eval_full,
-                retract_ls,
-            )
         else:
-            x_new, f_new, aux_new, g_new, t, x_first, first_unmoved, search_ok = wolfe_search(
-                x,
-                f_val,
-                g,
-                aux,
-                d,
-                t,
-                t_cap,
-                gtd,
-                used_memory,
-                manifold,
-                c1,
-                c2,
-                max_backtracks,
-                eval_full,
-                retract_ls,
-            )
+            args = (x, f_val, g, aux, d, t, t_cap, gtd, used_memory, manifold, c1, c2)
+            if line_search == "hager_zhang":
+                trial = hager_zhang_search(*args, hz_epsilon, max_backtracks, eval_full, retract_ls)
+            else:
+                trial = wolfe_search(*args, max_backtracks, eval_full, retract_ls)
+            x_new, f_new, aux_new, g_new, t, x_first, first_unmoved, search_ok = trial
 
         if not search_ok:  # no sufficient decrease found
             mem.clear()
