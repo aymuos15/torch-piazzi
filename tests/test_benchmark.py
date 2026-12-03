@@ -237,6 +237,55 @@ def test_bal_ladybug_49():
     assert pb.objective(pb.x0).item() == pytest.approx(model.loss.item(), rel=1e-9)
 
 
+# name -> the number of observations, from the header of each BAL file
+BAL_SIZES = {
+    "bal.ladybug_49": 31843,
+    "bal.ladybug_73": 46122,
+    "bal.trafalgar_21": 36455,
+    "bal.trafalgar_50": 73967,
+    "bal.dubrovnik_16": 83718,
+    "bal.dubrovnik_88": 383937,
+    "bal.ladybug_138": 85217,
+    "bal.venice_52": 347173,
+}
+
+
+def test_every_bal_problem_has_its_sizes_checked():
+    assert set(BAL_SIZES) == set(piazzi.benchmark.list_problems("bal"))
+
+
+def _bal_tier(name):
+    """The marker of the BAL tier of ``name``: the large problems are downloaded only by ``-m very_slow``."""
+    import bal_benchmark  # tests/bal_benchmark.py, the tiers of the BAL benchmark
+
+    return pytest.mark.very_slow if name in bal_benchmark.LARGE_PROBLEMS else needs_data
+
+
+@pytest.mark.parametrize("name", [pytest.param(name, marks=_bal_tier(name)) for name in sorted(BAL_SIZES)])
+def test_bal_sizes_and_best_known_cost(name):
+    """The sizes are those of the BAL file name, and the best known cost is below the initial cost."""
+    from piazzi.benchmark import _bal
+
+    pb = piazzi.benchmark.get_problem(name)
+    _, n_cameras, n_points = _bal.PROBLEMS[name.split(".", 1)[1]]
+    assert name.endswith(f"_{n_cameras}")
+    assert (pb.metadata["n_cameras"], pb.metadata["n_points"]) == (n_cameras, n_points)
+    assert pb.metadata["n_observations"] == BAL_SIZES[name]
+    assert pb.n == 19 * n_cameras + 3 * n_points
+    assert pb.optimal_cost is None  # no certified minimum
+    assert pb.blocks is not None
+    assert 0 < pb.metadata["best_known_cost"] < pb.blocks.value(pb.x0).item()
+
+
+@needs_data
+def test_bal_dubrovnik_16_matches_ceres():
+    """Ceres Solver's FAQ shows bundle_adjuster on this file: initial cost 4.185660e+06, final cost 1.803391e+04."""
+    pb = piazzi.benchmark.get_problem("bal.dubrovnik_16")
+    assert pb.blocks is not None
+    assert pb.blocks.value(pb.x0).item() == pytest.approx(4.185660e06, rel=1e-6)
+    assert pb.metadata["best_known_cost"] == pytest.approx(1.803391e04, rel=1e-6)
+
+
 # Regression tests of the review of the first version.
 
 
