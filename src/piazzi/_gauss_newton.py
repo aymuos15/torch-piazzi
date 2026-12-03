@@ -98,7 +98,9 @@ def gauss_newton(
       ``f_trial <= C + c1 * t * g^T d``, where ``C`` is the largest of the last ``gll_memory``
       accepted losses (Grippo, Lampariello and Lucidi) or the Zhang-Hager weighted average of
       the accepted losses (weight ``zh_eta``; not the Hager-Zhang line search of
-      :func:`piazzi.lbfgs`). A step may then raise the loss up to ``C``. The result is the
+      :func:`piazzi.lbfgs`), and never less than the current loss (a step accepted on the
+      rounding-noise floor above can rise above the average). A step may then raise the loss
+      up to ``C``. The result is the
       latest accepted point whose loss is within rounding noise (``8 * eps * |loss|``) of the
       lowest accepted loss, with its ``aux``, and callbacks report its loss in ``best_fun``. A
       stopping rule met at another iterate (whose loss is higher) gives ``converged=False``, and
@@ -256,10 +258,11 @@ def gauss_newton(
         and the final loss. It costs rejected first trials, so it is not the default; see the solvers guide.
 
     Returns:
-        OptimizeResult: the solution ``x`` (shaped like ``x0``), the final loss ``fun`` and
-        ``aux``, ``n_iter``, the counts ``n_system`` (full system evaluations) and ``n_fun``
-        (value-only evaluations, which ``value_fun`` makes possible), and ``converged`` and
-        ``message``.
+        OptimizeResult: the solution ``x`` (shaped like ``x0``), its loss ``fun`` and ``aux``: the
+        last iterate's, or with ``line_search="gll"`` or ``"zh_average"`` the best accepted point's,
+        which may be an earlier iterate (see above), ``n_iter``, the counts ``n_system`` (full
+        system evaluations) and ``n_fun`` (value-only evaluations, which ``value_fun`` makes
+        possible), and ``converged`` and ``message``.
 
     See Also:
         - :func:`piazzi.least_squares`: the high-level interface, which builds ``system`` from
@@ -354,8 +357,10 @@ def gauss_newton(
         # noise-floor acceptance looks at the full step d, not t * d: backtracking shortens the
         # step without the minimiser being closer, so a flat backtracked trial is no evidence
         # of a minimiser (accepting it made the run repeat the same search until max_iter).
-        # A non-monotone search compares with its reference loss instead of the current one.
-        ref = f_val if tracker is None else tracker.reference
+        # A non-monotone search compares with its reference loss instead of the current one, but never with less:
+        # a step accepted on the noise floor may rise above the Zhang-Hager average, which would then lie below
+        # the current loss and make the test stricter than monotone Armijo (Zhang and Hager's C_k >= f_k).
+        ref = f_val if tracker is None else max(tracker.reference, f_val)
         return math.isfinite(fn) and (fn <= ref + c1 * t * gtd or at_noise_floor(fn, f_val, d.abs().max().item()))
 
     curvature_seen: list[torch.Tensor | None] = [None]  # largest diag(H) seen so far (marquardt)

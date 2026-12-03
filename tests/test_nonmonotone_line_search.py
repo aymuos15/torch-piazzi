@@ -1,5 +1,7 @@
 """The reference-loss searches retain matching points, costs and auxiliary outputs."""
 
+import math
+
 import pytest
 import torch
 
@@ -49,10 +51,11 @@ def test_reference_bound_and_best_accepted_point(method, search, dtype):
                 q_new = 1 + eta * q
                 reference, q = (eta * q * reference + info.fun.item()) / q_new, q_new
             x = info.x
-        assert info.best_fun.item() == min(history)
+        # The point returned is the latest one within rounding noise of the lowest loss.
+        assert min(history) <= info.best_fun.item() <= min(history) + 8 * torch.finfo(dtype).eps * abs(min(history))
     assert accepted[-1].fun > accepted[-1].fun_start
     assert not result.converged and result.message == "stopped by callback"
-    assert result.fun.item() == min(history) < accepted[-1].fun.item()
+    assert result.fun.item() == info.best_fun.item() < accepted[-1].fun.item()
     torch.testing.assert_close(result.aux, result.x)
     torch.testing.assert_close(rosen(result.x), result.fun)
 
@@ -207,10 +210,11 @@ def test_gauss_newton_reference_bound_and_best_accepted_point(search, dtype):
             q_new = 1 + eta * q
             reference, q = (eta * q * reference + info.fun.item()) / q_new, q_new
         x = info.x
-        assert info.best_fun.item() == min(history)
+        # The point returned is the latest one within rounding noise of the lowest loss.
+        assert min(history) <= info.best_fun.item() <= min(history) + 8 * torch.finfo(dtype).eps * abs(min(history))
     assert infos[-1].fun > infos[-1].fun_start  # the search did step uphill
     assert not result.converged and result.message == "stopped by callback"
-    assert result.fun.item() == min(history) < infos[-1].fun.item()
+    assert result.fun.item() == info.best_fun.item() < infos[-1].fun.item()
     torch.testing.assert_close(result.aux, result.x)
     torch.testing.assert_close(rosen_cost(result.x), result.fun)
 
@@ -271,6 +275,9 @@ def test_gauss_newton_line_search_needs_gn():
     x0 = torch.tensor([-1.2, 1.0])
     with pytest.raises(ValueError, match="needs method='gn'"):
         piazzi.least_squares(rosen_residuals, x0, method="lm", line_search="gll")
+    for method in ("dogleg", "trf"):
+        with pytest.raises(ValueError, match="need method='gn'"):
+            piazzi.least_squares(rosen_residuals, x0, method=method, line_search="gll")
     with pytest.raises(ValueError, match="line_search must be"):
         piazzi.least_squares(rosen_residuals, x0, method="gn", line_search="strong_wolfe")
     with pytest.raises(ValueError, match="zh_eta must be in"):
@@ -295,13 +302,61 @@ def test_tracker_returns_a_later_iterate_that_ties_the_lowest_loss():
     assert tracker.point[1].item() == pytest.approx(0.4)
 
 
-@pytest.mark.parametrize("method", ["lbfgs", "bfgs"])
-def test_stop_at_an_iterate_that_ties_the_lowest_loss_is_converged(method):
-    # On mgh.pb34 from its first start, the last iterate's loss is above the lowest accepted one by about one unit in
-    # the last place: the stopping rule met there certifies the point returned (it reported converged=False before).
-    import piazzi.benchmark
+def scripted_system(stages):
+    """A 1-D ``system`` giving ``(loss, g, H)`` from the first stage ``(upper, loss, g, H)`` with ``x < upper``."""
 
-    problem = piazzi.benchmark.get_problem("mgh.pb34", dtype=torch.float64)
-    solver = getattr(piazzi, method)
-    result = solver(lambda x: 0.5 * problem.fun(x).square().sum(), problem.starts[0].clone(), line_search="gll")
-    assert result.converged, result.message
+    def system(x):
+        _, loss, g, h = next(stage for stage in stages if x.item() < stage[0])
+        return x.new_tensor(loss).sum(), x.new_tensor([g]), x.new_tensor([[h]])
+
+    return system
+
+
+@pytest.mark.parametrize("search", ["armijo", "gll", "zh_average"])
+def test_gauss_newton_reference_is_never_below_the_current_loss(search):
+    # From x = 0, an indefinite H gives a gradient step of 1e-6, below step_tol, which rises by less than rounding
+    # noise and is accepted on the noise floor. The Zhang-Hager average then lies below the new loss, by about 5e-10.
+    # The Gauss-Newton step that follows, to 1 + 1e-6, meets the monotone Armijo bound by a margin smaller than that:
+    # judged against the average alone, it fails and the run ends with "line search failed"; judged against the
+    # larger of the average and the current loss, it is accepted, and the gradient is zero there.
+    f0 = 1e6
+    f1 = f0 + 1e-9  # within 8 eps |f0| = 1.8e-9
+    f2 = f1 - 1e-4  # the Armijo bound with gtd = -1
+    system = scripted_system(
+        [
+            (5e-7, f0, -1e-6, -1.0),
+            (1e-5, f1, -1.0, 1.0),
+            (0.9, 2e6, 0.0, 1.0),  # every backtracked trial fails
+            (1 + 2e-6, f2, 0.0, 1.0),
+            (math.inf, 2e6, 0.0, 1.0),
+        ]
+    )
+    result = piazzi.gauss_newton(
+        system, torch.zeros(1, dtype=torch.float64), method="gn", line_search=search, gn_ridge=0.0
+    )
+    assert result.converged and result.message == "gradient is zero", result.message
+    assert result.fun.item() == f2
+
+
+@pytest.mark.parametrize("search", ["gll", "zh_average"])
+def test_gauss_newton_stop_at_an_iterate_that_ties_the_lowest_loss_is_converged(search):
+    # The second step rises from the lowest loss by two units in the last place, which the non-monotone bound allows,
+    # and the gradient is zero there: that iterate ties the lowest loss to working precision, so it is returned and
+    # the stop certifies it (before the tie rule, the earlier point was returned with converged=False).
+    eps = torch.finfo(torch.float64).eps
+    system = scripted_system(
+        [(0.5, 10.0, -1.0, 1.0), (1.5, 1.0, -1.0, 1.0), (2.5, 1.0 + 2 * eps, 0.0, 1.0), (math.inf, 100.0, 0.0, 1.0)]
+    )
+    history = []
+    result = piazzi.gauss_newton(
+        system,
+        torch.zeros(1, dtype=torch.float64),
+        method="gn",
+        line_search=search,
+        gn_ridge=0.0,
+        callback=history.append,
+    )
+    assert [info.x.item() for info in history] == [1.0, 2.0]
+    assert history[-1].fun > history[-1].fun_start
+    assert result.converged and result.message == "gradient is zero"
+    assert result.x.item() == 2.0 and result.fun.item() == 1.0 + 2 * eps
