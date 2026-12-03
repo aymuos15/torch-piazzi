@@ -202,8 +202,8 @@ def test_argument_errors():
         pzp.least_squares(fun, x0, solver=pp.optim.solver.PINV(), solver_options={"rcond": 1e-3})
     with pytest.raises(TypeError):
         pzp.least_squares(fun, torch.tensor([1, 2]))
-    with pytest.raises(TypeError):
-        pzp.least_squares(fun, x0, manifold=piazzi.Euclidean())
+    with pytest.raises(ValueError, match="LieTensor uses PyPose's retraction"):
+        pzp.least_squares(fun, pp.identity_SE3(dtype=x0.dtype), manifold=piazzi.SE3())
 
 
 @needs_pypose
