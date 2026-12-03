@@ -445,6 +445,11 @@ def test_scipy_wrappers_return_to_the_device(device, dtype):
     )
     assert_result(res, device, dtype, torch.ones(2, dtype=torch.float64))
     assert res.n_fun == len(calls) == len(set(calls))
+    # The value keeps the device the objective returned it on, as for the other methods.
+    res = piazzi.scipy.minimize(
+        lambda x: (x - 1).square().sum().cpu(), tensor([0.5, 1.5], device, dtype), method="Powell"
+    )
+    assert res.fun.device.type == "cpu" and res.fun.dtype == dtype
 
 
 @device_dtype

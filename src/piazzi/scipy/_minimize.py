@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import replace
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import numpy as np
 import scipy.optimize
@@ -25,7 +25,7 @@ AUTO_HESS = {"trust-exact", "dogleg"}
 
 # Methods that use no derivatives: SciPy warns if given a gradient, and computing one is waste.
 GRADIENT_FREE = {"nelder-mead", "powell", "cobyla", "cobyqa"}
-# Keep recent callback outputs and pin the best one without retaining every trial's tensors.
+# Auxiliary outputs kept for the derivative-free methods besides the best and the reported point (see _EvaluationMemo).
 RECENT_AUX_LIMIT = 8
 
 
@@ -57,11 +57,14 @@ def minimize(
     monotone methods (line-search and trust-region ones; Nelder-Mead returns its best vertex) but not
     guaranteed otherwise. To be sure of the best point evaluated, track it in ``callback``.
 
-    Nelder-Mead, Powell, COBYLA and COBYQA evaluate the objective under ``torch.no_grad()``.
-    These methods expect a deterministic objective. The wrapper reuses saved values and keeps
-    auxiliary outputs only for recent points and the best evaluated point. If the returned
-    point has no saved value or needs an auxiliary output that was evicted, the wrapper calls
-    the objective there and counts that call in ``n_fun``.
+    The derivative-free methods (Nelder-Mead, Powell, COBYLA and COBYQA) call the objective
+    under ``torch.no_grad()``, count each call in ``n_fun`` and expect a deterministic
+    objective: a point SciPy asks for again gets its saved value without a new call. The
+    wrapper keeps the auxiliary outputs of the eight most recent calls, of the lowest value
+    and of the point SciPy last reported as its iterate, which ``callback`` receives (with
+    the value in the dtype and on the device the objective returned it). Only a final point
+    that was never evaluated, or whose auxiliary output was dropped, costs one more call,
+    counted in ``n_fun``.
 
     Second-order information defaults to autograd, as the gradient does. With ``hess`` and
     ``hessp`` both left at ``"auto"``, ``"Newton-CG"``, ``"trust-ncg"`` and ``"trust-krylov"``
@@ -189,51 +192,20 @@ def minimize(
         counts["f"] += count
         return loss.item()
 
-    def memoised_evaluation():
-        cpu_like = torch.empty(0, dtype=like.dtype, device="cpu")
-        saved_values: dict[bytes, tuple[float, torch.dtype]] = {}
-        recent_aux: OrderedDict[bytes, Any] = OrderedDict()
-        best_key, best_loss, best_aux = None, float("inf"), None
+    def counted_value(x):
+        with torch.no_grad():
+            out = split_aux(fun(x), has_aux)
+        counts["f"] += 1
+        return out
 
-        def evaluate(xn, *, final=False):
-            nonlocal best_key, best_loss, best_aux
-            # Key the point in the dtype the objective sees, before transferring it to the device.
-            point = None if like.dtype == torch.float64 else n2t(xn, cpu_like)
-            key = (
-                (np.asarray(xn, dtype=np.float64) + 0.0).tobytes()
-                if point is None
-                else (point + 0.0).view(torch.uint8).numpy().tobytes()
-            )
-            if key not in saved_values or (final and has_aux and key != best_key and key not in recent_aux):
-                x = to_torch(xn) if point is None else point.to(like.device).reshape(shape)
-                with torch.no_grad():
-                    loss, aux = split_aux(fun(x), has_aux)
-                scalar_value = loss.item()
-                saved_values[key] = scalar_value, loss.dtype
-                counts["f"] += 1
-                snapshot = None
-                if has_aux:
-                    snapshot = detach_tree(aux, clone=True)
-                    if scalar_value < best_loss:
-                        best_key, best_loss, best_aux = key, scalar_value, snapshot
-                    recent_aux[key] = snapshot
-                    recent_aux.move_to_end(key)
-                    if len(recent_aux) > RECENT_AUX_LIMIT:
-                        recent_aux.popitem(last=False)
-                return scalar_value, loss.dtype, snapshot
-            scalar_value, dtype = saved_values[key]
-            return scalar_value, dtype, best_aux if key == best_key else recent_aux.get(key)
-
-        return evaluate
-
-    evaluate_value = memoised_evaluation() if gradient_free else None
+    memo = _EvaluationMemo(counted_value, like, shape, has_aux) if gradient_free else None
 
     def derivative_free_value(xn):
-        assert evaluate_value is not None
-        scalar_value, dtype, aux = evaluate_value(xn)
+        assert memo is not None
+        saved = memo(xn)
         if callback is not None:
-            record(xn, like.new_tensor(scalar_value, dtype=dtype), aux)
-        return scalar_value
+            record(xn, saved.loss(), saved.aux)
+        return saved.value
 
     def derivative_free_callback(info):
         assert callback is not None
@@ -331,6 +303,30 @@ def minimize(
 
         scipy_hessp = callable_hessp
 
+    user_callback = iteration_callback(
+        derivative_free_callback if callback is not None and gradient_free else callback,
+        like,
+        shape,
+        last,
+        counts,
+        lambda r: r.fun,
+    )
+    scipy_callback: Any = user_callback
+    if memo is not None:
+
+        def reporting_callback(intermediate_result):  # SciPy passes its OptimizeResult to a parameter of this name
+            # The point SciPy reports is its iterate, which it returns if it stops now: keep its aux, and give the
+            # callback its saved value and aux rather than SciPy's float64 copy of the value and no aux.
+            xn = intermediate_result if isinstance(intermediate_result, np.ndarray) else intermediate_result.x
+            saved = memo.report(xn)
+            if user_callback is None:
+                return None
+            if saved is not None:
+                record(xn, saved.loss(), saved.aux)
+            return user_callback(intermediate_result)
+
+        scipy_callback = reporting_callback
+
     res = scipy.optimize.minimize(
         scipy_fun,
         t2n(like),
@@ -339,21 +335,14 @@ def minimize(
         hess=scipy_hess,
         hessp=scipy_hessp,
         bounds=bounds_to_scipy(bounds),
-        callback=iteration_callback(
-            derivative_free_callback if callback is not None and gradient_free else callback,
-            like,
-            shape,
-            last,
-            counts,
-            lambda r: r.fun,
-        ),
+        callback=scipy_callback,
         options=options,
         **kwargs,
     )
     # SciPy's final x is usually the last point evaluated; otherwise evaluate it once more.
-    if evaluate_value is not None:
-        scalar_value, dtype, aux = evaluate_value(res.x, final=True)
-        record(res.x, like.new_tensor(scalar_value, dtype=dtype), aux)
+    if memo is not None:
+        saved = memo(res.x, final=True)
+        record(res.x, saved.loss(), saved.aux)
     elif "x" not in last or not np.array_equal(last["x"], res.x):
         value(res.x, count=False)
     return OptimizeResult(
@@ -368,3 +357,84 @@ def minimize(
         message=str(res.message),
         raw=res,
     )
+
+
+class _Saved(NamedTuple):
+    """An evaluation saved by :class:`_EvaluationMemo`: the value, where the loss lived, and its aux if kept."""
+
+    value: float
+    dtype: torch.dtype
+    device: torch.device
+    aux: Any
+
+    def loss(self) -> torch.Tensor:
+        """The loss as a fresh scalar tensor, in the dtype and on the device the objective returned it."""
+        return torch.tensor(self.value, dtype=self.dtype, device=self.device)
+
+
+class _EvaluationMemo:
+    """Saved evaluations of a deterministic objective, for the derivative-free methods.
+
+    The value of every evaluated point is kept (a float). Auxiliary outputs, which may be large, are kept for the
+    last ``RECENT_AUX_LIMIT`` evaluations, the lowest value and the point SciPy last reported as its iterate (its
+    best point, which may not have the lowest value under constraints). Points are compared in the dtype the
+    objective sees, with signed zeros merged.
+    """
+
+    def __init__(self, call: Callable[[torch.Tensor], tuple[torch.Tensor, Any]], like, shape, has_aux: bool):
+        self._call = call  # runs the objective at a tensor point and counts the call
+        self._like, self._shape, self._has_aux = like, shape, has_aux
+        self._cpu_like = torch.empty(0, dtype=like.dtype, device="cpu")
+        self._values: dict[bytes, tuple[float, torch.dtype, torch.device]] = {}
+        self._recent: OrderedDict[bytes, Any] = OrderedDict()
+        self._kept: dict[str, tuple[bytes, Any]] = {}  # "best" and "reported": (key, aux)
+        self._best_value = float("inf")
+
+    def _key(self, xn) -> tuple[torch.Tensor | None, bytes]:
+        if self._like.dtype == torch.float64:
+            return None, (np.asarray(xn, dtype=np.float64) + 0.0).tobytes()
+        # Key the point in the dtype the objective sees, before transferring it to the device.
+        point = n2t(xn, self._cpu_like)
+        return point, (point + 0.0).view(torch.uint8).numpy().tobytes()
+
+    def _aux(self, key: bytes) -> tuple[bool, Any]:
+        for kept_key, aux in self._kept.values():
+            if kept_key == key:
+                return True, aux
+        if key in self._recent:
+            return True, self._recent[key]
+        return False, None
+
+    def _saved(self, key: bytes, aux: Any) -> _Saved:
+        return _Saved(*self._values[key], aux)
+
+    def __call__(self, xn, *, final: bool = False) -> _Saved:
+        """The value at ``xn``, evaluating it only if it is new (or, with ``final``, if its aux is gone)."""
+        point, key = self._key(xn)
+        found, aux = self._aux(key)
+        if key in self._values and (found or not (final and self._has_aux)):
+            return self._saved(key, aux)
+        x = n2t(xn, self._like) if point is None else point.to(self._like.device)
+        loss, aux = self._call(x.reshape(self._shape))
+        value = loss.item()
+        self._values[key] = value, loss.dtype, loss.device
+        if self._has_aux:
+            aux = detach_tree(aux, clone=True)
+            if value < self._best_value:
+                self._best_value = value
+                self._kept["best"] = key, aux
+            self._recent[key] = aux
+            self._recent.move_to_end(key)
+            if len(self._recent) > RECENT_AUX_LIMIT:
+                self._recent.popitem(last=False)
+        return self._saved(key, aux)
+
+    def report(self, xn) -> _Saved | None:
+        """Keep the aux of the point SciPy reports as its iterate, and return its saved evaluation if any."""
+        _, key = self._key(xn)
+        if key not in self._values:
+            return None
+        found, aux = self._aux(key)
+        if found:
+            self._kept["reported"] = key, aux
+        return self._saved(key, aux)

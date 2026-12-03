@@ -253,6 +253,55 @@ def test_derivative_free_reuses_an_old_scalar_but_recovers_evicted_final_aux(mon
 
 
 @needs_scipy
+def test_derivative_free_keeps_the_aux_of_the_reported_iterate(monkeypatch):
+    # Under constraints, COBYLA and COBYQA return their best feasible point, which need not have the lowest value
+    # nor be recent: its aux is kept once SciPy reports it, so returning it costs no second call there.
+    import numpy as np
+    import scipy.optimize
+
+    calls = []
+
+    def fun(x):
+        calls.append(x.item())
+        return x.square().sum(), x
+
+    def backend(evaluate, x0, callback, **kwargs):
+        evaluate(np.array([30.0]))
+        if callback is not None:
+            callback(scipy.optimize.OptimizeResult(x=np.array([30.0]), fun=900.0))
+        for point in range(21):  # lower values, more than RECENT_AUX_LIMIT of them
+            evaluate(np.array([float(point)]))
+        return scipy.optimize.OptimizeResult(x=np.array([30.0]), success=True, message="finished")
+
+    monkeypatch.setattr(scipy.optimize, "minimize", backend)
+    result = pzs.minimize(fun, torch.zeros(1), method="COBYQA", has_aux=True)
+    assert result.n_fun == len(calls) == len(set(calls)) == 22
+    torch.testing.assert_close(result.aux, result.x)
+
+
+@needs_scipy
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+def test_nelder_mead_callback_gets_the_value_and_aux_of_its_iterate(dtype):
+    # SciPy reports the best vertex, which is rarely the point it evaluated last.
+    seen = []
+
+    def fun(x):
+        return rosen(x), {"point": x.clone()}
+
+    def callback(info):
+        assert info.aux is not None
+        assert torch.equal(info.aux["point"], info.x)
+        assert info.fun.dtype == dtype and info.fun.item() == rosen(info.x).item()
+        seen.append(info.n_fun)
+
+    res = pzs.minimize(
+        fun, torch.tensor([-1.2, 1.0], dtype=dtype), method="Nelder-Mead", has_aux=True, callback=callback
+    )
+    assert len(seen) > 10 and seen == sorted(seen)
+    assert torch.equal(res.aux["point"], res.x)
+
+
+@needs_scipy
 @pytest.mark.parametrize(
     ("method", "kind"), [("trust-exact", "hess"), ("Newton-CG", "hessp"), ("trust-krylov", "hessp")]
 )
