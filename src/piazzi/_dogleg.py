@@ -467,6 +467,7 @@ def dogleg(
     for it in range(max_iter):
         f_val, f_start = f.item(), f
         if new_model:
+            # Checks the H read into Hc above (mc caches it), not J: J^T J can overflow where J is finite.
             if not mc._is_finite():
                 return result(it, False, "gradient or curvature is not finite")
             g_max = gc.abs().max().item()

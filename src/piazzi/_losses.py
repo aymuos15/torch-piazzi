@@ -68,12 +68,14 @@ LOSSES: dict[str, Callable] = {
 Loss = str | Callable[[torch.Tensor], torch.Tensor]
 
 
-def check_loss(loss: Loss, f_scale: float, curvature: str = "irls") -> None:
+def check_loss(loss: Loss, f_scale: float, *, curvature: str | None) -> None:
+    # curvature has no default: a caller with a `curvature` argument must pass it to have it checked, and one
+    # without passes None explicitly.
     if not callable(loss) and loss not in LOSSES:
         raise ValueError(f"loss must be one of {sorted(LOSSES)} or a callable, got {loss!r}")
     if not f_scale > 0:
         raise ValueError(f"f_scale must be positive, got {f_scale!r}")
-    if curvature not in ("irls", "scipy"):
+    if curvature is not None and curvature not in ("irls", "scipy"):
         raise ValueError(f"curvature must be 'irls' or 'scipy', got {curvature!r}")
 
 
@@ -118,7 +120,7 @@ def robust_cost(r: torch.Tensor, loss: Loss = "linear", f_scale: float = 1.0) ->
         >>> piazzi.robust_cost(r, loss="huber", f_scale=0.5)
         tensor(1.4000)
     """
-    check_loss(loss, f_scale)
+    check_loss(loss, f_scale, curvature=None)
     z = (r / f_scale) ** 2
     rho = loss(z) if callable(loss) else LOSSES[loss](z)[0]
     return 0.5 * f_scale**2 * rho.sum()
@@ -165,7 +167,7 @@ def robust_weights(
     """
     r = r.reshape(-1)
     if loss == "linear":
-        check_loss(loss, f_scale, curvature)
+        check_loss(loss, f_scale, curvature=curvature)
         return 0.5 * torch.dot(r, r), r, torch.ones_like(r)
     cost, d1, w = robust_terms(r, loss, f_scale, curvature)
     if curvature == "irls" and bool((w < 0).any()):
@@ -188,7 +190,7 @@ def robust_terms(
     ``rho'`` weights the gradient ``J^T (rho' * r)`` and ``w`` the curvature ``J^T diag(w) J``, as in
     :func:`robust_weights`, which builds the weighted pair from them.
     """
-    check_loss(loss, f_scale, curvature)
+    check_loss(loss, f_scale, curvature=curvature)
     z = (r / f_scale) ** 2
     rho, d1, d2 = rho_and_derivatives(z, loss)
     cost = 0.5 * f_scale**2 * rho.sum()

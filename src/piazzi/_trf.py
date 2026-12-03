@@ -592,6 +592,7 @@ def trf(
         f_val, f_start = f.item(), f
         x_h = host(x)
         if new_model:
+            # Checks the H read into Hc above (mc caches it), not J: J^T J can overflow where J is finite.
             if not mc._is_finite():
                 return result(it, False, "gradient or curvature is not finite")
             model, gn_unmoved, new_model = Model(mc, x_h, radius), None, False

@@ -114,7 +114,7 @@ def least_squares(
         >>> res.x
         tensor([2.5000, 1.3000], dtype=torch.float64)
     """
-    check_loss(loss, f_scale)
+    check_loss(loss, f_scale, curvature=None)
     callback = with_progress(callback, verbose)
     like, shape = check_x0(x0)
     if jac == "cs":
