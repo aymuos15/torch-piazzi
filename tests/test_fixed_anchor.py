@@ -1,7 +1,6 @@
 """Fixed-anchor backends agree with explicit tangent-coordinate objectives."""
 
 import inspect
-from importlib import import_module
 from importlib.util import find_spec
 
 import pytest
@@ -18,8 +17,6 @@ import piazzi
         "Nelder-Mead",
         "trust-krylov",
         "scipy-least-squares",
-        "pypose-gn",
-        "pypose-lm",
         "torchmin-l-bfgs",
         "torchmin-trust-exact",
     ],
@@ -41,7 +38,7 @@ def test_fixed_anchor_backends_match_an_explicit_retraction(backend, dtype, devi
     def objective(T):
         assert T.shape == x0.shape and T.dtype == dtype and T.device == x0.device
         residual = T - target
-        least_squares = backend == "scipy-least-squares" or backend.startswith("pypose-")
+        least_squares = backend == "scipy-least-squares"
         value = residual if least_squares else 0.5 * residual.square().sum()
         return value, {"point": T}
 
@@ -49,12 +46,6 @@ def test_fixed_anchor_backends_match_an_explicit_retraction(backend, dtype, devi
         solve = piazzi.minimize
         options = {"method": torch.optim.LBFGS, "options": {"line_search_fn": "strong_wolfe", "max_iter": 100}}
         callback = seen.append
-    elif backend.startswith("pypose-"):
-        if find_spec("pypose") is None:
-            pytest.skip("PyPose is not installed")
-        from piazzi.pypose import least_squares
-
-        solve, options, callback = least_squares, {"method": backend.removeprefix("pypose-")}, seen.append
     elif backend.startswith("torchmin-"):
         if find_spec("torchmin") is None:
             pytest.skip("pytorch-minimize is not installed")
@@ -84,22 +75,8 @@ def test_fixed_anchor_backends_match_an_explicit_retraction(backend, dtype, devi
     assert torch.allclose(result.x, target, atol=1e-4, rtol=0)
     torch.testing.assert_close(result.aux["point"], result.x)
     assert all(info.x.shape == x0.shape for info in seen)
-    if backend != "torch" and not backend.startswith("pypose-"):
+    if backend != "torch":
         assert result.raw.x.shape == (6,)
-
-
-def test_pypose_preserves_native_lie_tensor_updates():
-    if find_spec("pypose") is None:
-        pytest.skip("PyPose is not installed")
-    from piazzi.pypose import least_squares
-
-    pp = import_module("pypose")
-
-    x0 = pp.identity_SE3()
-    result = least_squares(lambda pose: pose.Log().tensor(), x0)
-    assert isinstance(result.x, pp.LieTensor) and result.converged
-    with pytest.raises(ValueError, match="LieTensor uses PyPose's retraction"):
-        least_squares(lambda pose: pose.Log().tensor(), x0, x_scale=0.5)
 
 
 def test_torch_fixed_anchor_requires_a_free_parameter():

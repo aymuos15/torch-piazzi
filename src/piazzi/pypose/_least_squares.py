@@ -11,8 +11,7 @@ import torch
 from torch import nn
 
 from .._common import Callback, IterationInfo, OptimizeResult, detach_tree, split_aux
-from .._fixed_anchor import FixedAnchor
-from .._manifolds import Manifold, XScale
+from .._manifolds import SE3, SO3, Euclidean, Manifold, Scaled, XScale
 
 __all__ = ["least_squares"]
 
@@ -25,6 +24,75 @@ def _plain(x: torch.Tensor) -> torch.Tensor:
     return (x.tensor() if isinstance(x, pp.LieTensor) else x).detach()
 
 
+def _parametrise(x0: torch.Tensor, manifold: Manifold | None, x_scale: XScale | None):
+    """What PyPose optimises, and how to get the user's point back from it.
+
+    Returns ``(start, to_point)``: PyPose's starting parameter (a plain tensor or a ``LieTensor``) and the map from
+    that parameter to the point ``fun`` receives. A piazzi manifold is handed to PyPose's own Lie group types only
+    where PyPose's update, ``X <- Exp(delta) X``, is the manifold's ``plus``; anything else raises, rather than being
+    emulated.
+    """
+    if isinstance(x0, pp.LieTensor):
+        if manifold is not None or x_scale is not None:
+            raise ValueError(
+                "manifold= and x_scale= require a plain Tensor x0; a LieTensor x0 already uses PyPose's retraction"
+            )
+        return x0.detach().clone(), lambda x: x
+    if manifold is not None and type(manifold) is not Euclidean:
+        if x_scale is not None:
+            raise ValueError(
+                "x_scale= combines with manifold= only for piazzi.Euclidean in piazzi.pypose.least_squares: "
+                "PyPose has no scaling of its Lie group updates"
+            )
+        ltype, n = _lie_type(manifold)
+        shape = x0.shape
+        if x0.numel() != n * n:
+            raise ValueError(f"x0 must have {n * n} entries for {type(manifold).__name__}, got shape {tuple(shape)}")
+        start = manifold.project(x0.detach().reshape(n, n))
+        pivot = getattr(manifold, "pivot", None)
+        if pivot is None:
+            return pp.from_matrix(start, ltype=ltype, check=False), lambda X: X.matrix().reshape(shape)
+        # A pivot c makes the update X <- C Exp(delta) C^-1 X, with C the translation by c. PyPose optimises
+        # Y = C^-1 X instead, whose own update Y <- Exp(delta) Y is then exactly that update of X = C Y. Composing
+        # with a translation on the left only moves the translation column of the 4 x 4 matrix.
+        shift = torch.zeros_like(start)
+        shift[:3, 3] = pivot.to(dtype=start.dtype, device=start.device)
+        return pp.from_matrix(start - shift, ltype=ltype, check=False), lambda Y: (Y.matrix() + shift).reshape(shape)
+    shape = x0.shape
+    if x_scale is None:
+        return x0.detach().clone(), lambda x: x
+    # On plain vectors, x = x0 + x_scale * (y - y0) with y0 = x0 / x_scale: an exact change of variables everywhere.
+    # PyPose works in y, whose size is that of x / x_scale (not the offset from x0), so that the relative step test
+    # below keeps its meaning; x0 itself is reproduced exactly at y = y0.
+    flat = x0.detach().reshape(-1).clone()
+    scale = Scaled(Euclidean(), x_scale)._scale_for(flat, flat)
+    y0 = flat / scale
+    return y0.clone(), lambda y: (flat + scale * (y - y0)).reshape(shape)
+
+
+def _lie_type(manifold: Manifold):
+    """PyPose's Lie type for ``manifold`` and the size of its matrices, when PyPose's left update is its ``plus``."""
+    if isinstance(manifold, SE3):
+        if manifold.side != "left" or manifold.retraction != "exp":
+            raise ValueError(
+                "PyPose updates an SE(3) pose as Exp(delta) @ T, which is piazzi.SE3(side='left', retraction='exp') "
+                "(with or without a pivot), or piazzi.pypose.SE3(pivot=...); "
+                f"got side={manifold.side!r}, retraction={manifold.retraction!r}"
+            )
+        return pp.SE3_type, 4
+    if isinstance(manifold, SO3):
+        if manifold.side != "left":
+            raise ValueError(
+                "PyPose updates a rotation as Exp(delta) @ R, which is piazzi.SO3(side='left') or piazzi.pypose.SO3(); "
+                "got side='right'"
+            )
+        return pp.SO3_type, 3
+    raise ValueError(
+        f"piazzi.pypose.least_squares supports manifold=piazzi.SE3 and piazzi.SO3 (as PyPose LieTensors) and "
+        f"piazzi.Euclidean, got {type(manifold).__name__}"
+    )
+
+
 class _Residual(nn.Module):
     """PyPose model wrapping ``fun``, which counts and memoises evaluations.
 
@@ -35,9 +103,9 @@ class _Residual(nn.Module):
     ``torch.no_grad``) and always runs.
     """
 
-    def __init__(self, fun: Callable, x0: torch.Tensor, has_aux: bool):
+    def __init__(self, fun: Callable, x0: torch.Tensor, has_aux: bool, to_point: Callable):
         super().__init__()
-        self.fun, self.has_aux = fun, has_aux
+        self.fun, self.has_aux, self.to_point = fun, has_aux, to_point
         self.x = pp.Parameter(x0.detach().clone()) if isinstance(x0, pp.LieTensor) else nn.Parameter(x0.clone())
         self.n_fun = self.n_system = 0
         self.memo: tuple[torch.Tensor, torch.Tensor, Any] | None = None  # (x, r, aux) of the last plain evaluation
@@ -45,13 +113,13 @@ class _Residual(nn.Module):
     def forward(self, _=None):
         if torch.is_grad_enabled():
             self.n_system += 1
-            r, aux = split_aux(self.fun(self.x), self.has_aux)
+            r, aux = split_aux(self.fun(self.to_point(self.x)), self.has_aux)
             return self._flat(r)
         key = _plain(self.x)
         if self.memo is not None and torch.equal(self.memo[0], key):
             return self.memo[1]
         self.n_fun += 1
-        r, aux = split_aux(self.fun(self.x.detach().clone()), self.has_aux)
+        r, aux = split_aux(self.fun(self.to_point(self.x.detach().clone())), self.has_aux)
         r = self._flat(r).detach().clone()  # fun may reuse its output buffer
         self.memo = (key.clone(), r, detach_tree(aux))
         return r
@@ -125,19 +193,38 @@ def least_squares(
     linear solves: unlike :func:`piazzi.gauss_newton`, which solves in float64 on the CPU, a float32
     ``x0`` is solved in float32.
 
-    ``x0`` is either a plain tensor, updated by addition, or a ``pypose.LieTensor``, updated
-    on the left by PyPose, ``X <- Exp(delta) X``, so ``fun`` receives a ``LieTensor`` and the
-    result ``x`` is one. With a plain tensor, ``manifold`` and ``x_scale`` use a fixed tangent
-    chart at ``x0``; ``fun``, callbacks and the public result receive ambient points.
-    A ``LieTensor`` cannot combine its native retraction with this chart.
+    The wrapper follows piazzi's conventions, not PyPose's: ``x0``, the point ``fun`` receives,
+    ``info.x`` and ``result.x`` are plain tensors in the stored form of the point (a ``(4, 4)``
+    matrix for a pose), and the manifold is given as ``manifold=``. PyPose then applies its own
+    updates:
+
+    - with no manifold (or :class:`piazzi.Euclidean`), ``x`` is a plain tensor updated by addition;
+    - with ``manifold=piazzi.SE3(side="left", retraction="exp")`` (with or without a ``pivot``) or
+      ``piazzi.SO3(side="left")``,
+      ``x0`` is moved onto the manifold with ``manifold.project`` and converted to a PyPose
+      ``LieTensor`` (``pypose.SE3`` or ``pypose.SO3``, stored as a translation and a quaternion),
+      which PyPose updates on the left, ``X <- Exp(delta) X``. That update is exactly the
+      manifold's ``plus``. ``fun`` receives ``X.matrix()``, rebuilt from the quaternion, so it can
+      differ from ``x0`` by rounding. With a ``pivot`` ``c``, PyPose optimises ``Y = C^-1 X``, with
+      ``C`` the translation by ``c``, and ``fun`` receives ``X = C Y``: PyPose's update of ``Y`` is
+      then the pivoted update ``X <- C Exp(delta) C^-1 X``. Other settings of :class:`piazzi.SE3` and
+      :class:`piazzi.SO3` (the default ``side="right"``, ``retraction="decoupled"``) and other
+      manifolds raise :class:`ValueError`: PyPose has no update for them;
+    - with ``x_scale`` (and no manifold), PyPose works in ``y = x / x_scale``, an exact change of
+      variables: ``fun`` receives ``x0 + x_scale * (y - y0)``. ``x_scale`` does not combine with a
+      Lie group manifold, since PyPose cannot scale its updates.
+
+    ``x0`` can also be a ``pypose.LieTensor``, without ``manifold`` or ``x_scale``: ``fun`` then
+    receives a ``LieTensor`` and the result ``x`` is one, as in PyPose.
 
     PyPose has no stopping rules: its ``step`` takes one step and returns the loss. The wrapper
     runs up to ``max_iter`` steps and applies piazzi's rules to the loss each returns:
 
     - an iteration whose cost is below the previous one is accepted. The run converges when the
-      step is below ``step_tol`` (max-norm, relative to ``max|x|``; in the tangent space for a
-      ``LieTensor``) and the cost fell by less than ``step_tol`` times itself (a heavily damped
-      step is small without being near a minimiser), or when the cost is exactly zero;
+      step is below ``step_tol`` (max-norm, relative to ``max|x|``, or ``max|y|`` with ``x_scale``;
+      absolute in the tangent space for a Lie group) and the cost fell by less than ``step_tol``
+      times itself (a heavily damped step is small without being near a minimiser), or when the
+      cost is exactly zero;
     - an iteration whose cost is not below the previous one is rejected (the previous point is
       restored), and the run converges if the step is below ``max(step_tol, sqrt(eps))`` (what the cost can
       resolve; ``eps`` is the machine epsilon of the dtype) and the cost rose by no
@@ -162,7 +249,8 @@ def least_squares(
             tensor of residuals of any shape and ``x`` has the type and shape of ``x0``. ``fun``
             is called with a copy of the point (and with the parameter itself while PyPose
             differentiates, so it must not modify ``x`` in place).
-        x0 (Tensor): starting point, a floating-point tensor of any shape or a
+        x0 (Tensor): starting point, a floating-point tensor of any shape (``(4, 4)`` or ``(16,)``
+            for :class:`piazzi.SE3`, ``(3, 3)`` or ``(9,)`` for :class:`piazzi.SO3`), or a
             ``pypose.LieTensor``.
 
     Keyword Args:
@@ -185,13 +273,16 @@ def least_squares(
             Default: ``True``
         has_aux (bool, optional): whether ``fun`` also returns an auxiliary output (any tree of
             tensors), returned detached in ``result.aux`` and ``info.aux``. Default: ``False``
-        manifold (Manifold, optional): a fixed-anchor parametrisation for a plain tensor ``x0``.
-            Default: ``None``
-        x_scale (float or Tensor, optional): positive scale in the tangent coordinates, a
-            scalar or one entry per tangent parameter. Default: ``None``
+        manifold (Manifold, optional): :class:`piazzi.SE3` with ``side="left"`` and
+            ``retraction="exp"`` (any ``pivot``), :class:`piazzi.SO3` with ``side="left"`` (which
+            :class:`piazzi.pypose.SE3` and :class:`piazzi.pypose.SO3` build), or
+            :class:`piazzi.Euclidean`; see above. Default: ``None``
+        x_scale (float or Tensor, optional): the characteristic size of each variable, as in
+            :func:`piazzi.least_squares`: a positive float, or a tensor of shape ``(n,)`` with
+            ``n`` the size of ``x0``. Not with a Lie group manifold. Default: ``None``
         max_iter (int, optional): maximum number of PyPose steps. Default: ``100``
         step_tol (float, optional): convergence tolerance on the size of an accepted step, relative to
-            ``max|x|`` (absolute in the tangent space of a ``LieTensor``).
+            ``max|x|`` (``max|y|`` with ``x_scale``; absolute in the tangent space of a Lie group).
             Default: ``1e-5``
         callback (Callable, optional): called after every iteration, accepted or not, with an
             :class:`piazzi.IterationInfo`; returning ``True`` stops the run. Default: ``None``
@@ -222,18 +313,13 @@ def least_squares(
         raise ValueError("strategy, strategy_options and reject apply to method='lm' only")
     if max_iter < 0:
         raise ValueError("max_iter must be non-negative")
-    chart = None
-    if manifold is not None or x_scale is not None:
-        if isinstance(x0, pp.LieTensor):
-            raise ValueError("manifold= and x_scale= require a plain Tensor x0; LieTensor uses PyPose's retraction")
-        chart = FixedAnchor(x0, manifold, x_scale)
-        fun, x0, callback = chart.wrap_fun(fun), chart.x0, chart.wrap_callback(callback)
+    x0, to_point = _parametrise(x0, manifold, x_scale)
 
     pp_solver = _make(_SOLVERS, pp.optim.solver, "solver", solver, solver_options)
     if pp_solver is None:  # PyPose's default: PINV for Gauss-Newton, Cholesky for Levenberg-Marquardt
         pp_solver = pp.optim.solver.PINV() if method == "gn" else pp.optim.solver.Cholesky()
     pp_solver = _RecordingSolver(pp_solver)
-    model = _Residual(fun, x0, has_aux)
+    model = _Residual(fun, x0, has_aux, to_point)
     if method == "gn":
         reject = 0
         opt = pp.optim.GaussNewton(model, solver=pp_solver, vectorize=vectorize)
@@ -250,9 +336,13 @@ def least_squares(
     def current():
         return model.x.detach().clone()
 
+    def point():
+        """The user's point at the current parameter: a copy, so that nothing aliases the parameter."""
+        with torch.no_grad():
+            return to_point(current()).clone()
+
     def result(cost_t, aux, n_iter, converged, message):
-        output = _result(model, opt, cost_t, aux, n_iter, converged, message, current())
-        return output if chart is None else chart.result(output)
+        return _result(model, opt, cost_t, aux, n_iter, converged, message, point())
 
     def tangent_step(x_new, x_old):
         if is_lie:
@@ -323,7 +413,7 @@ def least_squares(
             cost, cost_t, aux = cost_old, cost_old_t, aux_old
         if callback is not None:
             info = IterationInfo(
-                it, current(), cost_t.clone(), cost_old_t.clone(), aux, accepted, 0, model.n_fun, model.n_system
+                it, point(), cost_t.clone(), cost_old_t.clone(), aux, accepted, 0, model.n_fun, model.n_system
             )
             if callback(info):
                 message = message if stop else "stopped by the callback"

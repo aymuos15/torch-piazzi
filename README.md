@@ -56,7 +56,7 @@ res = piazzi.minimize(
 - **[Large sparse problems](https://cai4cai.github.io/torch-piazzi/guide/sparse.html):** sparse normal equations or matrix-free products, CG and LSMR with linear iteration counts and optional inexact tolerances, QR on the Jacobian, a Schur complement for bundle adjustment, and custom linear solvers.
 - **[Devices and precision](https://cai4cai.github.io/torch-piazzi/guide/devices-precision.html):** run the objective in float32 on CUDA or Apple MPS, and solve the normal equations in float64 on the CPU or on the GPU.
 - **[Benchmark problems](https://cai4cai.github.io/torch-piazzi/guide/benchmark.html):** `piazzi.benchmark.get_problem("nist.strd.MGH09")` gives the 27 NIST StRD problems, the 35 Moré-Garbow-Hillstrom problems, a bundle adjustment on SE(3) and SciPy's test problems, with starting points, bounds and known optima, and scores a result in correct digits.
-- **[`torch.optim` optimisers](https://cai4cai.github.io/torch-piazzi/guide/torch-optim.html)** and **[SciPy, PyPose and pytorch-minimize backends](https://cai4cai.github.io/torch-piazzi/guide/backends.html)** behind the same interface, with fixed-anchor manifold support for SciPy and `torch.optim`.
+- **[`torch.optim` optimisers](https://cai4cai.github.io/torch-piazzi/guide/torch-optim.html)** and **[SciPy, PyPose and pytorch-minimize backends](https://cai4cai.github.io/torch-piazzi/guide/backends.html)** behind the same interface, with manifolds through PyPose's own Lie group updates, and through a fixed chart about `x0` for SciPy, `torch.optim` and pytorch-minimize.
 
 ## Notebooks
 
