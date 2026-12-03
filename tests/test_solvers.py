@@ -295,12 +295,16 @@ def test_float32_registration_converges_near_a_zero_residual(solver, seed):
     torch.testing.assert_close(res.x.double(), T_true, atol=1e-3, rtol=1e-3)
 
 
-# Each ended "line search failed twice in a row" at the minimiser on macOS arm64 (#131): the last
-# failed search from the memory left the loss unchanged, with a full step of about 100 ulps, more
-# than the resolution of x. Whether a seed fails depends on the platform's rounding; the rate (about
-# 1 in 400 to 800 runs) is what reproduces, which test_lbfgs_failed_search_at_a_flat_loss_converges
-# checks deterministically.
-@pytest.mark.parametrize(("transform", "seed"), [("einsum", 165), ("transposed", 169), ("elementwise", 13)])
+# Each ended "line search failed twice in a row" at the minimiser on macOS arm64 (#131). In the first
+# three, the last failed search from the memory left the loss unchanged, with a full step of about
+# 100 ulps, more than the resolution of x (test_lbfgs_failed_search_at_a_flat_loss_converges checks
+# this deterministically). In the last, a backtracked step at the noise floor added a curvature pair
+# made of rounding noise (s.y at 3 % of what the rejected trial implied), and the next step from the
+# memory was 3,500 ulps long. Whether a seed fails depends on the platform's rounding: the rate (21 of
+# 8,000 runs over four orders, two sums and 1,000 seeds before the fix) is what reproduces.
+@pytest.mark.parametrize(
+    ("transform", "seed"), [("einsum", 165), ("transposed", 169), ("elementwise", 13), ("einsum", 827)]
+)
 def test_float32_registration_converges_near_a_zero_residual_in_any_order(transform, seed):
     residuals, manifold, T_true = registration(seed, torch.float32, transform)
     options = {"max_iter": 2000, "step_tol": 1e-6}

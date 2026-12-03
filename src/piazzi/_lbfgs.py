@@ -45,6 +45,11 @@ __all__ = ["bfgs", "lbfgs", "quasi_newton"]
 # below sqrt(eps) (~2900 ulps in float32), which admitted full steps of 0.35 at |x| ~ 1000.
 NEAR_ULPS = 16 * RESOLUTION_ULPS
 
+# The fraction of the curvature that a backtracked step's failed first trial implies below which its curvature
+# pair is taken as rounding noise and skipped. Noise-made pairs at a float32 noise floor measured 3 to 5 % of
+# the bound, sound pairs 70 % and more; 0.25 skipped sound pairs on the NIST benchmark.
+NOISY_CURVATURE = 0.1
+
 
 def feasible_step(x: torch.Tensor, d: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor) -> float:
     """The largest ``t`` with ``lb <= x + t d <= ub`` (``inf`` if ``d`` never reaches a bound)."""
@@ -343,6 +348,7 @@ def quasi_newton(
         pred, step0 = -t * gtd, t * d_max
         step0_small = step0 < step_tol or (xtol > 0 and relative_step_small(xtol, x, retract(manifold, x, t * d)))
 
+        t0 = t
         # ---- line search ----
         reference = None if tracker is None else tracker.reference
         if backtracking:
@@ -483,7 +489,12 @@ def quasi_newton(
         # not guarantee it, nor does a strong Wolfe search that ended on Armijo alone (budget
         # spent, or step capped by max_step).
         sy = torch.dot(s_vec, y_vec).item()
-        if sy > eps * (torch.linalg.vector_norm(s_vec) * torch.linalg.vector_norm(y_vec)).item():
+        # A backtracked step's failed first trial bounds the curvature along d from below (on a quadratic,
+        # sy >= 2 (1 - c1) |g.d| t^2 / t0). A pair far below that bound has a gradient change made of rounding
+        # noise, as at a float32 noise floor, and would inflate the inverse Hessian: the next step would be
+        # thousands of ulps long, fail, and end the run unrecognised (#131).
+        noisy = backtracking and not bounded and t < t0 and sy < NOISY_CURVATURE * 2 * (1 - c1) * -gtd * t * t / t0
+        if not noisy and sy > eps * (torch.linalg.vector_norm(s_vec) * torch.linalg.vector_norm(y_vec)).item():
             mem.update(s_vec, y_vec)
         g = g_new
         stop = notify(it, f_start, True)
@@ -618,7 +629,10 @@ def lbfgs(
     ``"at the last iterate, which is not the best accepted point"``.
 
     **Convergence** (every line search): curvature pairs with ``s·y ≤ 0`` are skipped
-    (the strong Wolfe curvature condition rules them out when it holds). If no sufficient
+    (the strong Wolfe curvature condition rules them out when it holds). With a backtracking
+    search and no bounds, so is the pair of a backtracked step whose curvature is below a tenth of what the
+    rejected first trial implies (``s·y < 0.2 (1 - c1) |g·d| t^2 / t0`` for a step ``t`` cut back from
+    ``t0`` along ``d``): its gradient change is rounding noise, as at a float32 noise floor. If no sufficient
     decrease is found, the memory is reset and the iterate does not move; the run retries
     once with steepest descent. It stops after two failures in a row, after one failure of a
     steepest-descent step, or once a step is below ``step_tol`` (max-norm). The stop counts
@@ -831,11 +845,11 @@ def bfgs(
     6-variable X-ray registration example, where a run takes about 25 iterations). For more than a few hundred
     variables, use :func:`piazzi.lbfgs`.
 
-    The line searches, the evaluation counts, the
-    treatment of non-finite values, the curvature-pair test (pairs with ``s^T y <= 0`` are skipped), the reset to
-    steepest descent after a failed line search (which also discards the matrix), the stopping rules and the
-    messages are those of :func:`piazzi.lbfgs`, which documents them. There are no bounds. The matrix is kept on the
-    device and in the dtype of ``x0`` (in tangent coordinates with a ``manifold``, without vector transport).
+    The line searches, the evaluation counts, the treatment of non-finite values, the curvature-pair tests
+    (pairs with ``s^T y <= 0``, or made of rounding noise, are skipped), the reset to steepest descent after a
+    failed line search (which also discards the matrix), the stopping rules and the messages are those of
+    :func:`piazzi.lbfgs`, which documents them. There are no bounds. The matrix is kept on the device
+    and in the dtype of ``x0`` (in tangent coordinates with a ``manifold``, without vector transport).
 
     Args:
         fun (Callable): ``fun(x) -> loss``, or ``(loss, aux)`` with ``has_aux=True``, where
