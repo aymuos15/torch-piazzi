@@ -1,3 +1,7 @@
+import concurrent.futures
+import multiprocessing
+import os
+
 import pytest
 import torch
 from problems import fun_rosenbrock, rosen
@@ -301,16 +305,45 @@ def test_float32_registration_converges_near_a_zero_residual(solver, seed):
 # this deterministically). In the last, a backtracked step at the noise floor added a curvature pair
 # made of rounding noise (s.y at 3 % of what the rejected trial implied), and the next step from the
 # memory was 3,500 ulps long. Whether a seed fails depends on the platform's rounding: the rate (21 of
-# 8,000 runs over four orders, two sums and 1,000 seeds before the fix) is what reproduces.
+# 8,000 runs over four orders, two sums and 1,000 seeds before the fix) is what reproduces, and
+# test_float32_registration_sweep_converges checks it on any platform.
 @pytest.mark.parametrize(
     ("transform", "seed"), [("einsum", 165), ("transposed", 169), ("elementwise", 13), ("einsum", 827)]
 )
 def test_float32_registration_converges_near_a_zero_residual_in_any_order(transform, seed):
+    res, T_true = lbfgs_registration(seed, transform)
+    assert res.converged, res.message
+    torch.testing.assert_close(res.x.double(), T_true, atol=1e-3, rtol=1e-3)
+
+
+def lbfgs_registration(seed, transform):
     residuals, manifold, T_true = registration(seed, torch.float32, transform)
     options = {"max_iter": 2000, "step_tol": 1e-6}
     res = piazzi.minimize(lambda T: 0.5 * residuals(T).square().sum(), torch.eye(4), manifold=manifold, options=options)
-    assert res.converged, res.message
-    torch.testing.assert_close(res.x.double(), T_true, atol=1e-3, rtol=1e-3)
+    return res, T_true
+
+
+def sweep_failure(case):
+    """``None`` if the run converged at the minimiser, else what went wrong."""
+    transform, seed = case
+    torch.set_num_threads(1)  # one run per process: the pool is the parallelism
+    res, T_true = lbfgs_registration(seed, transform)
+    error = (res.x.double() - T_true).abs().max().item()
+    return None if res.converged and error <= 1e-3 else (transform, seed, res.message, f"{error:.1e}")
+
+
+@pytest.mark.slow
+def test_float32_registration_sweep_converges():
+    """The rate behind #131, on any platform: 1,000 seeds for each order of computing the residual
+    (about 9 minutes of CPU, spread over the cores). Before the fix, 12 of these 4,000 runs ended
+    "line search failed" at the minimiser on macOS arm64 (at least one per order), and 1 after the
+    first half of it (the failed-search verdict, without skipping noise-made curvature pairs). A
+    converged run must also be at the minimiser."""
+    cases = [(transform, seed) for transform in TRANSFORMS for seed in range(1000)]
+    context = multiprocessing.get_context("spawn")  # fork is unsafe once torch has started its threads
+    with concurrent.futures.ProcessPoolExecutor(os.cpu_count(), mp_context=context) as pool:
+        failures = [f for f in pool.map(sweep_failure, cases, chunksize=50) if f is not None]
+    assert not failures, failures
 
 
 class _Floored(torch.autograd.Function):
