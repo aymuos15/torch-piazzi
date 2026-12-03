@@ -199,6 +199,17 @@ def _scale_system(system: Callable, manifold: Scaled, has_aux: bool) -> Callable
     return scaled
 
 
+def _check_x_scale(x_scale: XScale | None, method: str, region: str | None) -> None:
+    """Refuse an ``x_scale`` that the method cannot use, before it becomes a scaled manifold."""
+    if x_scale is None:
+        return
+    if method == "trf":
+        raise ValueError("x_scale is not supported by method='trf'; it scales its variables itself (see damping)")
+    if method == "dogleg" and region == "box":
+        # The box is the trust region intersected with the bounds, both in x: a scaled box is not implemented (#52).
+        raise ValueError("x_scale is not supported by method='dogleg' with region='box'")
+
+
 def _dispatch(
     system: Callable, x0: torch.Tensor, *, method: str, has_aux: bool, manifold: Manifold | None, bounds, **kwargs
 ) -> OptimizeResult:
@@ -253,7 +264,7 @@ def least_squares_system(
         x_scale (float or Tensor, optional): the characteristic size of each variable, as in
             :func:`piazzi.least_squares`. ``system`` stays in the variables ``x``: ``g``, ``H`` and ``J`` are
             rescaled for the solver, which makes new tensors (another copy of ``J`` or ``H``). Not supported by
-            ``method="trf"``. Default: ``None``
+            ``method="trf"`` or ``region="box"``. Default: ``None``
         bounds (tuple, optional): ``(lb, ub)`` for ``method="trf"`` or ``method="dogleg", region="box"``.
             See :func:`piazzi.trf` and :func:`piazzi.dogleg`. Default: ``None``
         value_fun (Callable, optional): ``value_fun(x) -> loss``, the loss alone, which the solvers use for the
@@ -287,8 +298,7 @@ def least_squares_system(
         gn True
         dogleg True
     """
-    if x_scale is not None and method == "trf":
-        raise ValueError("x_scale is not supported by method='trf'; it scales its variables itself (see damping)")
+    _check_x_scale(x_scale, method, kwargs.get("region"))
     scaled = scaled_manifold(manifold, x_scale)
     if x_scale is not None:
         assert isinstance(scaled, Scaled)  # scaled_manifold gives a Scaled manifold when there is an x_scale
@@ -352,7 +362,7 @@ def least_squares(
             one entry per tangent coordinate of all the blocks, in order), positive and finite. ``fun`` and the
             result see ``x`` itself, but the stopping tests on the gradient and the step (``gtol``, ``step_tol``) and
             ``max_step`` are measured in the scaled coordinates. Not supported by ``method="trf"``, which scales its
-            variables by itself (see ``damping``). Default: ``None``
+            variables by itself (see ``damping``), or by ``region="box"``. Default: ``None``
         bounds (tuple, optional): ``(lb, ub)``, each a float or a tensor of the shape of ``x0``
             (``-inf`` / ``inf`` for none), for ``method="trf"`` or ``method="dogleg", region="box"``;
             see :func:`piazzi.trf` and :func:`piazzi.dogleg`. Default: ``None``
@@ -395,8 +405,7 @@ def least_squares(
         >>> res.x
         tensor([2.5026, 1.3005])
     """
-    if x_scale is not None and method == "trf":
-        raise ValueError("x_scale is not supported by method='trf'; it scales its variables itself (see damping)")
+    _check_x_scale(x_scale, method, kwargs.get("region"))
     scaled = scaled_manifold(manifold, x_scale)
     if jac is None:  # autodiff through the scaled manifold gives the Jacobian in the scaled variables directly
         system = residual_model(fun, has_aux, loss=loss, f_scale=f_scale, curvature=curvature, manifold=scaled)
