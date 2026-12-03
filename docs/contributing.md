@@ -10,11 +10,14 @@ uv run pyright
 uv run pytest -q
 uv run python scripts/execute_notebooks.py   # when the library or a notebook changed
 uv run pytest -m slow tests/test_nist_benchmark.py tests/test_mgh_benchmark.py   # when a change could alter solver behaviour, or a solver is added
+uv run pytest -m slow tests/test_bal_benchmark.py   # when a change could alter a solver on a manifold, the Schur solver or ResidualBlocks
 ```
 
 The slow test runs every piazzi solver on the NIST StRD benchmark and compares with a stored baseline (`tests/nist_baseline.json`, regenerated with `uv run python scripts/nist_baseline.py`). It fails on regressions only; after a confirmed improvement, regenerate the baseline so that the gain is kept. The default `pytest` run and CI skip it.
 
 The Moré-Garbow-Hillstrom benchmark works the same way (`tests/test_mgh_benchmark.py`, `tests/mgh_baseline.json`, `uv run python scripts/mgh_baseline.py`), except that its solved runs of `trf`, `lm` and `lbfgs` with a margin of digits also run in the default `pytest` run (about 10 s); the other runs are marked slow.
+
+The bundle adjustment benchmark (`tests/test_bal_benchmark.py`, `tests/bal_baseline.json`, `uv run python scripts/bal_baseline.py`) runs `lm`, `gn` and `dogleg` with the Schur solver on the `bal.*` problems, scored against the best known cost of each problem, as there is no certified optimum. It has two tiers: a subset of five problems is marked `slow` (about six minutes), and the larger problems are marked `very_slow` (more than an hour), which `-m slow` leaves out: run them with `uv run pytest -m very_slow tests/test_bal_benchmark.py`, and regenerate their baseline with `scripts/bal_baseline.py --large`.
 
 To build this documentation:
 

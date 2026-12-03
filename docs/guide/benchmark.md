@@ -22,7 +22,7 @@ A problem is named `"<family>.<problem>"`:
 |---|---|---|
 | `mgh` | the 35 Moré-Garbow-Hillstrom problems, numbered as in the paper (`"mgh.pb2"` to `"mgh.pb35"`, and `"mgh.pb1"`), with the variable sizes as parameters | none |
 | `nist.strd` | the 27 NIST StRD nonlinear regression problems, by NIST's names (`"nist.strd.Thurber"`), with certified values | downloaded |
-| `bal` | bundle adjustment on SE(3) cameras from Bundle Adjustment in the Large (`"bal.ladybug_49"`) | downloaded |
+| `bal` | bundle adjustment on SE(3) cameras from Bundle Adjustment in the Large, named by family and number of cameras (`"bal.ladybug_49"`, `"bal.dubrovnik_16"`) | downloaded |
 | `scipy` | problems from SciPy's test suite: `"scipy.rosen"`, `"scipy.bvp"`, `"scipy.broyden_tridiagonal"`, `"scipy.entropy"`, and small ones (`"scipy.trivial"`, `"scipy.trivial_2d"`, `"scipy.rosen_cropped"`, `"scipy.square"`) | none |
 
 A name can have **aliases**: other names for the same problem. `list_problems()` returns each canonical name with its aliases, and `list_problems("mgh")` the problems of a family, found by their canonical name or an alias.
@@ -36,6 +36,21 @@ NIST's `MGH09`, `MGH10` and `MGH17` are the Moré-Garbow-Hillstrom problems 15, 
 Rosenbrock from (-1.2, 1) is problem 1 of Moré, Garbow and Hillstrom, so `"mgh.pb1"` is `"scipy.rosen"` with its default size. Some problems have **parameters**, given as keyword arguments (`get_problem("mgh.pb20", n=9)` is Watson with 9 parameters; the defaults are the sizes of the paper's tables, except for Box three-dimensional and Gulf, whose default is the 3 residuals of the optimum that Ceres Solver lists): `get_problem("scipy.rosen", n=10)` is the 10-dimensional chain, and it records `n` in `pb.metadata["parameters"]`, because the name alone does not say which size it is. An alias stands for one problem, so one that fixes parameters takes none: `get_problem("mgh.pb1", n=10)` raises an error instead of returning a different problem under the name of problem 1.
 
 The Moré-Garbow-Hillstrom problems are the unconstrained ones of the paper, from the starts `x0`, `10 * x0` and `100 * x0` and with the minimum that the paper lists. Ten of them (3, 4, 5, 7, 9, 11, 12, 14, 16 and 18) also exist with the bounds that Gay gave them and the constrained optimum that Ceres Solver tests: `get_problem("mgh.pb12", bounded=True)`. Their starts are then projected onto the bounds, and the optimum is known for Ceres's sizes (the defaults) and, for Box three-dimensional (`m=10`) and Gulf (`m=99`), for the sizes of Gay's own table.
+
+The bundle adjustment problems are eight of [Bundle Adjustment in the Large](https://grail.cs.washington.edu/projects/bal/), from BAL's initial guess, chosen so that {func}`piazzi.schur_solver`, whose reduced system and `V^-1 W^T` are dense, can solve them:
+
+| Problem | Cameras | Points | Observations | Best known cost |
+|---|---:|---:|---:|---:|
+| `"bal.ladybug_49"` | 49 | 7776 | 31843 | 13344.30081 |
+| `"bal.ladybug_73"` | 73 | 11032 | 46122 | 17099.47197 |
+| `"bal.trafalgar_21"` | 21 | 11315 | 36455 | 30378.6358 |
+| `"bal.trafalgar_50"` | 50 | 20431 | 73967 | 51609.14105 |
+| `"bal.dubrovnik_16"` | 16 | 22106 | 83718 | 18033.90348 |
+| `"bal.dubrovnik_88"` | 88 | 64298 | 383937 | 288345.8975 |
+| `"bal.ladybug_138"` | 138 | 19878 | 85217 | 59527.51509 |
+| `"bal.venice_52"` | 52 | 64053 | 347173 | 253546.3149 |
+
+A bundle adjustment has no certified minimum, so `optimal_cost` is `None`; `metadata["best_known_cost"]` is the lowest cost `0.5 * ‖r‖²` known without a robust loss, from runs of piazzi's Levenberg-Marquardt with the Schur solver. For `"bal.dubrovnik_16"` it agrees with the final cost that Ceres Solver prints for the same file in its [FAQ](http://ceres-solver.org/solving_faqs.html), 1.803391e+04, from the same initial cost, 4.185660e+06.
 
 ## What a problem holds
 
