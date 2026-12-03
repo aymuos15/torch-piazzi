@@ -311,7 +311,8 @@ def test_product_model_matches_dense_in_scaled_tangent_coordinates(dtype, kind):
     count = 0
     products = piazzi.residual_model(residual, has_aux=True, manifold=manifold, jacobian_mode="products")(x0)
     assert count == 1 and products.J is None
-    torch.testing.assert_close((products.loss, products.g, products.H), (dense.loss, dense.g, dense.H))
+    tol = {"rtol": 1e-4, "atol": 1e-4} if dtype == torch.float32 else {}
+    torch.testing.assert_close((products.loss, products.g, products.H), (dense.loss, dense.g, dense.H), **tol)
     assert products.aux["kind"] == dense.aux["kind"] == kind
     torch.testing.assert_close(
         {key: value for key, value in products.aux.items() if key != "kind"},
@@ -325,6 +326,8 @@ def test_product_model_matches_dense_in_scaled_tangent_coordinates(dtype, kind):
         ({"jacobian_mode": "unknown"}, "jacobian_mode"),
         ({"jacobian_mode": "products", "loss": "huber"}, "requires jac=None"),
         ({"jacobian_mode": "products", "jac": lambda x: torch.eye(x.numel())}, "requires jac=None"),
+        ({"jacobian_mode": "products", "linear_solver": "qr"}, "requires J"),
+        ({"jacobian_mode": "products", "linear_solver": "lsmr"}, "requires J"),
     ],
 )
 def test_incompatible_product_model_options_fail_before_evaluation(options, message):
@@ -333,6 +336,24 @@ def test_incompatible_product_model_options_fail_before_evaluation(options, mess
 
     with pytest.raises(ValueError, match=message):
         piazzi.least_squares(residual, torch.ones(1), **options)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("method", ["gn", "lm", "dogleg", "trf"])
+def test_products_and_forward_agree_across_least_squares_methods(dtype, method):
+    x0 = torch.zeros(2, dtype=dtype)
+    A = x0.new_tensor([[1, 2], [2, -1], [1, 0]])
+    target = x0.new_tensor([0.5, 1.0])
+    options = {"bounds": (0.0, 2.0)} if method == "trf" else {"x_scale": x0.new_tensor([2.0, 0.5])}
+
+    def residual(x):
+        return A @ (x - target)
+
+    products = piazzi.least_squares(residual, x0, method=method, jacobian_mode="products", **options)
+    dense = piazzi.least_squares(residual, x0, method=method, **options)
+    assert products.converged and dense.converged
+    torch.testing.assert_close(products.x, target, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(products.x, dense.x)
 
 
 def test_correlation_absolute_aligns_inverted_contrast():

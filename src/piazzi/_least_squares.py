@@ -11,6 +11,7 @@ import torch.utils._pytree as pytree
 from ._common import OptimizeResult, detach_tree, quiet_jvp_warnings
 from ._dogleg import dogleg
 from ._gauss_newton import gauss_newton
+from ._linear_solvers import resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._losses import Loss, check_loss, robust_cost, robust_terms
 from ._manifolds import Manifold, Scaled, XScale, scaled_manifold
@@ -104,9 +105,9 @@ def residual_model(
 
     Returns:
         Callable: ``system(x) -> model``, a :class:`piazzi.LocalQuadraticModel` with ``g`` of shape ``(n,)``,
-            ``H`` of shape ``(n, n)`` and, with ``has_aux``, the auxiliary output as ``model.aux``.
-            The model also holds the Jacobian ``J`` and residuals ``r`` when available; product
-            mode does not provide them to Jacobian-based solvers such as ``"qr"`` and ``"lsmr"``.
+        ``H`` of shape ``(n, n)`` and, with ``has_aux``, the auxiliary output as ``model.aux``.
+        The model also holds the Jacobian ``J`` and residuals ``r`` when available; product
+        mode does not provide them to Jacobian-based solvers such as ``"qr"`` and ``"lsmr"``.
 
     See Also:
         - :func:`piazzi.least_squares`: the high-level interface, which builds and solves this system
@@ -394,7 +395,8 @@ def least_squares(
             :func:`piazzi.residual_model`). ``fun`` is still called for the residuals. Default: ``None``
         jacobian_mode (str, optional): ``"forward"`` or ``"products"``, as in :func:`piazzi.residual_model`.
             Use ``"products"`` to avoid storing the Jacobian for a linear-loss problem with many residuals
-            and few parameters. It requires ``jac=None``. Default: ``"forward"``
+            and few parameters. It requires ``jac=None`` and ``loss="linear"`` and cannot use a solver
+            that needs the Jacobian or residuals, such as ``"qr"`` or ``"lsmr"``. Default: ``"forward"``
         **kwargs: other keyword arguments of the method's solver: :func:`piazzi.gauss_newton`,
             :func:`piazzi.dogleg` (``method="dogleg"``) or :func:`piazzi.trf` (``method="trf"``).
             ``max_iter``, ``step_tol``, ``ftol``, ``gtol``, ``xtol``, ``damping``, ``linear_solver``,
@@ -433,6 +435,10 @@ def least_squares(
     """
     if x_scale is not None and method == "trf":
         raise ValueError("x_scale is not supported by method='trf'; it scales its variables itself (see damping)")
+    if jacobian_mode == "products":
+        solver = resolve_linear_solver(kwargs.get("linear_solver"))
+        if {"J", "J_dense", "r"}.intersection(getattr(solver, "requires", ())):
+            raise ValueError("jacobian_mode='products' cannot use a linear solver that requires J or r")
     scaled = scaled_manifold(manifold, x_scale)
     if jac is None:  # autodiff through the scaled manifold gives the Jacobian in the scaled variables directly
         system = residual_model(

@@ -52,7 +52,10 @@ For many observations and few parameters, pass `jacobian_mode="products"` to
 residual evaluation, using one Jacobian product per tangent coordinate
 followed by a transpose product. It stores the small normal matrix rather
 than the residual-by-parameter Jacobian. This trades repeated derivative
-products for lower peak memory. It works with both correlation and
+products for lower peak memory: for `n` tangent parameters, the current
+implementation runs `n` sequential double-pullback products and `n` transpose
+products, so it can be slower than batched forward autodiff at large `n`.
+It works with both correlation and
 variable projection under the default linear loss:
 
 ```python
