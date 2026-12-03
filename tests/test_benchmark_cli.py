@@ -8,7 +8,7 @@ from mgh_benchmark import run as run_mgh
 import piazzi
 from piazzi.benchmark import _cli, _runner, get_problem
 from piazzi.benchmark._cli import main
-from piazzi.benchmark._report import render_html
+from piazzi.benchmark._report import render_html, render_report
 
 
 def test_smoke_report_records_native_counts_and_renders_html(tmp_path):
@@ -36,6 +36,19 @@ def test_report_includes_bounded_variants_and_skips_incompatible_solvers(tmp_pat
     assert not unbounded["parameters"]["bounded"]
     assert bounded["parameters"]["bounded"] and bounded["status"] == "unsupported"
     assert bounded["n_system"] == 0
+
+
+def test_themed_report_has_profile_plots_and_compact_rows(tmp_path):
+    output = tmp_path / "mgh.json"
+    assert main(["run", "--mgh-settings", "--problem", "mgh.pb1", "--solver", "lm", "--out", str(output)]) == 0
+    report = json.loads(output.read_text())
+    report["runs"][0].update(objective=0.01234567, digits=5.43, message='Checked "point" <x>')
+    themed = render_report(report, themed=True)
+    assert themed.count("<svg") >= 2  # Performance and data plots share the report's comparable cases.
+    assert "0.01235" in themed and ">5.4</td>" in themed
+    assert 'title="Checked &quot;point&quot; &lt;x&gt;"' in themed
+    assert "<th>message</th>" not in themed
+    assert "<th>message</th>" in render_html(report)
 
 
 @pytest.mark.parametrize("problem", ["bal.ladybug_49", "nist.strd.MGH09"])
@@ -86,7 +99,9 @@ def test_cli_uses_shared_nist_options_and_records_the_budget(tmp_path):
     assert row["objective"] == result.fun.item() and row["n_system"] == result.n_system
 
 
-@pytest.mark.parametrize(("solver", "budget", "line_search"), [("lm", 1000, None), ("lbfgs", 5000, "strong_wolfe")])
+@pytest.mark.parametrize(
+    ("solver", "budget", "line_search"), [("lm", 1000, None), ("lbfgs", 5000, "strong_wolfe"), ("hzcg", 5000, None)]
+)
 def test_cli_uses_mgh_regression_settings(tmp_path, solver, budget, line_search):
     output = tmp_path / "mgh.json"
     args = ["run", "--mgh-settings", "--problem", "mgh.pb1", "--start", "0", "--solver", solver]

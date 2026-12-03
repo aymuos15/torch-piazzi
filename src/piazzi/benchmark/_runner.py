@@ -98,8 +98,7 @@ SOLVERS = {
         )
     },
 }
-if "hzcg" in piazzi.MINIMIZE_METHODS:
-    SOLVERS["hzcg"] = Solver("hzcg", "scalar")
+SOLVERS["hzcg"] = Solver("hzcg", "scalar")
 
 # The solver settings of the MGH regression benchmark, kept separate from CLI defaults.
 MGH_RESIDUAL_BUDGET = 1000
@@ -107,7 +106,7 @@ MGH_SCALAR_BUDGET = 5000
 MGH_SOLVERS = {
     **{name: (SOLVERS[name], MGH_RESIDUAL_BUDGET) for name in ("trf", "lm", "gn", "dogleg")},
     "lbfgs": (Solver("lbfgs", "scalar", bounded=True, options={"line_search": "strong_wolfe"}), MGH_SCALAR_BUDGET),
-    "bfgs": (SOLVERS["bfgs"], MGH_SCALAR_BUDGET),
+    **{name: (SOLVERS[name], MGH_SCALAR_BUDGET) for name in ("bfgs", "hzcg")},
 }
 
 
@@ -148,6 +147,7 @@ def nist_solvers(smoke: bool = False) -> tuple[dict[str, tuple[Solver, int]], di
         for method in ("lbfgs", "bfgs")
         for label, search in (("armijo", "armijo"), ("wolfe", "strong_wolfe"), ("hz", "hager_zhang"))
     }
+    scalar["hzcg"] = Solver("hzcg", "scalar", options={"max_step": math.inf}), scalar_budget
     scalar.update(
         (f"torchmin {method}", (SOLVERS[f"torchmin-{method}"], scalar_budget))
         for method in (

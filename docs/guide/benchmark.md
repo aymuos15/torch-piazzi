@@ -100,7 +100,7 @@ Pass `--nist-settings` to use the same tolerances, solver variants and
 budgets as the NIST notebook and its slow regression test. List those
 solver names with `list-solvers --nist-settings`.
 
-Use `run --mgh-settings --out mgh.json` to run the six solvers of the MGH
+Use `run --mgh-settings --out mgh.json` to run the seven solvers of the MGH
 regression benchmark on all 35 problems from their three starts. This preset
 uses 1,000 iterations for the residual solvers, 5,000 for the scalar
 minimisers and strong Wolfe line search for L-BFGS. List these solvers with
@@ -116,9 +116,18 @@ optima where available, separately from the solver's convergence flag.
 
 The standalone report lists all runs and tabulates performance and data
 profiles for each evaluation count separately, on comparable cases.
-The <a href="../benchmarks/reports.html">published reports</a> let you select an
-archived version and runner. Add a JSON file at
-`docs/benchmarks/<version>/<runner>.json` to include it in the Sphinx build.
+The {doc}`published reports <../benchmark-reports>` let you select an archived
+version and runner and see profile curves alongside the tables. Commit the JSON
+at `docs/benchmarks/<version>/<runner>.json` to include it in the Sphinx build:
+
+```bash
+uv run python -m piazzi.benchmark run --mgh-settings --runner linux-x86-cpu \
+  --out docs/benchmarks/<version>/linux-x86-cpu.json
+```
+
+Replace `<version>` with the piazzi version and choose a runner label that
+identifies the machine and device. The report records the Python and PyTorch
+versions, device, dtype and solver settings used for that run.
 
 The BAL suite includes six Ladybug, Trafalgar and Dubrovnik datasets.
 A problem without a known optimum (BAL, `scipy.bvp`, the scalar-only problems) is scored
