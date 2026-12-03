@@ -32,11 +32,11 @@ Both accept `manifold=` (see {doc}`manifolds`), `has_aux=` and `callback=`, and 
 
 ## Hager-Zhang nonlinear conjugate gradients
 
-{func}`piazzi.hzcg`, also available as `minimize(fun, x0, method="hzcg")`, uses the original safeguarded Hager-Zhang direction update. It keeps a fixed number of state vectors between iterations instead of a curvature-pair history or a dense inverse Hessian. The line search also keeps its bounded trial cache: total storage is `O(n * (max_backtracks + 1))`.
+{func}`piazzi.hzcg`, also available as `minimize(fun, x0, method="hzcg")`, uses the original safeguarded Hager-Zhang direction update. It keeps a fixed number of state vectors between iterations instead of a curvature-pair history or a dense inverse Hessian. The line search also keeps its bounded trial cache: total storage is `O(n * (max_backtracks + 1))`, plus the last eight iterates and their gradients, kept to detect a cycle.
 
 The default `line_search="hager_zhang"` uses the same search as L-BFGS; `"strong_wolfe"` is also available. Every trial costs a value-and-gradient evaluation (`n_fun_grad`), and the accepted evaluation starts the next iteration. A failed conjugate-direction search retries with steepest descent; a failed steepest-descent search ends with `converged=False`. Hager-Zhang's approximate Wolfe conditions may accept a loss increase of at most `hz_epsilon * abs(loss)` (`hz_epsilon=1e-6` by default); set it to zero for monotone steps.
 
-By default HZCG tests the gradient against a dtype-dependent fraction of its initial max-norm (`gradient below rounding tolerance`). An explicit `gtol` is absolute; `gtol=0` tests only for an exactly zero gradient. A CG direction is not an estimate of distance to a minimiser. A failed search or a small change in loss does not establish convergence by itself.
+By default HZCG tests the gradient against a dtype-dependent fraction of its initial max-norm (`gradient below rounding tolerance`). An explicit `gtol` is absolute; `gtol=0` tests only for an exactly zero gradient. A CG direction is not an estimate of distance to a minimiser. A failed search or a small change in loss does not establish convergence by itself. Near a minimiser whose gradient's rounding noise is above that relative test (a start close to the minimiser makes the test strict), the Hager-Zhang search can go round a cycle of neighbouring points, accepting rises within `hz_epsilon`; when a step repeats an earlier one, HZCG stops at the lowest point of the cycle with `converged=False` (`iterates cycle`) instead of repeating it until `max_iter`.
 
 `x_scale`, `has_aux`, `callback`, `verbose` and `manifold` follow the scalar-solver conventions. With a manifold, successive gradients and directions use the same tangent-coordinate convention as L-BFGS, without vector transport; this is not a general Riemannian CG method. Bounds are supported by L-BFGS-B, rather than HZCG.
 
@@ -98,6 +98,23 @@ Steps of Gauss-Newton and Levenberg-Marquardt are capped so that no coordinate m
 
 ## Results and stopping
 
+For CG, iterative Schur and LSMR, `n_linear_iter` in the callback and result
+counts reported linear iterations, including work from rejected trials and
+convergence checks. It is separate from `n_system`: many linear iterations
+can reuse one system evaluation. Direct solvers and custom solvers without
+linear iteration statistics do not add to the count.
+
+With one of these iterative linear solvers, `inexact_linear=True` lets
+Gauss-Newton and Levenberg-Marquardt use looser tolerances far from the
+solution. The relaxed value is the relative residual of CG and iterative Schur
+and the `atol` and `btol` of LSMR; it tightens as the gradient goes down and
+never goes beyond the solver's configured tolerance. Tests of the
+distance to the minimiser use the uncapped undamped solve at the original
+tolerance and verify its normal-equation residual; where that fails (a
+singular `H`), the lightly ridged solve at the original tolerance judges the
+distance instead. Inexact LM rejects a loss
+increase even at the rounding floor, which can increase rejected trials in float32.
+
 Every solver returns an {class}`~piazzi.OptimizeResult` with `x`, `fun`, `aux`, evaluation counts, `converged` and `message`. `converged` means a minimiser was reached to working precision or a user-specified tolerance was met: the step fell below `step_tol`, the gradient is zero or below `gtol`, or another enabled tolerance was met. The step judged against `step_tol` is one that estimates the distance to the minimiser (the full Gauss-Newton or L-BFGS step, Levenberg-Marquardt's undamped Gauss-Newton step, or the dog-leg method's Gauss-Newton step), so heavy damping (a large `tau`) or a long backtracking line search cannot end a run early, and a step too small to change `x` at all is never accepted. HZCG instead uses the gradient criterion described above. In float32, Gauss-Newton, Levenberg-Marquardt, dog-leg and L-BFGS also recognise a minimiser once the predicted decrease falls below the rounding noise of the loss (for dog-leg, of a trial step below `step_tol`, which also ends runs whose Gauss-Newton step is no distance estimate because `H` is singular at the minimiser), or once a Newton-like step no longer moves `x` beyond a few units in the last place of each entry (message `step below the resolution of x`). The second rule catches minimisers near a zero residual, where the loss's rounding noise is absolute rather than relative to the loss.
 
 Three optional tolerances add stopping rules to {func}`~piazzi.gauss_newton` (and so {func}`~piazzi.least_squares`), {func}`~piazzi.dogleg`, {func}`~piazzi.lbfgs`, {func}`~piazzi.bfgs` and {func}`~piazzi.hzcg` (and so {func}`~piazzi.minimize`). The table shows the messages for these stopping rules:
@@ -112,11 +129,11 @@ Three optional tolerances add stopping rules to {func}`~piazzi.gauss_newton` (an
 
 A step that is accepted but leaves `x` unchanged would be repeated by every later iteration, so {func}`~piazzi.lbfgs` and {func}`~piazzi.bfgs` end the run at once: as converged (`predicted decrease below rounding noise`) when the model predicted no measurable decrease, as at a minimiser whose gradient is of rounding size rather than exactly zero, and otherwise as not converged (`step does not change x`).
 
-The evaluation counts are split by kind, because their costs differ: `n_fun_grad` (value and gradient), `n_fun` (value only, from a `value_fun`, as in a line search) and `n_system` (normal equations).
+The evaluation counts are split by kind, because their costs differ: `n_fun_grad` (value and gradient), `n_fun` (value only, from a `value_fun`, as in a line search) and `n_system` (normal equations). A value-only evaluation is one whose gradient is never computed: a rejected Armijo trial, which skips the backward pass, or a call of the derivative-free methods of {func}`piazzi.scipy.minimize` (Nelder-Mead, Powell, COBYLA, COBYQA), which run the objective under `torch.no_grad()`. To compare solvers that ask for different kinds, weigh the counts into one number with {meth}`~piazzi.OptimizeResult.evaluation_cost`, in units of one value-only evaluation: by default a value-and-gradient evaluation counts 2 and a second-order one `1 + n` for `n` variables, and `res.evaluation_cost(fun=1, fun_grad=3.5, system=40)` uses the costs you measured for your own objective.
 
 ## Callbacks
 
-`callback(info)` receives an {class}`~piazzi.IterationInfo` after every iteration, accepted or not: the current point and value, the value at the start of the iteration, whether the step was accepted, and the evaluation counts so far (`info.n_fun_grad`, `info.n_fun`, `info.n_system`), and `info.best_fun`, which is the lowest value evaluated so far for non-monotone `torch.optim` methods and just `info.fun` for every other solver and wrapper. Plot progress against those counts rather than iterations, which hide the evaluations a line search spends. Return `True` to stop the run.
+`callback(info)` receives an {class}`~piazzi.IterationInfo` after every iteration, accepted or not: the current point and value, the value at the start of the iteration, whether the step was accepted, and the evaluation counts so far (`info.n_fun_grad`, `info.n_fun`, `info.n_system`), and `info.best_fun`, which is the lowest value evaluated so far for non-monotone `torch.optim` methods and just `info.fun` for every other solver and wrapper. Plot progress against those counts rather than iterations, which hide the evaluations a line search spends: `info.evaluation_cost()` ({meth}`~piazzi.IterationInfo.evaluation_cost`) gives the weighted count so far, so a callback alone can draw a cost curve without counting calls inside `fun`. Return `True` to stop the run.
 
 To watch a run, pass `verbose=True` to any solver or wrapper. It prints a table of the run, one row per iteration, in the spirit of Ceres Solver's per-iteration summary, and your own `callback` still runs after it:
 

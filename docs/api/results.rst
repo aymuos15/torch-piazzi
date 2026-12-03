@@ -8,10 +8,10 @@ to ``callback`` after every iteration. :func:`print_progress` is a ready-made ca
 that prints them. :func:`least_squares_batched` has separate types with per-problem fields.
 
 .. autoclass:: OptimizeResult
-   :no-members:
+   :members: evaluation_cost
 
 .. autoclass:: IterationInfo
-   :no-members:
+   :members: evaluation_cost
 
 .. autoclass:: BatchedOptimizeResult
    :no-members:
