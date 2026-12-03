@@ -76,6 +76,8 @@ def test_scipy_counts_match_calls_so_far(name):
 
     if name == "COBYQA":
         pytest.importorskip("scipy", minversion="1.14")  # COBYQA came in SciPy 1.14
+    if name.startswith("least_squares"):
+        pytest.importorskip("scipy", minversion="1.16")  # least_squares takes a callback from SciPy 1.16
     fun, run = SCIPY_RUNS[name]
     calls, seen = [], []
 
