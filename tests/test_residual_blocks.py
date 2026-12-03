@@ -234,5 +234,6 @@ def test_float32_residual_with_scalar_arithmetic():
     x = torch.full((2 * n,), 0.5)
     model = blocks.system(x)
     assert model.g.dtype == torch.float32 and model.H.dtype == torch.float32
-    res = piazzi.least_squares_system(blocks.system, x)
+    # A dense solve: the default for a sparse H, cg_solver, needs the optional sparse extra.
+    res = piazzi.least_squares_system(blocks.system, x, linear_solver="dense")
     assert res.converged, res.message
