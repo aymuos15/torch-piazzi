@@ -8,8 +8,8 @@ from typing import Any, cast
 
 import torch
 
+from ._charts import FixedAnchor
 from ._common import Callback, IterationInfo, OptimizeResult, check_x0, detach_tree, split_aux
-from ._fixed_anchor import FixedAnchor
 from ._manifolds import Manifold, XScale
 
 __all__ = ["torch_optimizer"]

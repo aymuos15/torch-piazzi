@@ -37,7 +37,15 @@ res = piazzi.minimize(cost, x0, method="torchmin-trust-exact")  # the same, by n
 
 The wrappers count the calls they make rather than relaying SciPy's `nfev` / `njev` / `nhev`, so finite-difference evaluations are included in `n_fun`, and Hessian (or Hessian-vector product) evaluations appear in `n_system`. Derivative-free minimisers run the objective under `torch.no_grad()` and count actual calls in `n_fun`. They expect a deterministic objective: repeated requests reuse the saved loss. Auxiliary outputs are retained for the eight most recent calls, the lowest value and the point SciPy last reported as its iterate, which `callback` receives with its saved value and auxiliary output. Any call needed to obtain the final point's loss or missing auxiliary output also counts in `n_fun`.
 
-SciPy works in float64 on the CPU; the wrappers convert at each call, and `fun` runs in the dtype and on the device of `x0`. With `manifold=`, both wrappers optimise a tangent vector about the fixed anchor `x0`. Pass a positive `x_scale` in tangent units if the coordinates have different scales. The objective, callbacks and `result.x` all use the ambient point. The fields of `result.raw` retain SciPy's tangent coordinates. Use autodiff or finite differences in the chart; it does not accept callable ambient derivatives or finite bounds.
+SciPy works in float64 on the CPU; the wrappers convert at each call, and `fun` runs in the dtype and on the device of `x0`.
+
+**`x_scale` and manifolds.** The wrappers use what SciPy supports itself and adapt the rest; the [manifolds guide](manifolds.md#third-party-backends) explains the strategy.
+
+- {func}`piazzi.scipy.least_squares` passes `x_scale` to SciPy unchanged, with or without a manifold: a float, a tensor, or `"jac"` (SciPy's scaling by the columns of the Jacobian). SciPy's default (`None`) is `"jac"` for `method="lm"` and 1 otherwise.
+- {func}`piazzi.scipy.minimize` has no `x_scale` in SciPy, so SciPy works in `y = x / x_scale`, an exact change of variables: `fun` receives `x0 + x_scale * (y - y0)`, `bounds` are converted by the same map, and a callable `jac`, `hess` or `hessp` by the chain rule. `constraints` do not combine with it.
+- With `manifold=`, both optimise the tangent coordinates `delta` of a chart fixed at `x0`, `x = manifold.plus(x0, delta)`, for the whole run, since SciPy runs its own loop. The chart is reliable only near `x0` (for a rotation, until the rotation from `x0` approaches a half-turn), and SciPy's tolerances relative to its variables, such as `xtol`, are relative to `delta`, the distance from `x0`, so they are stricter near the start. Nelder-Mead's first simplex is then `0.05` along each tangent coordinate (SciPy's own default would be 0.00025 at `delta = 0`, which stalls in float32). Finite bounds, `constraints`, `jac_sparsity` and callable derivatives (which would be with respect to `x`, not `delta`) are not supported with a manifold.
+
+In every case, the objective, callbacks and `result.x` see `x` itself, and `result.raw` keeps SciPy's own variables.
 
 ## PyPose
 

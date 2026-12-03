@@ -10,8 +10,9 @@ import pypose as pp
 import torch
 from torch import nn
 
+from .._charts import ScaledVariables
 from .._common import Callback, IterationInfo, OptimizeResult, detach_tree, split_aux
-from .._manifolds import SE3, SO3, Euclidean, Manifold, Scaled, XScale
+from .._manifolds import SE3, SO3, Euclidean, Manifold, XScale
 
 __all__ = ["least_squares"]
 
@@ -58,16 +59,11 @@ def _parametrise(x0: torch.Tensor, manifold: Manifold | None, x_scale: XScale | 
         shift = torch.zeros_like(start)
         shift[:3, 3] = pivot.to(dtype=start.dtype, device=start.device)
         return pp.from_matrix(start - shift, ltype=ltype, check=False), lambda Y: (Y.matrix() + shift).reshape(shape)
-    shape = x0.shape
     if x_scale is None:
         return x0.detach().clone(), lambda x: x
-    # On plain vectors, x = x0 + x_scale * (y - y0) with y0 = x0 / x_scale: an exact change of variables everywhere.
-    # PyPose works in y, whose size is that of x / x_scale (not the offset from x0), so that the relative step test
-    # below keeps its meaning; x0 itself is reproduced exactly at y = y0.
-    flat = x0.detach().reshape(-1).clone()
-    scale = Scaled(Euclidean(), x_scale)._scale_for(flat, flat)
-    y0 = flat / scale
-    return y0.clone(), lambda y: (flat + scale * (y - y0)).reshape(shape)
+    # On plain vectors x_scale is an exact change of variables, y = x / x_scale; see ScaledVariables.
+    chart = ScaledVariables(x0, x_scale)
+    return chart.x0.clone(), chart.point
 
 
 def _lie_type(manifold: Manifold):

@@ -11,11 +11,11 @@ import numpy as np
 import scipy.optimize
 import torch
 
+from .._charts import FixedAnchor, ScaledVariables
 from .._common import OptimizeResult, check_x0, detach_tree, split_aux
-from .._fixed_anchor import FixedAnchor
 from .._manifolds import Manifold, XScale
 from .._progress import with_progress
-from ._convert import bounds_to_scipy, iteration_callback, n2t, t2n
+from ._convert import bounds_limits, bounds_to_scipy, iteration_callback, n2t, t2n
 from ._least_squares import _bind
 
 __all__ = ["minimize"]
@@ -61,11 +61,26 @@ def minimize(
     monotone methods (line-search and trust-region ones; Nelder-Mead returns its best vertex) but not
     guaranteed otherwise. To be sure of the best point evaluated, track it in ``callback``.
 
-    With ``manifold`` or ``x_scale``, SciPy optimises tangent coordinates about the fixed
-    anchor ``x0``. The objective, callback and ``result.x`` see ambient points. The raw
-    SciPy result, including ``raw.x``, stays in tangent coordinates. Use autodiff or finite
-    differences for the tangent derivatives; ambient derivative callables, bounds and
-    constraints are not supported in this mode. At least one free parameter is required.
+    SciPy's minimisers have no ``x_scale`` and no manifolds of their own, so the wrapper changes the
+    variables SciPy sees; ``fun``, ``callback`` and ``result.x`` still see ``x``, and ``raw`` holds
+    SciPy's own variables:
+
+    - with ``x_scale`` alone, SciPy works in ``y = x / x_scale``, an exact change of variables:
+      ``fun`` receives ``x0 + x_scale * (y - y0)``, so ``x0`` itself first. ``bounds`` are converted
+      by the same map; a callable ``jac``, ``hess`` or ``hessp`` (of ``x``) is converted by the chain
+      rule, ``x_scale * g``, ``x_scale * H * x_scale`` and ``x_scale * H (x_scale * p)``. SciPy's
+      tolerances, its line searches' first steps and the initial simplex of Nelder-Mead are then in
+      the units of ``y``. ``constraints`` are not supported;
+    - with ``manifold``, SciPy optimises the tangent coordinates ``delta`` of a chart fixed at ``x0``,
+      ``x = manifold.plus(x0, delta)`` (scaled by ``x_scale``, as for the native solvers), for the
+      whole run: piazzi's own solvers re-centre the chart at every step, SciPy runs its own loop. The
+      chart is reliable only near ``x0`` (for a rotation, it breaks down as the rotation from ``x0``
+      approaches a half-turn), and tolerances relative to SciPy's variables are relative to
+      ``delta``, the distance from ``x0``. Nelder-Mead's first simplex is ``0.05`` along each
+      tangent coordinate (SciPy's 5 % rule, applied to the coordinates' size of 1 rather than to
+      ``delta = 0``), unless ``options`` gives an ``initial_simplex``. ``bounds``, ``constraints``
+      and callable derivatives (which would be with respect to ``x``, not ``delta``) are not
+      supported, and the manifold needs at least one degree of freedom.
 
     The derivative-free methods (Nelder-Mead, Powell, COBYLA and COBYQA) call the objective
     under ``torch.no_grad()``, count each call in ``n_fun`` and expect a deterministic
@@ -121,10 +136,11 @@ def minimize(
         bounds (scipy.optimize.Bounds or Tensor, optional): as in SciPy; a
             :class:`scipy.optimize.Bounds` holding tensors, or a tensor of shape ``(n, 2)``
             of ``(min, max)`` pairs, is converted. Default: ``None``
-        manifold (Manifold, optional): retraction from the tangent space at ``x0`` to
-            an ambient point. Default: ``None``
-        x_scale (float or Tensor, optional): positive scale of each tangent coordinate,
-            a scalar or a tensor of shape ``(n,)``, as in :func:`piazzi.minimize`. Default: ``None``
+        manifold (Manifold, optional): keeps ``x`` on a manifold, through a chart fixed at ``x0``
+            (see above). Default: ``None``
+        x_scale (float or Tensor, optional): the characteristic size of each variable, as in
+            :func:`piazzi.minimize`: a positive float, or a tensor of shape ``(n,)`` with ``n`` the
+            size of ``x0`` (the number of tangent coordinates with a manifold). Default: ``None``
         has_aux (bool, optional): whether ``fun`` also returns an auxiliary output (any tree
             of tensors), returned detached in ``result.aux``. Default: ``False``
         callback (Callable, optional): called after every iteration with an
@@ -166,19 +182,49 @@ def minimize(
         tensor([1.0000, 1.0000], dtype=torch.float64)
     """
     callback = with_progress(callback, verbose)
-    chart = None
+    chart: FixedAnchor | ScaledVariables | None = None
     if manifold is None and x_scale is None:
         like, shape = check_x0(x0)
+    elif manifold is None:
+        assert x_scale is not None  # the branch above handles neither
+        if kwargs.get("constraints"):
+            raise ValueError("constraints are not supported with x_scale=")
+        scaled = chart = ScaledVariables(x0, x_scale)
+        if bounds is not None:
+            limits = bounds_limits(bounds, scaled.x0.numel(), pairs=True)
+            if limits is not None:  # by the chart's map, y = y0 + (x - x0) / x_scale, in float64
+                lower, upper, keep = limits
+                y0, anchor, scale = t2n(scaled.x0), t2n(scaled.anchor), t2n(scaled.scale)
+                # Typed Any: SciPy's stubs declare scalars, but Bounds takes arrays as well.
+                lower_y: Any = y0 + (lower - anchor) / scale
+                upper_y: Any = y0 + (upper - anchor) / scale
+                keep_y: Any = keep
+                bounds = scipy.optimize.Bounds(lower_y, upper_y, keep_feasible=keep_y)
+        # Derivatives of x by the chain rule: x = x0 + x_scale * (y - y0), so dx/dy = diag(x_scale).
+        if callable(jac):
+            jac = _chain_gradient(jac, scaled)
+        if callable(hess) and not isinstance(hess, scipy.optimize.HessianUpdateStrategy):
+            hess = _chain_hessian(cast(Callable, hess), scaled)
+        if callable(hessp):
+            hessp = _chain_hessp(hessp, scaled)
+        like, shape = scaled.x0, scaled.x0.shape
+        fun = scaled.wrap_fun(fun)
+        callback = scaled.wrap_callback(callback)
     else:
-        constraints = kwargs.get("constraints", ())
-        if bounds is not None or constraints:
-            raise ValueError("bounds and constraints are not supported with manifold= or x_scale=")
+        if bounds is not None or kwargs.get("constraints"):
+            raise ValueError("bounds and constraints are not supported with manifold=")
         if callable(jac) or callable(hess) or callable(hessp):
-            raise ValueError("use autodiff or finite differences with manifold= or x_scale=")
-        chart = FixedAnchor(x0, manifold, x_scale)
-        like, shape = chart.x0, chart.x0.shape
-        fun = chart.wrap_fun(fun)
-        callback = chart.wrap_callback(callback)
+            raise ValueError("use autodiff or finite differences with manifold=")
+        anchored = chart = FixedAnchor(x0, manifold, x_scale)
+        like, shape = anchored.x0, anchored.x0.shape
+        if isinstance(method, str) and method.lower() == "nelder-mead" and "initial_simplex" not in (options or {}):
+            # SciPy builds the first simplex from 5 % of each nonzero coordinate and 0.00025 for a zero one, and
+            # the chart starts at delta = 0: a simplex that small stalls on rounding in float32. Use 5 % of the
+            # characteristic size of the (scaled) tangent coordinates instead, which is 1.
+            n_tangent = like.numel()
+            options = {**(options or {}), "initial_simplex": np.vstack([np.zeros(n_tangent), 0.05 * np.eye(n_tangent)])}
+        fun = anchored.wrap_fun(fun)
+        callback = anchored.wrap_callback(callback)
     if jac == "cs" or hess == "cs":
         raise ValueError("complex-step derivatives ('cs') are not supported: use 'autodiff' or finite differences")
     # SciPy's extra arguments are bound to the PyTorch functions, which the adapters call without them.
@@ -465,3 +511,31 @@ class _EvaluationMemo:
         if found:
             self._kept["reported"] = key, aux
         return self._saved(key, aux)
+
+
+def _chain_gradient(jac: Callable, chart: ScaledVariables) -> Callable:
+    """``jac(x, *args)`` as a gradient with respect to the chart's ``y``."""
+
+    def jac_y(y, *args):
+        return chart.gradient(jac(chart.point(y), *args))
+
+    return jac_y
+
+
+def _chain_hessian(hess: Callable, chart: ScaledVariables) -> Callable:
+    """``hess(x, *args)`` as the Hessian with respect to the chart's ``y``: ``x_scale * H * x_scale``."""
+
+    def hess_y(y, *args):
+        n = chart.scale.numel()
+        return chart.scale[:, None] * hess(chart.point(y), *args).reshape(n, n) * chart.scale[None, :]
+
+    return hess_y
+
+
+def _chain_hessp(hessp: Callable, chart: ScaledVariables) -> Callable:
+    """``hessp(x, p, *args)`` as a product with the Hessian with respect to ``y``: ``x_scale * H (x_scale * p)``."""
+
+    def hessp_y(y, p, *args):
+        return chart.gradient(hessp(chart.point(y), chart.direction(p), *args))
+
+    return hessp_y

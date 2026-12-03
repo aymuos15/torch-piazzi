@@ -10,12 +10,12 @@ import numpy as np
 import scipy.optimize
 import torch
 
+from .._charts import FixedAnchor
 from .._common import OptimizeResult, check_x0, detach_tree, quiet_jvp_warnings, split_aux
-from .._fixed_anchor import FixedAnchor
 from .._losses import Loss, check_loss, rho_and_derivatives, robust_cost
-from .._manifolds import Manifold
+from .._manifolds import Manifold, XScale
 from .._progress import with_progress
-from ._convert import bounds_to_scipy, iteration_callback, n2t, t2n, to_scipy_array
+from ._convert import bounds_limits, bounds_to_scipy, iteration_callback, n2t, t2n, to_scipy_array
 
 __all__ = ["least_squares"]
 
@@ -40,6 +40,7 @@ def least_squares(
     f_scale: float = 1.0,
     bounds=UNBOUNDED,
     manifold: Manifold | None = None,
+    x_scale: XScale | str | None = None,
     has_aux: bool = False,
     callback: Callable | None = None,
     verbose: bool | int = False,
@@ -55,11 +56,18 @@ def least_squares(
     The result is SciPy's, which accepts only steps that lower the cost, so ``x`` is the best point
     evaluated.
 
-    With ``manifold``, SciPy optimises in a fixed tangent chart anchored at ``x0``.
-    ``x_scale`` then scales the tangent coordinates and must be a positive number or vector.
-    The residual function, callback and ``result.x`` see ambient points; ``raw.x`` and
-    the other raw SciPy fields stay in tangent coordinates. Finite bounds and callable
-    ambient Jacobians are unsupported in this mode. At least one free parameter is required.
+    ``x_scale`` is SciPy's own, passed on unchanged, with or without a manifold.
+
+    SciPy has no manifolds, and runs its own loop, so with ``manifold`` it optimises the tangent
+    coordinates ``delta`` of a chart fixed at ``x0``, ``x = manifold.plus(x0, delta)``, for the whole
+    run (piazzi's own solvers re-centre the chart at every step). The chart is reliable only near
+    ``x0``: for a rotation, it breaks down as the rotation from ``x0`` approaches a half-turn.
+    ``x_scale`` then scales the tangent coordinates, as for the native solvers, and ``xtol``, which
+    SciPy measures relative to the size of its variables, is relative to ``delta``, the distance from
+    ``x0``, so it is stricter near the start. The residual function, callback and ``result.x`` see
+    points; ``raw.x`` and the other raw SciPy fields stay in tangent coordinates. Finite bounds,
+    ``jac_sparsity`` and a callable ``jac`` (which would give the Jacobian with respect to the point,
+    not ``delta``) are not supported with a manifold, which needs at least one degree of freedom.
 
     Args:
         fun (Callable): ``fun(x) -> r``, or ``(r, aux)`` with ``has_aux=True``, where ``x``
@@ -81,8 +89,13 @@ def least_squares(
             or a :class:`scipy.optimize.Bounds`. Tensors and arrays in it are converted and
             flattened to match the flat ``x0``; 0-dim ones are scalars.
             Default: ``(-inf, inf)``
-        manifold (Manifold, optional): retraction from tangent coordinates at ``x0``.
-            Default: ``None``
+        manifold (Manifold, optional): keeps ``x`` on a manifold, through a chart fixed at ``x0``
+            (see above). Default: ``None``
+        x_scale (float or Tensor or str, optional): SciPy's ``x_scale``, passed on unchanged: a
+            positive float, a tensor of shape ``(n,)`` (with ``n`` the size of ``x0``, or the number of
+            tangent coordinates with a manifold), or ``"jac"`` for SciPy's scaling by the Jacobian's
+            columns. SciPy works in ``x / x_scale``, as the native solvers do. Default: ``None``
+            (SciPy's default: ``"jac"`` for ``method="lm"``, 1 otherwise)
         has_aux (bool, optional): whether ``fun`` also returns an auxiliary output (any tree
             of tensors), as for :func:`piazzi.least_squares` (the coefficients of
             :func:`piazzi.varpro_residual`, say). It comes from the last evaluation at SciPy's
@@ -98,9 +111,9 @@ def least_squares(
             iteration and an integer ``k`` every ``k``-th one. It takes the place of SciPy's
             own ``verbose``, and like ``callback`` needs SciPy 1.16 or later. Default: ``False``
         **kwargs: other keyword arguments of :func:`scipy.optimize.least_squares`
-            (``method``, ``ftol``, ``xtol``, ``gtol``, ``max_nfev``, ``x_scale``, ...). Unlike the native
+            (``method``, ``ftol``, ``xtol``, ``gtol``, ``max_nfev``, ...). Unlike the native
             solvers' ``ftol``, ``xtol`` and ``gtol``, which are off by default, SciPy's are on at ``1e-8``.
-            Tensors given as ``x_scale`` or ``diff_step`` are converted like ``bounds``.
+            A tensor given as ``diff_step`` is converted like ``bounds``.
             As in SciPy, ``args=(...)`` and ``kwargs={...}`` hold extra positional and
             keyword arguments for ``fun`` and a callable ``jac`` (not options for SciPy);
             both are empty by default.
@@ -133,25 +146,13 @@ def least_squares(
     if manifold is None:
         like, shape = check_x0(x0)
     else:
-        limits = bounds_to_scipy(tuple(bounds) if isinstance(bounds, list) else bounds)
-        if limits is None:
-            lower, upper = UNBOUNDED
-        elif isinstance(limits, scipy.optimize.Bounds):
-            lower, upper = limits.lb, limits.ub
-        elif isinstance(limits, np.ndarray):
-            lower, upper = limits.T
-        else:
-            lower, upper = limits
-        if not (np.isneginf(lower).all() and np.isposinf(upper).all()):
+        if bounds_limits(bounds, x0.numel(), pairs=False) is not None:
             raise ValueError("finite bounds are not supported with manifold=")
         if callable(jac):
             raise ValueError("use autodiff or finite differences with manifold=")
         if kwargs.get("jac_sparsity") is not None:
             raise ValueError("jac_sparsity is not supported with manifold=")
-        scale = kwargs.pop("x_scale", None)
-        if isinstance(scale, str):
-            raise ValueError("x_scale must be a positive scalar or vector with manifold=")
-        chart = FixedAnchor(x0, manifold, scale)
+        chart = FixedAnchor(x0, manifold)
         like, shape = chart.x0, chart.x0.shape
         fun = chart.wrap_fun(fun)
         callback = chart.wrap_callback(callback)
@@ -219,9 +220,10 @@ def least_squares(
 
         scipy_loss = torch_loss
 
-    for key in ("x_scale", "diff_step"):
-        if key in kwargs:
-            kwargs[key] = to_scipy_array(kwargs[key])
+    if x_scale is not None:  # SciPy's own default otherwise
+        kwargs["x_scale"] = to_scipy_array(x_scale)
+    if "diff_step" in kwargs:
+        kwargs["diff_step"] = to_scipy_array(kwargs["diff_step"])
     if callback is not None:
         if "callback" not in inspect.signature(scipy.optimize.least_squares).parameters:
             raise TypeError("callback needs SciPy 1.16 or later for least_squares")

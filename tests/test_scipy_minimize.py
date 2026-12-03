@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 import torch
 from problems import rosen
@@ -430,3 +431,82 @@ def test_scipy_hessian_defaults_with_args_float32_and_callable_method(x0):
 def test_scipy_matrix_methods_reject_hessp_only(method, x0):
     with pytest.raises(ValueError, match="Hessian matrix"):
         pzs.minimize(rosen, x0, method=method, hessp="autodiff")
+
+
+# x_scale: SciPy's minimisers have none, so the wrapper changes the variables to y = x / x_scale
+
+
+SCALE = torch.tensor([10.0, 0.1], dtype=torch.float64)
+
+
+def scaled_reference(fun, x0, scale):
+    """``fun`` in the variables ``y`` that ``x_scale`` gives SciPy, and their start ``y0``."""
+    y0 = x0 / scale
+    return (lambda y: fun(x0 + scale * (y - y0))), y0
+
+
+@needs_scipy
+@pytest.mark.parametrize("method", ["BFGS", "L-BFGS-B", "Nelder-Mead", "trust-exact", "Newton-CG"])
+def test_x_scale_is_an_exact_change_of_variables(x0, method):
+    seen = []
+
+    def recording(x):
+        seen.append(x.clone())
+        return rosen(x)
+
+    options = {"maxiter": 5000} if method == "Nelder-Mead" else None
+    res = pzs.minimize(recording, x0, method, x_scale=SCALE, options=options)
+    fun_y, y0 = scaled_reference(rosen, x0, SCALE)
+    ref = pzs.minimize(fun_y, y0, method, options=options)
+    assert torch.equal(seen[0], x0)  # x0 itself, not x0 rebuilt from y0
+    torch.testing.assert_close(res.x, x0 + SCALE * (ref.x - y0))
+    assert (res.n_fun_grad, res.n_fun, res.n_system) == (ref.n_fun_grad, ref.n_fun, ref.n_system)
+    np.testing.assert_array_equal(res.raw.x, ref.raw.x)  # raw keeps SciPy's own variables
+
+
+@needs_scipy
+def test_x_scale_converts_bounds_by_the_same_map(x0):
+    # The unconstrained minimiser (1, 1) is outside the box: the solution is on the upper bound of x[0].
+    pairs = [(-2.0, 0.5), (None, 2.0)]  # one (min, max) pair per variable, as scipy.optimize.minimize reads them
+    plain = pzs.minimize(rosen, x0, "L-BFGS-B", bounds=pairs)
+    assert plain.converged and abs(plain.x[0].item() - 0.5) <= 1e-12
+    lower = torch.tensor([-2.0, -torch.inf], dtype=torch.float64)
+    upper = torch.tensor([0.5, 2.0], dtype=torch.float64)
+    for bounds in (pairs, scipy.optimize.Bounds(lower, upper), torch.stack([lower, upper], 1)):
+        res = pzs.minimize(rosen, x0, "L-BFGS-B", bounds=bounds, x_scale=SCALE)
+        assert res.converged, res.message
+        torch.testing.assert_close(res.x, plain.x, atol=1e-6, rtol=0)
+        assert abs(res.x[0].item() - 0.5) <= 1e-12
+
+
+@needs_scipy
+@pytest.mark.parametrize(
+    ("method", "derivatives"),
+    [("BFGS", ("jac",)), ("trust-exact", ("jac", "hess")), ("Newton-CG", ("jac", "hessp"))],
+)
+def test_x_scale_applies_the_chain_rule_to_callable_derivatives(x0, method, derivatives):
+    def grad(x):
+        x = x.detach().requires_grad_(True)
+        with torch.enable_grad():
+            return torch.autograd.grad(rosen(x), x)[0]
+
+    def hess(x):
+        return torch.autograd.functional.hessian(rosen, x)
+
+    def hessp(x, p):
+        return hess(x) @ p
+
+    given = {"jac": grad, "hess": hess, "hessp": hessp}
+    kwargs = {name: given[name] for name in derivatives}
+    res = pzs.minimize(rosen, x0, method, x_scale=SCALE, **kwargs)
+    auto = pzs.minimize(rosen, x0, method, x_scale=SCALE)
+    assert res.converged and auto.converged
+    torch.testing.assert_close(res.x, auto.x, atol=1e-8, rtol=0)
+    assert res.raw.nit == auto.raw.nit
+
+
+@needs_scipy
+def test_x_scale_rejects_constraints(x0):
+    constraint = {"type": "ineq", "fun": lambda x: 1 - x[0]}
+    with pytest.raises(ValueError, match="constraints"):
+        pzs.minimize(rosen, x0, "SLSQP", x_scale=SCALE, constraints=[constraint])
