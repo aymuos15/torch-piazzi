@@ -255,9 +255,7 @@ def _dispatch(
     if method in ("trf", "dogleg") and any(k in kwargs for k in ("line_search", "gll_memory", "zh_eta")):
         raise ValueError(f"line_search, gll_memory and zh_eta need method='gn': method={method!r} has no line search")
     if method == "trf":
-        if manifold is not None:
-            raise ValueError("method='trf' does not support a manifold")
-        return trf(system, x0, bounds=bounds, has_aux=has_aux, **kwargs)
+        return trf(system, x0, bounds=bounds, has_aux=has_aux, manifold=manifold, **kwargs)
     if method == "dogleg":
         return dogleg(system, x0, has_aux=has_aux, manifold=manifold, bounds=bounds, **kwargs)
     if bounds is not None:
@@ -299,8 +297,8 @@ def least_squares_system(
             Default: ``"lm"``
         has_aux (bool, optional): whether ``system`` also gives an auxiliary output, returned detached in
             ``result.aux`` and ``info.aux``. Default: ``False``
-        manifold (Manifold, optional): keeps ``x`` on a manifold (see :class:`piazzi.Manifold`); not supported by
-            ``method="trf"``. Default: ``None``
+        manifold (Manifold, optional): keeps ``x`` on a manifold (see :class:`piazzi.Manifold`); cannot be combined
+            with ``bounds``. Default: ``None``
         x_scale (float or Tensor, optional): the characteristic size of each variable, as in
             :func:`piazzi.least_squares`. ``system`` stays in the variables ``x``: ``g``, ``H`` and ``J`` are
             rescaled for the solver, which makes new tensors (another copy of ``J`` or ``H``). Not supported by
@@ -392,7 +390,7 @@ def least_squares(
         curvature (str, optional): ``"irls"`` or ``"scipy"``, as in
             :func:`piazzi.residual_model`. Default: ``"irls"``
         manifold (Manifold, optional): keeps ``x`` on a manifold (see
-            :class:`piazzi.Manifold`); not supported by ``method="trf"``. Default: ``None``
+            :class:`piazzi.Manifold`); cannot be combined with ``bounds``. Default: ``None``
         x_scale (float or Tensor, optional): the characteristic size of each variable, as in
             :func:`scipy.optimize.least_squares`: the solver works in ``y = x / x_scale``, that is, ``x`` changes by
             ``x_scale * y``. It balances what is measured in the variables' own coordinates: the identity damping

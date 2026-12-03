@@ -89,6 +89,8 @@ For **bounds**, use `least_squares(fun, x0, method="trf", bounds=(lb, ub))`, wit
 
 Use `method="dogleg", region="box", bounds=(lb, ub)` to allow iterates to land exactly on an active bound, as in SciPy's `dogbox`. The rectangular trust region intersects the remaining feasible range on each axis. Coordinates with equal bounds are fixed, and the starting point must be feasible. Box dogleg requires traditional dogleg in unscaled Euclidean coordinates. Neither bounded method supports `manifold=`.
 
+**TRF on manifolds.** With no bounds, `trf` accepts `manifold=`. The trust region and `step_tol` use tangent coordinates, and `xtol` compares ambient points after retraction. The default `initial_radius` is 1 in the scaled tangent coordinates. The objective and callback see ambient points, as for `dogleg`.
+
 ## Damping and step limits
 
 `damping="marquardt"` scales the Levenberg-Marquardt damping by the largest `diag(H)` seen so far during the run, as MINPACK does (`trf` scales its variables the same way), the Gauss-Newton ridge by the current `diag(H)`, and the dog-leg trust region by the current `sqrt(diag(H))`, as Ceres does. Use it when parameters have very different units; it plays the role of SciPy's `x_scale="jac"`. To say how large each variable is instead, pass `x_scale=` (as in SciPy, a float or a tensor): {func}`~piazzi.least_squares`, {func}`~piazzi.lbfgs` and {func}`~piazzi.bfgs` then work in `y = x / x_scale`, so that the identity Hessian of L-BFGS and BFGS, the identity damping, `max_step` and `step_tol` are measured in comparable units; see the [manifolds guide](manifolds.md) for poses.

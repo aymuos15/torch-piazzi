@@ -198,6 +198,89 @@ def test_unbounded_rosenbrock_converges(tr_solver, damping):
     assert torch.allclose(res.x, torch.ones(2, dtype=torch.float64), atol=1e-6)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("tr_solver", ["exact", "subspace"])
+@pytest.mark.parametrize("first_trial", ["system", "value"])
+def test_trf_fits_a_pose_in_tangent_coordinates(dtype, tr_solver, first_trial):
+    manifold = piazzi.SE3()
+    x0 = torch.eye(4, dtype=dtype)
+    target = manifold.plus(x0.flatten(), x0.new_tensor([0.2, -0.1, 0.3, 0.1, 0.05, -0.2])).reshape_as(x0)
+    system_points, trial_points, infos = [], [], []
+
+    def residual(x):
+        assert x.shape == x0.shape and x.dtype == dtype
+        return (x - target).flatten(), x
+
+    model = piazzi.residual_model(residual, has_aux=True, manifold=manifold)
+
+    def system(x):
+        system_points.append(x.clone())
+        return model(x)
+
+    def value(x):
+        trial_points.append(x.clone())
+        return 0.5 * residual(x)[0].square().sum()
+
+    options = {"manifold": manifold, "has_aux": True}
+    result = piazzi.trf(
+        system,
+        x0,
+        tr_solver=tr_solver,
+        first_trial=first_trial,
+        value_fun=value if first_trial == "value" else None,
+        callback=infos.append,
+        **options,
+    )
+    assert result.converged, result.message
+    assert result.n_system == infos[-1].n_system == len(system_points)
+    assert result.n_fun == infos[-1].n_fun == len(trial_points)
+    assert all(info.x.shape == x0.shape for info in infos)
+    torch.testing.assert_close(result.aux, result.x)
+    tolerance = 2e-5 if dtype == torch.float32 else 1e-7
+    for method in ("trf", "dogleg", "lm"):
+        reference = piazzi.least_squares(residual, x0, method=method, **options)
+        torch.testing.assert_close(reference.x, result.x, rtol=0, atol=tolerance)
+    reference = piazzi.least_squares_system(model, x0, method="trf", **options)
+    torch.testing.assert_close(reference.x, result.x, rtol=0, atol=tolerance)
+    torch.testing.assert_close(result.x, target, rtol=0, atol=tolerance)
+
+
+@pytest.mark.parametrize("full_trial_loss", [math.inf, math.nan, 3.0])
+def test_trf_manifold_checks_the_full_loss_after_a_value_only_trial(full_trial_loss):
+    x0 = t(2.0, 5.0)
+    infos = []
+
+    def system(x):
+        loss = 0.5 * x[0].square() if torch.equal(x, x0) else x.new_tensor(full_trial_loss)
+        return loss, x[:1], x.new_ones((1, 1))
+
+    def callback(info):
+        infos.append(info)
+        return True
+
+    result = piazzi.trf(
+        system,
+        x0,
+        manifold=piazzi.Subset(2, [1]),
+        value_fun=lambda x: 0.5 * x[0].square(),
+        first_trial="value",
+        callback=callback,
+    )
+    assert not result.converged and not infos[0].accepted
+    assert result.message == "stopped by callback"
+    assert (result.n_system, result.n_fun) == (infos[0].n_system, infos[0].n_fun) == (2, 1)
+    torch.testing.assert_close(result.x, x0)
+    assert result.fun.item() == 2.0
+
+
+def test_trf_manifold_bounds_raise_before_evaluation():
+    def system(_):
+        pytest.fail("a manifold with bounds must be rejected before evaluation")
+
+    with pytest.raises(ValueError, match="bounds with a manifold"):
+        piazzi.trf(system, t(0.0), manifold=piazzi.Euclidean(), bounds=(-1.0, 1.0))
+
+
 def test_exact_and_subspace_agree_on_a_bounded_fit():
     tt = torch.linspace(0, 1, 20, dtype=torch.float64)
     y = 2 * torch.exp(-3 * tt)

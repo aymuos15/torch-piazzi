@@ -30,12 +30,14 @@ from ._common import (
     function_change_small,
     gradient_small,
     relative_step_small,
+    retract,
     transfer,
     unmoved,
 )
 from ._dogleg import _Subspace
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
+from ._manifolds import Manifold
 from ._progress import with_progress
 from ._sparse import all_finite, diagonal, is_sparse, matvec
 
@@ -195,6 +197,7 @@ def trf(
     x0: torch.Tensor,
     *,
     bounds: tuple | None = None,
+    manifold: Manifold | None = None,
     tr_solver: str = "auto",
     has_aux: bool = False,
     value_fun: Callable | None = None,
@@ -228,6 +231,11 @@ def trf(
     whose subproblem is solved accurately: Levenberg-Marquardt's ``(H + alpha D^-2) p = -g`` with the
     ``alpha`` that puts the step on the trust-region boundary (More's algorithm, as in MINPACK), which
     needs no tuning of a damping parameter.
+
+    Without bounds, ``manifold`` can retract the tangent step onto the manifold. The system and
+    value function see ambient points, while the trust region, ``g`` and ``H`` use tangent coordinates.
+    The initial radius is measured from the local origin (so it defaults to 1), and the resolution test
+    uses the manifold's entry scales. A value-only trial must also pass the loss check with the full model.
 
     Two ways to solve the trust-region subproblem, ``tr_solver``:
 
@@ -274,6 +282,8 @@ def trf(
         bounds (tuple, optional): ``(lb, ub)``, each a float or a tensor of the shape of ``x0``, with no
             broadcasting of other shapes (``-inf`` / ``inf`` for no bound). Every ``lb`` must be strictly less than the
             matching ``ub``. Default: ``None``, which is no bounds.
+        manifold (Manifold, optional): retraction from tangent coordinates to ambient points of shape
+            ``x0.shape``. Cannot be combined with ``bounds``. Default: ``None``
         tr_solver (str, optional): ``"auto"``, ``"exact"`` or ``"subspace"``. Default: ``"auto"``
         has_aux (bool, optional): whether ``system`` also returns an auxiliary output (any tree of
             tensors), returned detached in ``result.aux`` and ``info.aux``. Default: ``False``
@@ -294,7 +304,8 @@ def trf(
             Default: ``0.0``
         initial_radius (float, optional): initial trust-region radius in the scaled variables.
             Default: ``None``, which is the norm of ``x0`` in the scaled variables, ``|x0 * scale_inv / sqrt(v)|``
-            (``1`` if that is zero), as in SciPy, with ``scale_inv`` the column norms ``sqrt(diag(H))`` for
+            (``1`` if that is zero or a manifold is supplied), as in SciPy, with ``scale_inv`` the column
+            norms ``sqrt(diag(H))`` for
             ``damping="marquardt"`` and 1 otherwise. An ``x0`` on a bound gives a tiny radius, which doubles
             with every good step.
         max_rejections (int, optional): stop after this many rejected trials in a row. Default: ``20``
@@ -337,6 +348,8 @@ def trf(
         raise ValueError(f"first_trial must be 'auto', 'system' or 'value', got {first_trial!r}")
     if initial_radius is not None and not initial_radius > 0:
         raise ValueError("initial_radius must be positive")
+    if manifold is not None and bounds is not None:
+        raise ValueError("trf does not support bounds with a manifold")
     check_tolerances(ftol, gtol, xtol)
     callback = with_progress(callback, verbose)
     linear_solver = resolve_linear_solver(linear_solver)
@@ -366,9 +379,13 @@ def trf(
     def count_linear(iterations):
         counts["linear"] += iterations
 
+    def point(xv):
+        ambient = xv.reshape(shape)
+        return ambient if manifold is None else ambient.clone()
+
     def eval_sys(xv):
         with torch.no_grad():
-            out = system(xv.reshape(shape))
+            out = system(point(xv))
         counts["sys"] += 1
         # _from_system_output copies: a system may write into the same output buffers at every call, and
         # the solver keeps g and H of the current point while it evaluates trial points.
@@ -390,7 +407,7 @@ def trf(
         if value_fun is None:
             return eval_sys(xv)
         with torch.no_grad():
-            loss = value_fun(xv.reshape(shape))
+            loss = value_fun(point(xv))
         if isinstance(loss, tuple):  # a value_fun that also returns aux
             loss = loss[0]
         counts["f"] += 1
@@ -437,7 +454,6 @@ def trf(
         )
         return bool(callback(info))
 
-    lb_h, ub_h = host(lb), host(ub)
     scale_inv_state: list[torch.Tensor | None] = [None]  # largest column norm seen so far (marquardt)
 
     class Model:
@@ -533,7 +549,7 @@ def trf(
             """The best of the trust-region, reflected and Cauchy steps: ``(step, step_h, predicted decrease)``."""
             p_h = self.tr_step(radius)
             p = self.d * p_h
-            if _in_bounds(x_h + p, lb_h, ub_h):
+            if manifold is not None or _in_bounds(x_h + p, lb_h, ub_h):
                 return p, p_h, -self.value(p_h)
             theta, d = self.theta, self.d
             p_stride, hits = _step_size_to_bound(x_h, p, lb_h, ub_h)
@@ -581,16 +597,23 @@ def trf(
     gc, Hc = mc.g, mc.H
     if tr_solver == "exact" and mc._is_sparse:  # the layout is only known once the system has been evaluated
         raise ValueError("tr_solver='exact' needs a dense H; use tr_solver='subspace' for a sparse one")
-    radius = initial_radius if initial_radius is not None else _default_radius(host(x), gc, Hc, lb_h, ub_h, damping)
+    tangent_origin = torch.zeros_like(gc) if manifold is not None else None
+    if tangent_origin is None:
+        x_h, lb_h, ub_h = host(x), host(lb), host(ub)
+    else:
+        x_h = tangent_origin
+        lb_h, ub_h = torch.full_like(x_h, -math.inf), torch.full_like(x_h, math.inf)
+    radius = initial_radius if initial_radius is not None else _default_radius(x_h, gc, Hc, lb_h, ub_h, damping)
     radius0 = radius
     new_model, rejections = True, 0
     model: Model | None = None
     gn_unmoved: bool | None = None
     full_first = first_trial != "value"
     aux_new, mc_new = aux, mc
+    rejected: tuple[torch.Tensor, torch.Tensor] | None = None
     for it in range(max_iter):
         f_val, f_start = f.item(), f
-        x_h = host(x)
+        x_h = host(x) if tangent_origin is None else tangent_origin
         if new_model:
             # Checks the H read into Hc above (mc caches it), not J: J^T J can overflow where J is finite.
             if not mc._is_finite():
@@ -603,28 +626,42 @@ def trf(
         assert model is not None
         step, step_h, pred = model.select(x_h, radius)
         step_h_norm = step_h.norm().item()
-        x_new = x + transfer(step, x.device, x.dtype)
+        x_new = retract(manifold, x, transfer(step, x.device, x.dtype))
         if bounds is not None:
             x_new = _make_strictly_feasible(x_new, lb, ub)
         moved = not torch.equal(x_new, x)
+        repeated = rejected is not None and torch.equal(x_new, rejected[0])
         if not moved:
             f_new, mc_new = f, None  # nothing is evaluated: the model is not known
+        elif repeated:
+            assert rejected is not None
+            f_new, mc_new = rejected[1], None
+        elif manifold is not None and not torch.isfinite(x_new).all():
+            f_new, mc_new = f.new_full((), math.inf), None
         elif rejections == 0 and full_first:
             f_new, aux_new, mc_new = eval_sys(x_new)
         else:
             f_new, aux_new, mc_new = eval_trial(x_new)
         fn = f_new.item()
         finite = math.isfinite(fn)
+        short = step.abs().max().item() < step_tol
+        promising = fn < f_val or (fn == f_val and (short or pred <= 0))
+        if manifold is not None and moved and not repeated and mc_new is None and finite and promising:
+            f_new, aux_new, mc_new = eval_sys(x_new)
+            fn = f_new.item()
+            finite = math.isfinite(fn)
         actual = f_val - fn
         ratio = actual / pred if pred > 0 else (1.0 if pred == actual == 0 else 0.0)
         radius_before = radius
-        small = step.abs().max().item() < step_tol and fn <= f_val + noise(f_val)
+        small = short and fn <= f_val + noise(f_val)
         # No measurable decrease from a trial step below step_tol: no step at that scale can improve the loss
         # (a singular minimiser, where the Gauss-Newton step is no distance estimate and the radius collapses).
         # Only a radius that has shrunk below its initial value counts as collapsed: an x0 on a bound starts
         # with a radius of about 1e-10, whose tiny first steps say nothing about the minimiser.
         stalled = small and finite and pred <= noise(f_val) and radius_before < radius0
-        accept = moved and finite and (actual > 0 or (pred <= 0 and fn <= f_val) or small)
+        accept = moved and not repeated and finite and (actual > 0 or (pred <= 0 and fn <= f_val) or small)
+        if manifold is not None:
+            accept = accept and fn <= f_val
         if first_trial == "auto" and rejections == 0:
             full_first = accept
         # SciPy's radius rule, on every trial.
@@ -640,13 +677,13 @@ def trf(
             d_gn = model.distance
             converged = d_gn is not None and (
                 d_gn.abs().max().item() < step_tol
-                or (xtol > 0 and relative_step_small(xtol, x, x + transfer(d_gn, x.device, x.dtype)))
+                or (xtol > 0 and relative_step_small(xtol, x, retract(manifold, x, transfer(d_gn, x.device, x.dtype))))
             )
             ftol_hit = function_change_small(ftol, f_val, fn)
             x, f, aux = x_new, f_new, aux_new
             mc = mc_new
             gc, Hc = mc.g, mc.H
-            new_model, rejections = True, 0
+            new_model, rejections, rejected = True, 0, None
             stop = notify(it, f_start, True)
             if converged:
                 return result(it + 1, True, "step below step_tol")
@@ -657,6 +694,8 @@ def trf(
             if stop:
                 return result(it + 1, False, "stopped by callback")
         else:
+            if manifold is not None and moved:
+                rejected = (x_new, f_new)
             mc_new = None  # a rejected trial's model is not kept through the next solve
             rejections += 1
             stop = notify(it, f_start, False)
@@ -664,7 +703,8 @@ def trf(
                 return result(it + 1, True, "predicted decrease below rounding noise")
             if model.distance is not None and finite:
                 if gn_unmoved is None:
-                    gn_unmoved = unmoved(None, x, x + transfer(model.distance, x.device, x.dtype))
+                    gn_x = retract(manifold, x, transfer(model.distance, x.device, x.dtype))
+                    gn_unmoved = unmoved(manifold, x, gn_x)
                 if gn_unmoved:
                     return result(it + 1, True, "step below the resolution of x")
                 if model.gn_pred is not None and below_noise(model.gn_pred, fn, f_val):
