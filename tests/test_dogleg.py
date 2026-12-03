@@ -179,22 +179,15 @@ def test_ridge_is_relative_to_each_diagonal_entry(dogleg_type, dtype):
     Gauss-Newton step went a small fraction of the way: the run reached ``max_iter`` (1000 iterations) with 2.7
     correct digits. With ``mu * diag(H)``, as in Ceres, it solves the problem in a few dozen evaluations.
     """
-    problem = pytest.importorskip("piazzi.benchmark").get_problem("mgh.pb3", dtype=torch.float64)
-
-    def residuals(x):
-        # The problem's residuals in the dtype of x, with vector operations and tensor constants: under jacfwd, a 0-d
-        # float32 tensor combined with a Python scalar gets a float64 tangent (pytorch/pytorch#207479, see the
-        # workarounds in docs/contributing.md).
-        terms = torch.stack([x[0] * x[1], torch.exp(-x).sum()])
-        return terms * x.new_tensor([1e4, 1.0]) - x.new_tensor([1.0, 1.0001])
-
-    x0 = problem.starts[0].to(dtype)
-    res = piazzi.least_squares(residuals, x0, method="dogleg", dogleg_type=dogleg_type)
+    benchmark = pytest.importorskip("piazzi.benchmark")
+    problem = benchmark.get_problem("mgh.pb3", dtype=dtype)
+    res = piazzi.least_squares(problem.fun, problem.starts[0].clone(), method="dogleg", dogleg_type=dogleg_type)
     assert res.converged, res.message
     # Scored in float64 at the point found. Float32 resolves x[0] (about 1e-5) to about 7 digits, and the optimum is
     # a zero residual, so fewer digits of the cost are reachable than in float64.
-    cost = 0.5 * problem.fun(res.x.double()).square().sum().item()
-    assert problem.log_relative_error(cost) >= (6 if dtype == torch.float64 else 4)
+    reference = benchmark.get_problem("mgh.pb3", dtype=torch.float64)
+    cost = 0.5 * reference.fun(res.x.double()).square().sum().item()
+    assert reference.log_relative_error(cost) >= (6 if dtype == torch.float64 else 4)
     assert res.n_system + res.n_fun <= 60
 
 
