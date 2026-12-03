@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from typing import Literal
 
 import torch
 
@@ -21,6 +22,7 @@ from ._common import (
     transfer,
     unmoved,
 )
+from ._line_search import NONMONOTONE_SEARCHES, NonmonotoneTracker, check_nonmonotone
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold
@@ -45,6 +47,9 @@ def gauss_newton(
     xtol: float = 0.0,
     c1: float = 1e-4,
     max_backtracks: int = 10,
+    line_search: Literal["armijo", "gll", "zh_average"] = "armijo",
+    gll_memory: int = 10,
+    zh_eta: float = 0.85,
     gn_ridge: float = 1e-6,
     tau: float = 1e-3,
     max_rejections: int = 20,
@@ -62,7 +67,9 @@ def gauss_newton(
     solved in ``solve_dtype``: float64 on the CPU by default, which avoids float32 trouble
     and is cheap when ``n`` is small. Steps are capped so that no coordinate moves more
     than ``max_step``. The run is monotone: a step is accepted only if the loss is finite and
-    does not rise, so the result is the best point evaluated.
+    does not rise, so the result is the best point evaluated. The exception is a non-monotone
+    line search of Gauss-Newton (``line_search="gll"`` or ``"zh_average"``, below), which may
+    accept a rise.
 
     - ``method="lm"`` (Levenberg-Marquardt): step ``-(H + lam D)^{-1} g``, with ``lam``
       initialised from ``tau`` and updated from the gain ratio (actual / predicted
@@ -85,6 +92,21 @@ def gauss_newton(
       on, and ends as converged on a zero gradient or ``gtol``, and as not converged on a failed
       line search, on ``max_iter``, or after ``max_rejections`` gradient steps below ``step_tol``
       in a row (``"no descent direction from the curvature model"``).
+
+      With ``line_search="gll"`` or ``"zh_average"`` the Armijo test is non-monotone, as in
+      :func:`piazzi.lbfgs`, which documents both: a finite trial is accepted when
+      ``f_trial <= C + c1 * t * g^T d``, where ``C`` is the largest of the last ``gll_memory``
+      accepted losses (Grippo, Lampariello and Lucidi) or the Zhang-Hager weighted average of
+      the accepted losses (weight ``zh_eta``; not the Hager-Zhang line search of
+      :func:`piazzi.lbfgs`). A step may then raise the loss up to ``C``. The result is the
+      latest accepted point whose loss is within rounding noise (``8 * eps * |loss|``) of the
+      lowest accepted loss, with its ``aux``, and callbacks report its loss in ``best_fun``. A
+      stopping rule met at another iterate (whose loss is higher) gives ``converged=False``, and
+      its ``message`` ends with ``"at the last iterate, which is not the best accepted point"``.
+      When a trial is accepted on a ``value_fun`` value, the loss of the full evaluation must
+      satisfy the same bound, or the run stops with
+      ``"value_fun disagrees with objective at accepted trial"`` (``converged=False``).
+      ``gll_memory=1`` and ``zh_eta=0`` give the monotone Armijo search.
 
     ``D`` is the identity, or with ``damping="marquardt"`` ``diag(H)``: for ``method="lm"`` the largest
     seen so far during the run, as in MINPACK's ``lmder`` (``x_scale="jac"`` in SciPy), and for
@@ -178,6 +200,14 @@ def gauss_newton(
             Default: ``1e-4``
         max_backtracks (int, optional): maximum number of step halvings in one line search
             (``method="gn"``). Default: ``10``
+        line_search (str, optional): the Armijo test of ``method="gn"``: ``"armijo"`` (monotone),
+            ``"gll"`` or ``"zh_average"`` (non-monotone, see above). Any other value than ``"armijo"``
+            with ``method="lm"``, which has no line search, raises a :class:`ValueError`.
+            Default: ``"armijo"``
+        gll_memory (int, optional): number of accepted losses in the GLL window, at least 1.
+            Default: ``10``
+        zh_eta (float, optional): weight in ``[0, 1)`` of the earlier losses in the Zhang-Hager
+            average. Default: ``0.85``
         gn_ridge (float, optional): ridge added to ``H`` for ``method="gn"``, relative to
             ``mean(diag H)`` (or to ``D`` with ``damping="marquardt"``). Default: ``1e-6``
         tau (float, optional): initial Levenberg-Marquardt damping, relative to
@@ -250,6 +280,11 @@ def gauss_newton(
         raise ValueError("method must be 'gn' or 'lm'")
     if damping not in ("identity", "marquardt"):
         raise ValueError(f"damping must be 'identity' or 'marquardt', got {damping!r}")
+    if line_search not in ("armijo", *NONMONOTONE_SEARCHES):
+        raise ValueError(f"line_search must be 'armijo', 'gll' or 'zh_average', got {line_search!r}")
+    if method == "lm" and line_search != "armijo":
+        raise ValueError(f"line_search={line_search!r} needs method='gn': Levenberg-Marquardt has no line search")
+    check_nonmonotone(line_search, gll_memory, zh_eta)
     check_tolerances(ftol, gtol, xtol)
     callback = with_progress(callback, verbose)
     linear_solver = resolve_linear_solver(linear_solver)
@@ -319,7 +354,9 @@ def gauss_newton(
         # noise-floor acceptance looks at the full step d, not t * d: backtracking shortens the
         # step without the minimiser being closer, so a flat backtracked trial is no evidence
         # of a minimiser (accepting it made the run repeat the same search until max_iter).
-        return math.isfinite(fn) and (fn <= f_val + c1 * t * gtd or at_noise_floor(fn, f_val, d.abs().max().item()))
+        # A non-monotone search compares with its reference loss instead of the current one.
+        ref = f_val if tracker is None else tracker.reference
+        return math.isfinite(fn) and (fn <= ref + c1 * t * gtd or at_noise_floor(fn, f_val, d.abs().max().item()))
 
     curvature_seen: list[torch.Tensor | None] = [None]  # largest diag(H) seen so far (marquardt)
 
@@ -392,11 +429,19 @@ def gauss_newton(
         d = mc._solve(damping_vector(mc, lam, current), linear_solver)
         return d * min(1.0, max_step / max(d.abs().max().item(), 1e-12))
 
+    tracker: NonmonotoneTracker | None = None
+
     def result(n_iter, converged, message):
+        bx, bf, baux = (x, f, aux) if tracker is None else tracker.point
+        # As in piazzi.lbfgs: a stopping rule met at an iterate other than the point returned (whose loss is
+        # lower by more than rounding noise, and which the run left without stopping) says nothing about it.
+        if converged and tracker is not None and not torch.equal(bx, x):
+            converged = False
+            message = f"{message} at the last iterate, which is not the best accepted point"
         return OptimizeResult(
-            x=x.reshape(shape),
-            fun=f,
-            aux=aux,
+            x=bx.reshape(shape),
+            fun=bf,
+            aux=baux,
             n_iter=n_iter,
             n_system=counts["sys"],
             n_fun=counts["f"],
@@ -407,7 +452,17 @@ def gauss_newton(
     def notify(it, f_start, accepted):
         if callback is None:
             return False
-        info = IterationInfo(it, x.reshape(shape), f, f_start, aux, accepted, n_fun=counts["f"], n_system=counts["sys"])
+        info = IterationInfo(
+            it,
+            x.reshape(shape),
+            f,
+            f_start,
+            aux,
+            accepted,
+            n_fun=counts["f"],
+            n_system=counts["sys"],
+            best_fun=None if tracker is None else tracker.point[1].clone(),
+        )
         return bool(callback(info))
 
     f, aux, mc = eval_sys(x)
@@ -415,6 +470,8 @@ def gauss_newton(
         return result(0, False, "objective is not finite at x0")
     if mc.g.numel() == 0:  # a manifold with no degrees of freedom (e.g. Subset with every entry fixed)
         return result(0, True, "no free parameters")
+    if method == "gn":
+        tracker = NonmonotoneTracker.create(line_search, gll_memory, zh_eta, x, f, aux)
     gc = mc.g
     solve_info = torch.finfo(solve_dtype)
     lam = tau * (curvature_scale(mc, "max") if damping == "identity" else 1.0)
@@ -501,6 +558,11 @@ def gauss_newton(
                 return result(it + 1, False, "line search failed")
             if mc_new is None:
                 f_new, aux_new, mc_new = eval_sys(x_new)
+                # The bound of a non-monotone search allows a rise: the loss of the full evaluation must keep to it
+                # too, or a value_fun that disagrees with the system could take the run uphill without limit.
+                if tracker is not None and not armijo_ok(f_new.item(), f_val, t, gtd, d):
+                    notify(it, f_start, False)
+                    return result(it + 1, False, "value_fun disagrees with objective at accepted trial")
             # The full step, not the backtracked t * d: backtracking shortens the step without the
             # minimiser being any closer, so only the full step estimates the distance to it. A
             # large gn_ridge damps the step itself: then the lightly ridged one is judged instead.
@@ -515,6 +577,8 @@ def gauss_newton(
             ftol_hit = newton and function_change_small(ftol, f_val, f_new.item())
             fallback_short = not newton and short(d, x)
             x, f, aux = x_new, f_new, aux_new
+            if tracker is not None:
+                tracker.accept(x, f, aux)
             mc = mc_new
             gc = mc.g
             stop = notify(it, f_start, True)

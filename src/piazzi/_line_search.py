@@ -22,10 +22,11 @@ can signal a minimiser to working precision when the search was from memory.
 from __future__ import annotations
 
 import math
+from collections import deque
 
 import torch
 
-from ._common import unmoved, within
+from ._common import detach_tree, unmoved, within
 
 __all__: list[str] = []  # private module; nothing exported directly
 
@@ -106,6 +107,63 @@ def _lower_end(f0: float, f1: float) -> int:
 def _armijo_ok(fn: float, bound: float) -> bool:
     """``True`` iff ``fn`` is finite and satisfies ``fn <= bound``."""
     return math.isfinite(fn) and fn <= bound
+
+
+NONMONOTONE_SEARCHES = ("gll", "zh_average")
+
+
+def check_nonmonotone(line_search: str, gll_memory: int, zh_eta: float) -> None:
+    """Validate the parameter of the non-monotone search that ``line_search`` selects."""
+    if line_search == "gll" and (not isinstance(gll_memory, int) or isinstance(gll_memory, bool) or gll_memory < 1):
+        raise ValueError(f"gll_memory must be a positive integer, got {gll_memory!r}")
+    if line_search == "zh_average" and not 0 <= zh_eta < 1:
+        raise ValueError(f"zh_eta must be in [0, 1), got {zh_eta!r}")
+
+
+class NonmonotoneTracker:
+    """The reference loss of a non-monotone Armijo search and the point that the run returns.
+
+    The reference is the largest of the last ``gll_memory`` accepted losses (Grippo, Lampariello and Lucidi), or
+    the Zhang-Hager weighted average ``C`` with ``Q_new = 1 + zh_eta * Q`` and
+    ``C_new = (zh_eta * Q * C + f_new) / Q_new``, from ``C = f(x0)`` and ``Q = 1``.
+
+    The point returned is the latest accepted one whose loss is within rounding noise (``8 * eps * |loss|`` in
+    the loss's dtype) of the lowest accepted loss: the lowest itself, unless a later iterate ties it to working
+    precision. A stopping rule at such a later iterate then applies to the point returned, which a stop at a point
+    other than the returned one does not.
+    """
+
+    def __init__(self, line_search: str, gll_memory: int, zh_eta: float, x, f, aux):
+        self.recent = deque([f.item()], maxlen=gll_memory) if line_search == "gll" else None
+        self.average, self.weight, self.eta = f.item(), 1.0, zh_eta
+        self.noise = 8 * torch.finfo(f.dtype).eps
+        self.lowest = f.item()
+        self.point = x.clone(), f.clone(), detach_tree(aux, clone=True)
+
+    @classmethod
+    def create(cls, line_search: str, gll_memory: int, zh_eta: float, x, f, aux) -> NonmonotoneTracker | None:
+        """A tracker, or ``None`` for ordinary Armijo, which ``gll_memory=1`` and ``zh_eta=0`` are."""
+        if (line_search == "gll" and gll_memory > 1) or (line_search == "zh_average" and zh_eta > 0):
+            return cls(line_search, gll_memory, zh_eta, x, f, aux)
+        return None
+
+    @property
+    def reference(self) -> float:
+        """The loss that the Armijo condition compares a trial with, instead of the current loss."""
+        return max(self.recent) if self.recent is not None else self.average
+
+    def accept(self, x, f, aux) -> None:
+        """Record an accepted point with a finite loss."""
+        fn = f.item()
+        if self.recent is not None:
+            self.recent.append(fn)
+        else:
+            old = self.eta * self.weight
+            self.weight = old + 1.0
+            self.average = (old / self.weight) * self.average + fn / self.weight
+        self.lowest = min(self.lowest, fn)
+        if fn <= self.lowest + self.noise * abs(self.lowest):
+            self.point = x.clone(), f.clone(), detach_tree(aux, clone=True)
 
 
 def armijo_search(

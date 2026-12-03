@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from collections import deque
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -26,7 +25,13 @@ from ._common import (
     within,
 )
 from ._lbfgsb import bounded_direction, parse_bounds, projected_gradient_norm
-from ._line_search import armijo_search, hager_zhang_search, wolfe_search
+from ._line_search import (
+    NonmonotoneTracker,
+    armijo_search,
+    check_nonmonotone,
+    hager_zhang_search,
+    wolfe_search,
+)
 from ._manifolds import Manifold, XScale, scaled_manifold
 from ._progress import with_progress
 
@@ -180,10 +185,7 @@ def quasi_newton(
     backtracking = line_search in ("armijo", "gll", "zh_average")
     if not backtracking and not 0 < c1 < c2 < 1:
         raise ValueError(f"{line_search} needs 0 < c1 < c2 < 1, got c1={c1!r}, c2={c2!r}")
-    if line_search == "gll" and (not isinstance(gll_memory, int) or isinstance(gll_memory, bool) or gll_memory < 1):
-        raise ValueError("gll_memory must be a positive integer")
-    if line_search == "zh_average" and not 0 <= zh_eta < 1:
-        raise ValueError("zh_eta must be in [0, 1)")
+    check_nonmonotone(line_search, gll_memory, zh_eta)
     if line_search == "hager_zhang" and not (c1 < 0.5 and hz_epsilon >= 0):
         raise ValueError(f"hager_zhang needs c1 < 1/2 and hz_epsilon >= 0, got c1={c1!r}, hz_epsilon={hz_epsilon!r}")
     check_tolerances(ftol, gtol, xtol)
@@ -245,13 +247,14 @@ def quasi_newton(
         counts["f"] += 1
         return loss.detach()
 
-    best = None
+    tracker: NonmonotoneTracker | None = None
 
     def mk_result(n_iter, converged, message):
-        bx, bf, baux = (x, f, aux) if best is None else best
-        # A best point that we left had already passed through the gradient and
-        # applicable step checks without stopping. Do not transfer a later verdict.
-        if converged and best is not None and not torch.equal(bx, x):
+        bx, bf, baux = (x, f, aux) if tracker is None else tracker.point
+        # The point returned had already passed the gradient and step checks without stopping when the run
+        # left it, and its loss is lower than the last iterate's by more than rounding noise: a stopping rule
+        # met at the last iterate says nothing about it.
+        if converged and tracker is not None and not torch.equal(bx, x):
             converged = False
             message = f"{message} at the last iterate, which is not the best accepted point"
         return OptimizeResult(
@@ -271,17 +274,13 @@ def quasi_newton(
     if g.numel() == 0:  # a manifold with no degrees of freedom (e.g. Subset with every entry fixed)
         return mk_result(0, True, "no free parameters")
     mem: LimitedMemory | DenseMemory = DenseMemory() if history_size is None else LimitedMemory(history_size)
-    recent = deque([f.item()], maxlen=gll_memory) if line_search == "gll" and gll_memory > 1 else None
-    average = f.item() if line_search == "zh_average" and zh_eta > 0 else None
-    weight = 1.0
-    if recent is not None or average is not None:
-        best = x.clone(), f.clone(), detach_tree(aux, clone=True)
+    tracker = NonmonotoneTracker.create(line_search, gll_memory, zh_eta, x, f, aux)
 
     def notify(it, start, accepted):
         if callback is None:
             return False
         point = x.reshape(shape)
-        if best is None:
+        if tracker is None:
             return callback(IterationInfo(it, point, f, start, aux, accepted, counts["fg"], counts["f"]))
         return callback(
             IterationInfo(
@@ -293,7 +292,7 @@ def quasi_newton(
                 accepted,
                 counts["fg"],
                 counts["f"],
-                best_fun=best[1].clone(),
+                best_fun=tracker.point[1].clone(),
             )
         )
 
@@ -345,7 +344,7 @@ def quasi_newton(
         step0_small = step0 < step_tol or (xtol > 0 and relative_step_small(xtol, x, retract(manifold, x, t * d)))
 
         # ---- line search ----
-        reference = max(recent) if recent is not None else average
+        reference = None if tracker is None else tracker.reference
         if backtracking:
             x_new, f_new, aux_new, g_new, t, x_first, first_unmoved, search_ok = armijo_search(
                 x,
@@ -461,16 +460,8 @@ def quasi_newton(
                 return mk_result(it + 1, False, "value_fun disagrees with objective at accepted trial")
         f_start, x_prev = f, x
         x, f, aux = x_new, f_new, aux_new
-        if best is not None:
-            fn = f.item()
-            if fn <= best[1].item():
-                best = x.clone(), f.clone(), detach_tree(aux, clone=True)
-            if recent is not None:
-                recent.append(fn)
-            if average is not None:
-                old_weight = zh_eta * weight
-                weight = old_weight + 1.0
-                average = (old_weight / weight) * average + fn / weight
+        if tracker is not None:
+            tracker.accept(x, f, aux)
         if not torch.isfinite(g_new).all():
             notify(it, f_start, True)
             return mk_result(it + 1, False, "gradient is not finite")
@@ -500,7 +491,7 @@ def quasi_newton(
             if step_small or ftol > 0:
                 f_start_value, f_value = f_start.item(), f.item()
                 decrease = f_start_value - f_value
-                if best is not None:
+                if tracker is not None:
                     decrease = abs(decrease)
                 if step_small and decrease <= 8 * torch.finfo(f.dtype).eps * abs(f_start_value):
                     return mk_result(it + 1, True, "step below step_tol")
@@ -603,13 +594,17 @@ def lbfgs(
     the current loss. Zhang-Hager uses a running average, initially ``C = f(x0)``,
     ``Q = 1``; after acceptance set ``Q_new = 1 + zh_eta * Q``,
     ``C_new = (zh_eta * Q * C + f_trial) / Q_new``. Both bounds may allow a loss increase.
-    ``gll_memory=1`` and ``zh_eta=0`` give ordinary Armijo. With a non-monotone reference,
-    the result holds the lowest accepted loss and its point and auxiliary output, and
-    callbacks report that running minimum in ``best_fun``. A non-finite gradient at an
+    ``gll_memory=1`` and ``zh_eta=0`` give ordinary Armijo. The Zhang-Hager average
+    (Zhang and Hager, 2004) is not the ``"hager_zhang"`` line search (Hager and Zhang, 2005).
+    With a non-monotone reference, the result is the latest accepted point whose loss is
+    within rounding noise (``8 * eps * |loss|``) of the lowest accepted loss, with its
+    auxiliary output: the point of the lowest loss, unless a later iterate ties it to working
+    precision. Callbacks report its loss in ``best_fun``. A non-finite gradient at an
     accepted trial stops the run with ``gradient is not finite`` and ``converged=False``.
-    A stopping test satisfied at a higher-loss iterate does not establish convergence of
-    the returned point: the result reports ``converged=False`` and locates the stop in
-    ``message``.
+    A stopping test met at an iterate whose loss is higher than that by more than the noise
+    does not establish convergence of the returned point: the result reports
+    ``converged=False``, and ``message`` ends with
+    ``"at the last iterate, which is not the best accepted point"``.
 
     **Convergence** (every line search): curvature pairs with ``s·y ≤ 0`` are skipped
     (the strong Wolfe curvature condition rules them out when it holds). If no sufficient
