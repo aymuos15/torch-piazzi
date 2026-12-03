@@ -102,7 +102,7 @@ only-include = [
 [tool.pytest.ini_options]
 # src/ is collected for the examples in docstrings (doctests).
 testpaths = ["tests", "src"]
-# Tests marked slow (the NIST and BAL benchmarks, most of the MGH one) are not run by default: uv run pytest -m slow.
+# Tests marked slow (the NIST and BAL benchmarks, most of the MGH one, the float32 L-BFGS registration sweep) are not run by default: uv run pytest -m slow.
 # Tests marked very_slow (the large BAL problems) are a separate tier, which -m slow leaves out: uv run pytest -m very_slow
 addopts = "--doctest-modules -m 'not slow and not very_slow'"
 markers = [
