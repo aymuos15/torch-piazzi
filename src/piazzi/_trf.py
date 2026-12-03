@@ -446,21 +446,19 @@ def trf(
         def __init__(self, mc, x_h, radius):
             Hc, gc = mc.H, mc.g
             n = gc.numel()
-            self.H, self.g = Hc, gc
+            self.H = Hc
             v, dv = _cl_scaling(x_h, gc, lb_h, ub_h)
             self.g_norm = (gc * v).abs().max().item()
             scale_inv = _scale_inverse(Hc, damping, scale_inv_state[0])
             scale_inv_state[0] = scale_inv
             scale = 1.0 / scale_inv
-            self.v, self.dv, self.scale_inv = v, dv, scale_inv
             v_s = v.clone()
             v_s[dv != 0] *= scale_inv[dv != 0]
             self.d = v_s.sqrt() * scale
             self.diag_h = gc * dv * scale
             self.g_h = self.d * gc
             self.theta = max(THETA_MIN, 1.0 - self.g_norm)
-            self.dense = not is_sparse(Hc)
-            self.exact = tr_solver == "exact" or (tr_solver == "auto" and self.dense)
+            self.exact = tr_solver == "exact" or (tr_solver == "auto" and not is_sparse(Hc))
             self.alpha: float | None = None
             self.gn_h = self.gn_pred = None
             self.distance = None  # the Gauss-Newton step in x coordinates, when it estimates the distance

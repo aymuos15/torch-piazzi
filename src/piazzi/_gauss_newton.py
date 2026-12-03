@@ -353,9 +353,6 @@ def gauss_newton(
         counts["f"] += 1
         return loss.detach(), None, None
 
-    def host(t):
-        return transfer(t, solve_device, solve_dtype)
-
     def noise(f_val):
         """Rounding noise of a loss value ``f_val`` in the objective's dtype."""
         return 8 * torch.finfo(f.dtype).eps * abs(f_val)

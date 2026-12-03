@@ -358,9 +358,6 @@ def dogleg(
         counts["f"] += 1
         return loss.detach(), None, None
 
-    def host(t):
-        return transfer(t, solve_device, solve_dtype)
-
     def noise(f_val):
         return 8 * torch.finfo(f.dtype).eps * abs(f_val)
 
@@ -409,7 +406,7 @@ def dogleg(
 
         def __init__(self, mc):
             Hc, gc = mc.H, mc.g
-            self.H, self.g = Hc, gc
+            self.H = Hc
             diag = diagonal(Hc)
             if damping == "identity":
                 self.scale = torch.ones_like(gc)
