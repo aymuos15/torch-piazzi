@@ -237,6 +237,8 @@ def _dispatch(
     system: Callable, x0: torch.Tensor, *, method: str, has_aux: bool, manifold: Manifold | None, bounds, **kwargs
 ) -> OptimizeResult:
     """Run the solver that ``method`` names, for :func:`least_squares` and :func:`least_squares_system`."""
+    if method in ("trf", "dogleg") and any(k in kwargs for k in ("line_search", "gll_memory", "zh_eta")):
+        raise ValueError(f"line_search, gll_memory and zh_eta need method='gn': method={method!r} has no line search")
     if method == "trf":
         if manifold is not None:
             raise ValueError("method='trf' does not support a manifold")
