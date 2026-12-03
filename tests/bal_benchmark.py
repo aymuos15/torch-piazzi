@@ -94,6 +94,14 @@ class Config:
 
 DEFAULT = Config()
 
+# Runs whose result changes from one run to the next in a configuration (MPS float32 is not bit-reproducible), keyed
+# by Config.name: a failure is an xfail, not a regression, as PLATFORM_SENSITIVE in mgh_benchmark.py. Found by
+# repeating the run: do not loosen the slack for every run instead.
+PLATFORM_SENSITIVE = {
+    # 23 to 49 evaluations over twelve runs of the same code, with converged=True or False (5.1 to 7.0 digits)
+    "mps-float32": {"lm|bal.ladybug_73|1"},
+}
+
 
 def load_data(problem: str) -> None:
     """Download (once) and read the BAL file of ``problem``: it raises ``OSError`` or ``ValueError`` if it cannot.

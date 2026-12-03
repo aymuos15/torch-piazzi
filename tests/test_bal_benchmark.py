@@ -85,11 +85,13 @@ def test_baseline_covers_the_benchmark(config, baseline):
     )
 
 
-def test_no_regression(run_key, config, baseline):
+def test_no_regression(run_key, config, baseline, request):
     solver, problem, start = run_key.split("|")
     if run_key not in baseline:
         pytest.skip(f"{run_key} is not in {config.baseline.name}: regenerate it with scripts/bal_baseline.py")
     before = baseline[run_key]
+    if run_key in bench.PLATFORM_SENSITIVE.get(config.name, ()):
+        request.applymarker(pytest.mark.xfail(strict=False, reason=f"varies from run to run on {config.name}"))
     try:
         bench.load_data(problem)
     except (OSError, ValueError) as err:  # the BAL files are downloaded the first time (or are not BAL files)
@@ -120,7 +122,9 @@ def test_an_error_of_a_solver_is_not_a_skip(monkeypatch):
     monkeypatch.setattr(bench, "run", failing_solver)
     try:
         with pytest.raises(ValueError, match="block diagonal"):
-            test_no_regression("lm|bal.ladybug_49|1", bench.DEFAULT, {"lm|bal.ladybug_49|1": {"lre": 12.0}})
+            test_no_regression(
+                "lm|bal.ladybug_49|1", bench.DEFAULT, {"lm|bal.ladybug_49|1": {"lre": 12.0}}, request=None
+            )
     except pytest.skip.Exception as skip:
         pytest.fail(f"an error of the solver was reported as a skip: {skip}")
 
