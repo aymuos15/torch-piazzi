@@ -616,8 +616,9 @@ def trf(
     full_first = first_trial != "value"
     aux_new, mc_new = aux, mc
     rejected: tuple[torch.Tensor, torch.Tensor] | None = None
+    f_val = f.item()  # the loss of the current point, read once: kept until the point changes
     for it in range(max_iter):
-        f_val, f_start = f.item(), f
+        f_start = f
         x_h = host(x) if tangent_origin is None else tangent_origin
         if new_model:
             # Checks the H read into Hc above (mc caches it), not J: J^T J can overflow where J is finite.
@@ -683,15 +684,17 @@ def trf(
         if model.alpha is not None and radius_before > 0 and radius > 0:
             model.alpha *= radius_before / radius  # SciPy keeps the multiplier in step with the radius
         if accept:
+            f_next = fn
             if mc_new is None:
                 f_new, aux_new, mc_new = eval_sys(x_new)
+                f_next = f_new.item()
             d_gn = model.distance
             converged = d_gn is not None and (
                 d_gn.abs().max().item() < step_tol
                 or (xtol > 0 and relative_step_small(xtol, x, retract(manifold, x, transfer(d_gn, x.device, x.dtype))))
             )
             ftol_hit = function_change_small(ftol, f_val, fn)
-            x, f, aux = x_new, f_new, aux_new
+            x, f, aux, f_val = x_new, f_new, aux_new, f_next
             mc = mc_new
             gc, Hc = mc.g, mc.H
             new_model, rejections, rejected = True, 0, None
