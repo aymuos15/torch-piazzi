@@ -33,7 +33,8 @@ class IterationInfo:
         accepted (bool): whether the iteration's step was accepted.
         n_fun_grad (int): value-and-gradient evaluations so far, including this
             iteration's.
-        n_fun (int): value-only evaluations so far.
+        n_fun (int): value-only evaluations so far: calls of the objective whose gradient is not
+            computed (see :class:`piazzi.OptimizeResult`).
         n_system (int): evaluations of second-order information so far (see
             :class:`piazzi.OptimizeResult`).
         best_fun (Tensor): the lowest finite objective value evaluated so far (a scalar tensor),
@@ -42,6 +43,7 @@ class IterationInfo:
             monotone. Every other solver and wrapper just reports ``fun`` here (the native
             solvers are monotone, up to ``hz_epsilon`` for Hager-Zhang; SciPy's methods are not
             all, so track the minimum in the callback to be sure). It is ``fun`` unless set.
+        n_linear_iter (int): iterations reported by built-in iterative linear solves so far.
     """
 
     iteration: int
@@ -54,10 +56,47 @@ class IterationInfo:
     n_fun: int = 0
     n_system: int = 0
     best_fun: torch.Tensor | None = None
+    n_linear_iter: int = 0
 
     def __post_init__(self):
         if self.best_fun is None:
             self.best_fun = self.fun
+
+    def evaluation_cost(self, *, fun: float = 1.0, fun_grad: float = 2.0, system: float | None = None) -> float:
+        """Weighted count of the evaluations so far, in units of one value-only evaluation.
+
+        Returns ``fun * n_fun + fun_grad * n_fun_grad + system * n_system``, so that runs of
+        solvers that ask for different kinds of evaluation compare at equal cost, as a curve
+        of ``info.fun`` against the cost in a callback or as one number per result. The
+        defaults count a value-and-gradient evaluation as two value-only ones (reverse-mode
+        autograd adds about one forward pass) and an evaluation of second-order information
+        as ``1 + n`` for ``n = x.numel()`` variables: the value and ``n`` derivative products,
+        as for a Jacobian built by forward-mode autograd. Measure the weights for an
+        expensive objective (rendering, for example) and pass them: ``system=2`` suits
+        SciPy's Hessian-vector products, each about one value-and-gradient evaluation.
+
+        Keyword Args:
+            fun (float, optional): the cost of a value-only evaluation (``n_fun``). Default: ``1.0``
+            fun_grad (float, optional): the cost of a value-and-gradient evaluation
+                (``n_fun_grad``). Default: ``2.0``
+            system (float, optional): the cost of an evaluation of second-order information
+                (``n_system``); ``None`` means ``1 + x.numel()``. Default: ``None``
+
+        Returns:
+            float: the weighted count.
+
+        Example::
+
+            >>> info = piazzi.IterationInfo(
+            ...     0, torch.zeros(3), torch.tensor(1.0), torch.tensor(2.0), None, True,
+            ...     n_fun_grad=10, n_fun=4, n_system=2,
+            ... )
+            >>> info.evaluation_cost()  # 4 + 2 * 10 + (1 + 3) * 2
+            32.0
+            >>> info.evaluation_cost(fun=0.5, fun_grad=1.0, system=2.0)  # in value-and-gradient units
+            16.0
+        """
+        return _evaluation_cost(self, fun, fun_grad, system)
 
 
 @dataclass
@@ -76,10 +115,15 @@ class OptimizeResult:
             ``None``.
         n_iter (int): number of iterations.
         n_fun_grad (int): value-and-gradient evaluations.
-        n_fun (int): value-only evaluations.
+        n_fun (int): value-only evaluations: calls of the objective whose gradient is not
+            computed, such as the rejected trials of an Armijo line search (which skip the
+            backward pass), finite differences, residual-only evaluations of least squares, and
+            every call of the derivative-free methods of :func:`piazzi.scipy.minimize`
+            (Nelder-Mead, Powell, COBYLA, COBYQA), which run the objective under
+            ``torch.no_grad()``.
         n_system (int): evaluations of second-order information: the normal equations of
             Gauss-Newton / Levenberg-Marquardt, or SciPy's Hessian or Hessian-vector
-            products.
+            products. :meth:`evaluation_cost` weighs the three counts into one number.
         converged (bool): whether the run stopped at a minimiser to working precision or an enabled tolerance: on a
             step or decrease below tolerance (``step_tol``, rounding noise, or an
             optimiser's own tolerances), at a zero gradient or one below ``gtol``, or with no free parameters.
@@ -87,6 +131,9 @@ class OptimizeResult:
         raw (Any): the backend's own result object for third-party wrappers
             (:mod:`piazzi.scipy`), or the optimiser for :class:`torch.optim.Optimizer`
             methods; ``None`` for the native solvers.
+        n_linear_iter (int): iterations reported by built-in CG, iterative Schur and LSMR,
+            including work on rejected trials, distance checks and CG breakdowns (counted by
+            the operator products made). Direct solves and custom solvers do not add to this count.
     """
 
     x: torch.Tensor
@@ -99,6 +146,33 @@ class OptimizeResult:
     converged: bool = False
     message: str = ""
     raw: Any = None
+    n_linear_iter: int = 0
+
+    def evaluation_cost(self, *, fun: float = 1.0, fun_grad: float = 2.0, system: float | None = None) -> float:
+        """Weighted count of the run's evaluations, in units of one value-only evaluation.
+
+        The same as :meth:`piazzi.IterationInfo.evaluation_cost`, for the whole run:
+        ``fun * n_fun + fun_grad * n_fun_grad + system * n_system``.
+
+        Keyword Args:
+            fun (float, optional): the cost of a value-only evaluation (``n_fun``). Default: ``1.0``
+            fun_grad (float, optional): the cost of a value-and-gradient evaluation
+                (``n_fun_grad``). Default: ``2.0``
+            system (float, optional): the cost of an evaluation of second-order information
+                (``n_system``); ``None`` means ``1 + x.numel()``. Default: ``None``
+
+        Returns:
+            float: the weighted count.
+        """
+        return _evaluation_cost(self, fun, fun_grad, system)
+
+
+def _evaluation_cost(
+    counts: IterationInfo | OptimizeResult, fun: float, fun_grad: float, system: float | None
+) -> float:
+    if system is None:
+        system = 1.0 + counts.x.numel()
+    return float(fun * counts.n_fun + fun_grad * counts.n_fun_grad + system * counts.n_system)
 
 
 Callback = Callable[[IterationInfo], "bool | None"]

@@ -177,12 +177,128 @@ def test_scipy_gradient_free_methods_get_no_gradient(method, x0):
     calls = []
 
     def fun(x):
-        calls.append(x.requires_grad)
+        assert not torch.is_grad_enabled() and not x.requires_grad
+        calls.append(tuple(x.tolist()))
         return rosen(x)
 
     res = pzs.minimize(fun, x0, method=method)  # SciPy would warn about an unused gradient
-    assert res.n_fun_grad == 0 and res.n_fun in (len(calls), len(calls) - 1)  # final re-evaluation not counted
-    assert not any(calls)
+    assert res.n_fun_grad == 0 and res.n_fun == len(calls) == len(set(calls))
+
+
+@needs_scipy
+def test_scipy_powell_reuses_aux_and_counts_for_the_returned_point():
+    calls, seen = [], []
+    aux_buffer = torch.empty(2, dtype=torch.float64)
+    target = torch.full_like(aux_buffer, 2)
+
+    def fun(x):
+        calls.append(tuple(x.tolist()))
+        aux_buffer.copy_(x)
+        return (x - target).square().sum(), {"point": aux_buffer}
+
+    def callback(info):
+        seen.append(info.n_fun)
+        assert info.n_fun == len(calls)
+        if info.aux is not None:
+            info.aux["point"].zero_()
+
+    res = pzs.minimize(fun, torch.zeros_like(target), method="Powell", has_aux=True, callback=callback)
+    assert res.converged and seen == sorted(seen)
+    assert res.n_fun == len(calls) == len(set(calls))
+    assert torch.equal(res.aux["point"], res.x)
+
+
+@needs_scipy
+def test_derivative_free_counts_an_unevaluated_final_point_and_reuses_signed_zero(monkeypatch):
+    import numpy as np
+    import scipy.optimize
+
+    calls = []
+
+    def fun(x):
+        calls.append(x.item())
+        return x.square().sum(), x
+
+    def backend(evaluate, x0, **kwargs):
+        evaluate(np.array([-0.0]))
+        evaluate(np.array([0.0]))
+        return scipy.optimize.OptimizeResult(x=np.array([1.0]), success=True, message="finished")
+
+    monkeypatch.setattr(scipy.optimize, "minimize", backend)
+    result = pzs.minimize(fun, torch.zeros(1), method="COBYLA", has_aux=True)
+    assert calls == [0.0, 1.0]
+    assert result.n_fun == 2
+    assert result.fun.item() == 1.0
+    torch.testing.assert_close(result.x, result.aux)
+
+
+@needs_scipy
+def test_derivative_free_reuses_an_old_scalar_but_recovers_evicted_final_aux(monkeypatch):
+    import numpy as np
+    import scipy.optimize
+
+    def fun(x):
+        return x.square().sum(), x
+
+    def backend(evaluate, x0, **kwargs):
+        for point in range(40):
+            evaluate(np.array([float(point)]))
+        assert evaluate(np.array([1.0])) == 1.0
+        return scipy.optimize.OptimizeResult(x=np.array([1.0]), success=True, message="finished")
+
+    monkeypatch.setattr(scipy.optimize, "minimize", backend)
+    result = pzs.minimize(fun, torch.zeros(1), method="COBYLA", has_aux=True)
+    assert result.n_fun == 41  # Only the result needs the evicted auxiliary output.
+    torch.testing.assert_close(result.x, result.aux)
+
+
+@needs_scipy
+def test_derivative_free_keeps_the_aux_of_the_reported_iterate(monkeypatch):
+    # Under constraints, COBYLA and COBYQA return their best feasible point, which need not have the lowest value
+    # nor be recent: its aux is kept once SciPy reports it, so returning it costs no second call there.
+    import numpy as np
+    import scipy.optimize
+
+    calls = []
+
+    def fun(x):
+        calls.append(x.item())
+        return x.square().sum(), x
+
+    def backend(evaluate, x0, callback, **kwargs):
+        evaluate(np.array([30.0]))
+        if callback is not None:
+            callback(scipy.optimize.OptimizeResult(x=np.array([30.0]), fun=900.0))
+        for point in range(21):  # lower values, more than RECENT_AUX_LIMIT of them
+            evaluate(np.array([float(point)]))
+        return scipy.optimize.OptimizeResult(x=np.array([30.0]), success=True, message="finished")
+
+    monkeypatch.setattr(scipy.optimize, "minimize", backend)
+    result = pzs.minimize(fun, torch.zeros(1), method="COBYQA", has_aux=True)
+    assert result.n_fun == len(calls) == len(set(calls)) == 22
+    torch.testing.assert_close(result.aux, result.x)
+
+
+@needs_scipy
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+def test_nelder_mead_callback_gets_the_value_and_aux_of_its_iterate(dtype):
+    # SciPy reports the best vertex, which is rarely the point it evaluated last.
+    seen = []
+
+    def fun(x):
+        return rosen(x), {"point": x.clone()}
+
+    def callback(info):
+        assert info.aux is not None
+        assert torch.equal(info.aux["point"], info.x)
+        assert info.fun.dtype == dtype and info.fun.item() == rosen(info.x).item()
+        seen.append(info.n_fun)
+
+    res = pzs.minimize(
+        fun, torch.tensor([-1.2, 1.0], dtype=dtype), method="Nelder-Mead", has_aux=True, callback=callback
+    )
+    assert len(seen) > 10 and seen == sorted(seen)
+    assert torch.equal(res.aux["point"], res.x)
 
 
 @needs_scipy
