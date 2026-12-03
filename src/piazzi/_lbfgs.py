@@ -410,6 +410,10 @@ def quasi_newton(
             # L-BFGS memory gives the verdict; steepest-descent attempts, whose unscaled step and
             # prediction say nothing about the distance to the minimiser, keep the verdict of the
             # last such failure, even across a steepest-descent step that succeeded on noise.
+            # A failure from the memory whose last trial is below step_tol and whose full step barely
+            # moved x (within NEAR_ULPS) is the accepted-step rule below with the Armijo test lost to
+            # rounding: near a zero residual the loss's noise is absolute, so a trial that leaves the
+            # loss unchanged can miss a sufficient decrease smaller than an ulp of the loss (#131).
             noise = 8 * torch.finfo(f.dtype).eps * abs(f_val)
             verdict = None
             if first_unmoved:
@@ -417,10 +421,17 @@ def quasi_newton(
             else:
                 f_new_value = f_new.item()
                 if math.isfinite(f_new_value) and f_new_value <= f_val + noise:
+                    last_small = (step_tol > 0 and t * d_max < step_tol) or relative_step_small(xtol, x, x_new)
                     if step0_small:
                         verdict = "step below step_tol"
                     elif pred <= noise:
                         verdict = "predicted decrease below rounding noise"
+                    elif (
+                        used_memory
+                        and last_small
+                        and within(manifold, x, x_first, NEAR_ULPS * torch.finfo(x.dtype).eps)
+                    ):
+                        verdict = "step below step_tol"
             if used_memory or stalled is None:
                 stalled, x_stalled = verdict, x
             if fails >= 2 or not used_memory:
@@ -615,7 +626,11 @@ def lbfgs(
     working precision: its step left ``x`` unmoved (every entry within 64 units in the last
     place of its scale, ``|x|`` or the manifold's :meth:`~piazzi.Manifold.entry_scale`, at a
     finite value), or the loss did not measurably go up (by more than ``8 * eps * |loss|``)
-    while that step was below ``step_tol`` or predicted a decrease below rounding noise. A
+    at its last trial while that step was below ``step_tol``, or predicted a decrease below
+    rounding noise, or its last trial was below ``step_tol`` and its full step barely moved
+    ``x`` (1024 units in the last place of each entry's scale: the rule for a backtracked step
+    under ``step_tol``, met by a search whose sufficient decrease is below an ulp of the loss,
+    as at a float32 noise floor near a zero residual; message ``step below step_tol``). A
     trial point with a non-finite value never passes the line search, and a non-finite value
     at ``x0`` stops the run at once.
 
@@ -698,8 +713,8 @@ def lbfgs(
             only if the full step was below it too, or if the step made no measurable progress
             (at a minimiser the line search may accept a step that changes nothing), or if the
             full step barely moved ``x`` (1024 units in the last place of each entry's scale),
-            as at a float32 noise floor.
-            Default: ``1e-5``
+            as at a float32 noise floor. A failed search from the memory counts likewise (see
+            Convergence). Default: ``1e-5``
         ftol (float, optional): stop, as converged, after an accepted step that changes the loss by
             at most ``ftol * max(|f_old|, |f_new|)`` (Ceres's ``function_tolerance``). Only a step
             from the L-BFGS memory counts, not the unscaled steepest-descent step that starts a run

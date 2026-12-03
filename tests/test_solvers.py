@@ -253,7 +253,16 @@ def test_lbfgs_float32_converges_at_the_minimiser(start):
     assert torch.allclose(res.x.double(), ref.x, atol=3 * torch.finfo(torch.float32).eps ** 0.5)
 
 
-def registration(seed, dtype):
+# The same residual (P R^T + t), computed in other orders: each rounds differently.
+TRANSFORMS = {
+    "matmul": lambda P, R, t: P @ R.T + t,
+    "einsum": lambda P, R, t: torch.einsum("ij,nj->ni", R, P) + t,
+    "transposed": lambda P, R, t: (R @ P.T).T + t,
+    "elementwise": lambda P, R, t: (P[:, None, :] * R[None]).sum(-1) + t,
+}
+
+
+def registration(seed, dtype, transform="matmul"):
     """Points ~100 from the origin; data perturbed by +-1e-5 (about an ulp) to mimic how float32
     rounding differs across platforms. The residual is zero up to that rounding."""
     g = torch.Generator().manual_seed(0)
@@ -262,7 +271,8 @@ def registration(seed, dtype):
     P = P.float() + 1e-5 * torch.randint(-1, 2, P.shape, generator=torch.Generator().manual_seed(seed))
     Q = (P.double() @ T_true[:3, :3].T + T_true[:3, 3]).float()
     P, Q = P.to(dtype), Q.to(dtype)
-    return (lambda T: (P @ T[:3, :3].T + T[:3, 3] - Q).reshape(-1)), piazzi.SE3(pivot=P.mean(0)), T_true
+    apply = TRANSFORMS[transform]
+    return (lambda T: (apply(P, T[:3, :3], T[:3, 3]) - Q).reshape(-1)), piazzi.SE3(pivot=P.mean(0)), T_true
 
 
 # Seeds 0-7, plus those where L-BFGS once ended on a steepest-descent failure after a
@@ -283,6 +293,50 @@ def test_float32_registration_converges_near_a_zero_residual(solver, seed):
         res = piazzi.least_squares(residuals, T0, manifold=manifold, method=solver, max_step=1e3)
     assert res.converged, res.message
     torch.testing.assert_close(res.x.double(), T_true, atol=1e-3, rtol=1e-3)
+
+
+# Each ended "line search failed twice in a row" at the minimiser on macOS arm64 (#131): the last
+# failed search from the memory left the loss unchanged, with a full step of about 100 ulps, more
+# than the resolution of x. Whether a seed fails depends on the platform's rounding; the rate (about
+# 1 in 400 to 800 runs) is what reproduces, which test_lbfgs_failed_search_at_a_flat_loss_converges
+# checks deterministically.
+@pytest.mark.parametrize(("transform", "seed"), [("einsum", 165), ("transposed", 169), ("elementwise", 13)])
+def test_float32_registration_converges_near_a_zero_residual_in_any_order(transform, seed):
+    residuals, manifold, T_true = registration(seed, torch.float32, transform)
+    options = {"max_iter": 2000, "step_tol": 1e-6}
+    res = piazzi.minimize(lambda T: 0.5 * residuals(T).square().sum(), torch.eye(4), manifold=manifold, options=options)
+    assert res.converged, res.message
+    torch.testing.assert_close(res.x.double(), T_true, atol=1e-3, rtol=1e-3)
+
+
+class _Floored(torch.autograd.Function):
+    """``max(q, floor)``, with the gradient of ``q`` everywhere: where the loss is flat, the
+    gradient is small but not zero, as at a noise floor near a zero residual."""
+
+    @staticmethod
+    def forward(ctx, q, floor):
+        return torch.maximum(q, floor)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad, None
+
+
+def test_lbfgs_failed_search_at_a_flat_loss_converges():
+    """Once the loss is flat (exactly 1e-9 within about 250 ulps of the minimiser), every trial of
+    the search from the memory leaves it unchanged and fails Armijo by less than an ulp of the loss.
+    The full step (the distance to the minimiser) is within NEAR_ULPS, the last trial below step_tol:
+    had the trial passed, the step would have counted as converged, so the failure must too (#131)."""
+    a, m = torch.tensor([1.0, 100.0]), torch.tensor([1.0, 2.0])
+    floor = torch.tensor(1e-9)
+
+    def fun(x):
+        return _Floored.apply(0.5 * (a * (x - m) ** 2).sum(), floor)
+
+    res = piazzi.lbfgs(fun, torch.zeros(2), max_iter=500, step_tol=1e-6)
+    assert res.converged and res.message == "step below step_tol", res.message
+    assert res.fun.item() == floor.item()
+    torch.testing.assert_close(res.x, m, atol=1e-4, rtol=0)
 
 
 def pinned_quadratic(x0, minimum, penalty):
