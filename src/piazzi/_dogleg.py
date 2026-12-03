@@ -1,9 +1,7 @@
 """Powell's dog-leg trust-region method on user-supplied normal equations.
 
-Modelled on Ceres Solver's ``DoglegStrategy`` (``internal/ceres/dogleg_strategy.cc``). Everything
-except the truncation of the dog-leg path to the trust region (:func:`_traditional_step`,
-:func:`_subspace_step`) is independent of the region's shape, so that other regions (the
-rectangular one of SciPy's ``dogbox``, for bounds) can share the loop.
+Modelled on Ceres Solver's ``DoglegStrategy`` (``internal/ceres/dogleg_strategy.cc``), with its
+traditional (:func:`_traditional_step`) and subspace (:class:`_Subspace`) variants of the step.
 """
 
 from __future__ import annotations
@@ -358,9 +356,6 @@ def dogleg(
         counts["f"] += 1
         return loss.detach(), None, None
 
-    def host(t):
-        return transfer(t, solve_device, solve_dtype)
-
     def noise(f_val):
         return 8 * torch.finfo(f.dtype).eps * abs(f_val)
 
@@ -409,7 +404,7 @@ def dogleg(
 
         def __init__(self, mc):
             Hc, gc = mc.H, mc.g
-            self.H, self.g = Hc, gc
+            self.H = Hc
             diag = diagonal(Hc)
             if damping == "identity":
                 self.scale = torch.ones_like(gc)
@@ -472,7 +467,8 @@ def dogleg(
     for it in range(max_iter):
         f_val, f_start = f.item(), f
         if new_model:
-            if not (all_finite(gc) and all_finite(Hc)):
+            # Checks the H read into Hc above (mc caches it), not J: J^T J can overflow where J is finite.
+            if not mc._is_finite():
                 return result(it, False, "gradient or curvature is not finite")
             g_max = gc.abs().max().item()
             if g_max == 0:

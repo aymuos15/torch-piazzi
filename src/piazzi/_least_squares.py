@@ -115,9 +115,7 @@ def residual_model(
         - :func:`piazzi.least_squares_system`: solves a system, from this builder or written by hand, with any method.
         - :func:`piazzi.robust_weights`: the weighting of a robust loss, for a system written by hand.
     """
-    check_loss(loss, f_scale)
-    if curvature not in ("irls", "scipy"):
-        raise ValueError(f"curvature must be 'irls' or 'scipy', got {curvature!r}")
+    check_loss(loss, f_scale, curvature=curvature)
     robust = loss != "linear"
     if jacobian_mode not in ("forward", "products"):
         raise ValueError(f"jacobian_mode must be 'forward' or 'products', got {jacobian_mode!r}")
