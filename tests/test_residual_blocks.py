@@ -217,3 +217,23 @@ def test_no_observation_is_refused_with_a_clear_error():
         piazzi.ResidualBlocks(lambda p: p, groups=[(piazzi.Euclidean(2), 3)], index=[torch.empty(0, dtype=torch.long)])
     with pytest.raises(ValueError, match="one tensor per argument"):
         piazzi.ResidualBlocks(lambda p: p, groups=[(piazzi.Euclidean(2), 3)], index=[], arguments=[])
+
+
+def test_float32_residual_with_scalar_arithmetic():
+    """pytorch/pytorch#207479: a 0-d float32 tensor combined with a Python scalar gets float64 tangents under jacfwd.
+
+    The blocks' Jacobians came out float64, and assembling the float32 system raised.
+    """
+    n = 4
+
+    def residual(p, y):
+        return torch.stack([2.0 * p[0] * p[1] - 1.0, p[0] - y])  # zero at p = (y, 1 / (2 y))
+
+    data = torch.linspace(0.5, 2.0, n)
+    blocks = piazzi.ResidualBlocks(residual, groups=[(piazzi.Euclidean(2), n)], index=[torch.arange(n)], data=(data,))
+    x = torch.full((2 * n,), 0.5)
+    model = blocks.system(x)
+    assert model.g.dtype == torch.float32 and model.H.dtype == torch.float32
+    # A dense solve: the default for a sparse H, cg_solver, needs the optional sparse extra.
+    res = piazzi.least_squares_system(blocks.system, x, linear_solver="dense")
+    assert res.converged, res.message
