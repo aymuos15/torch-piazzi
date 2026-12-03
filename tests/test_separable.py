@@ -320,6 +320,31 @@ def test_product_model_matches_dense_in_scaled_tangent_coordinates(dtype, kind):
     )
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("manifold", [piazzi.SO3(), piazzi.SO3("left"), piazzi.SE3()], ids=["so3", "so3-left", "se3"])
+def test_product_model_matches_dense_on_pose_manifolds(dtype, manifold):
+    """The tangent space is smaller than the ambient space (3 or 6 against 9 or 16)."""
+    generator = torch.Generator().manual_seed(0)
+    points = torch.randn(30, 3, generator=generator, dtype=torch.float64).to(dtype)
+    size = 3 if isinstance(manifold, piazzi.SO3) else 6
+    truth = manifold.plus(torch.eye(*manifold.ambient_shape, dtype=dtype), 0.3 * torch.ones(size, dtype=dtype))
+    x0 = manifold.plus(torch.eye(*manifold.ambient_shape, dtype=dtype), -0.2 * torch.ones(size, dtype=dtype))
+
+    def move(x):
+        return points @ x[:3, :3].T + (x[:3, 3] if x.shape[-1] == 4 else 0.0)
+
+    target = move(truth)
+
+    def residual(x):
+        return (move(x) - target).reshape(-1)
+
+    dense = piazzi.residual_model(residual, manifold=manifold)(x0)
+    products = piazzi.residual_model(residual, manifold=manifold, jacobian_mode="products")(x0)
+    assert products.J is None and products.H.shape == (size, size)
+    tol = {"rtol": 1e-4, "atol": 1e-4} if dtype == torch.float32 else {}
+    torch.testing.assert_close((products.loss, products.g, products.H), (dense.loss, dense.g, dense.H), **tol)
+
+
 @pytest.mark.parametrize(
     ("options", "message"),
     [
