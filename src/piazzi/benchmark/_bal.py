@@ -64,7 +64,7 @@ BEST_KNOWN_COSTS = {
     # of Solver::Summary::FullReport() in http://ceres-solver.org/solving_faqs.html, Ceres 2.3).
     "dubrovnik_16": 18033.90348,
     "dubrovnik_88": 288345.8975,  # after 300 iterations, not converged
-    "ladybug_138": 59527.51509,  # after 300 iterations, not converged
+    "ladybug_138": 59386.90873,  # dogleg of tests/bal_benchmark.py (100 iterations, not converged), below LM after 300
     "venice_52": 253546.3149,  # after 300 iterations, not converged
 }
 

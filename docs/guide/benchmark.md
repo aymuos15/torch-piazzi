@@ -47,10 +47,10 @@ The bundle adjustment problems are eight of [Bundle Adjustment in the Large](htt
 | `"bal.trafalgar_50"` | 50 | 20431 | 73967 | 51609.14105 |
 | `"bal.dubrovnik_16"` | 16 | 22106 | 83718 | 18033.90348 |
 | `"bal.dubrovnik_88"` | 88 | 64298 | 383937 | 288345.8975 |
-| `"bal.ladybug_138"` | 138 | 19878 | 85217 | 59527.51509 |
+| `"bal.ladybug_138"` | 138 | 19878 | 85217 | 59386.90873 |
 | `"bal.venice_52"` | 52 | 64053 | 347173 | 253546.3149 |
 
-A bundle adjustment has no certified minimum, so `optimal_cost` is `None`; `metadata["best_known_cost"]` is the lowest cost `0.5 * ‖r‖²` known without a robust loss, from runs of piazzi's Levenberg-Marquardt with the Schur solver. For `"bal.dubrovnik_16"` it agrees with the final cost that Ceres Solver prints for the same file in its [FAQ](http://ceres-solver.org/solving_faqs.html), 1.803391e+04, from the same initial cost, 4.185660e+06.
+A bundle adjustment has no certified minimum, so `optimal_cost` is `None`; `metadata["best_known_cost"]` is the lowest cost `0.5 * ‖r‖²` known without a robust loss, from long runs of piazzi's Levenberg-Marquardt with the Schur solver, or a lower end of a run of the regression benchmark (dogleg on `"bal.ladybug_138"`). For `"bal.dubrovnik_16"` it agrees with the final cost that Ceres Solver prints for the same file in its [FAQ](http://ceres-solver.org/solving_faqs.html), 1.803391e+04, from the same initial cost, 4.185660e+06.
 
 ## What a problem holds
 
