@@ -136,6 +136,8 @@ Requires the ``piazzi[pypose]`` extra.
    :nosignatures:
 
    least_squares
+   SE3
+   SO3
 
 :doc:`pytorch-minimize backend <torchmin>`
 ------------------------------------------

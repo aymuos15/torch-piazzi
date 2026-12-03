@@ -9,7 +9,9 @@ explicitly, after installing PyPose (``pip install "piazzi[pypose]"``)::
 
 The wrapper gives ``pypose.optim.GaussNewton`` and ``pypose.optim.LevenbergMarquardt``
 piazzi's calling convention: ``fun`` is a residual function of ``x`` (a plain tensor, or a
-``pypose.LieTensor``), and the result is a :class:`piazzi.OptimizeResult`.
+``pypose.LieTensor``), and the result is a :class:`piazzi.OptimizeResult`. :class:`piazzi.pypose.SE3`
+and :class:`piazzi.pypose.SO3` are the settings of :class:`piazzi.SE3` and :class:`piazzi.SO3` that
+PyPose's own updates implement, for ``manifold=``.
 """
 
 import warnings
@@ -33,5 +35,6 @@ except ImportError as e:
     ) from e
 
 from ._least_squares import least_squares
+from ._manifolds import SE3, SO3
 
-__all__ = ["least_squares"]
+__all__ = ["SE3", "SO3", "least_squares"]

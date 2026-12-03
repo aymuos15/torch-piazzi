@@ -1,12 +1,15 @@
 import importlib
 import sys
 
+import numpy as np
 import pytest
 import torch
 
 import piazzi
 
 try:
+    import scipy.optimize
+
     import piazzi.scipy as pzs
 except ImportError:  # SciPy is optional
     pzs = None
@@ -215,3 +218,55 @@ def test_least_squares_callback_gets_iteration_info_and_can_stop(outlier_data):
     assert all(isinstance(info, piazzi.IterationInfo) for info in seen)
     assert seen[-1].fun.item() == pytest.approx(res.fun.item())
     assert seen[-1].n_fun + seen[-1].n_system <= res.n_fun + res.n_system
+
+
+@needs_scipy
+@pytest.mark.parametrize("x_scale", [2.0, torch.tensor([10.0, 0.1], dtype=torch.float64), "jac"])
+def test_least_squares_passes_x_scale_to_scipy(x_scale):
+    # SciPy's least_squares has an x_scale of its own: the wrapper passes it on unchanged.
+    t = torch.linspace(0, 4, 40, dtype=torch.float64)
+    y = 2.5 * torch.exp(-1.3 * t)
+
+    def fun(p):
+        return p[0] * torch.exp(-p[1] * t) - y
+
+    x0 = torch.tensor([1.0, 0.5], dtype=torch.float64)
+    res = pzs.least_squares(fun, x0, jac="2-point", x_scale=x_scale)
+    native = x_scale.numpy() if isinstance(x_scale, torch.Tensor) else x_scale
+    ref = scipy.optimize.least_squares(lambda p: fun(torch.from_numpy(p)).numpy(), x0.numpy(), x_scale=native)
+    np.testing.assert_array_equal(res.raw.x, ref.x)
+    assert res.raw.nfev == ref.nfev
+
+
+@needs_scipy
+def test_least_squares_x_scale_jac_with_a_manifold():
+    # With a manifold, x_scale still goes to SciPy, which then scales the tangent coordinates of the chart.
+    manifold = piazzi.SE3()
+    x0 = torch.eye(4, dtype=torch.float64)
+    target = manifold.plus(x0, torch.tensor([0.3, -0.2, 0.1, 0.1, 0.05, -0.15], dtype=torch.float64))
+
+    def fun(T):
+        return (T - target).reshape(-1)
+
+    res = pzs.least_squares(fun, x0, manifold=manifold, x_scale="jac", method="lm")
+    ref = pzs.least_squares(
+        lambda d: fun(manifold.plus(x0, d)), torch.zeros(6, dtype=torch.float64), x_scale="jac", method="lm"
+    )
+    assert res.converged
+    torch.testing.assert_close(res.x, manifold.plus(x0, ref.x))
+    assert (res.n_fun, res.n_system) == (ref.n_fun, ref.n_system)
+    torch.testing.assert_close(res.x, target)
+
+
+@needs_scipy
+def test_least_squares_euclidean_manifold_is_plain_vectors():
+    t = torch.linspace(0, 4, 40, dtype=torch.float64)
+    y = 2.5 * torch.exp(-1.3 * t)
+
+    def fun(p):
+        return p[0] * torch.exp(-p[1] * t) - y
+
+    x0 = torch.tensor([1.0, 0.5], dtype=torch.float64)
+    res = pzs.least_squares(fun, x0, manifold=piazzi.Euclidean(), bounds=(0.0, 3.0))
+    ref = pzs.least_squares(fun, x0, bounds=(0.0, 3.0))
+    assert torch.equal(res.x, ref.x) and (res.n_fun, res.n_system) == (ref.n_fun, ref.n_system)
