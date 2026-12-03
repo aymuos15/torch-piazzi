@@ -29,6 +29,10 @@ BASELINE = read_baseline()
 DIGITS_SLACK = 1.0  # digits a solved run may lose, for platform differences in rounding
 EVALS_SLACK = 1.25, 5  # a solved run may use this factor of its baseline evaluations, plus this many
 
+# The HZCG entries use the least digits and greatest evaluation count observed on
+# CPU (default and compatible kernels) and CUDA. Thus a precision or count target
+# applies only when the case was solved in every measured configuration.
+
 
 @pytest.fixture(scope="module")
 def bench():

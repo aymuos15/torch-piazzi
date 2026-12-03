@@ -190,3 +190,21 @@ def test_lbfgs_ftol_ignores_the_unscaled_first_step():
     )
     assert res.converged and res.message == "function change below ftol"
     assert res.x.abs().item() < 1.0, res.x
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=["float32", "float64"])
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        pytest.param({"ftol": 0.5}, "function change below ftol", id="ftol"),
+        pytest.param({"xtol": 0.125}, "step below step_tol", id="xtol"),
+        pytest.param({"step_tol": 1.25}, "step below step_tol", id="step_tol"),
+        pytest.param({"step_tol": 1.25, "ftol": 0.5}, "step below step_tol", id="step_tol_before_ftol"),
+    ],
+)
+def test_lbfgs_reports_the_tolerance_met_on_an_accepted_memory_step(dtype, options, message):
+    x0 = torch.tensor([8.0], dtype=dtype)
+    res = piazzi.lbfgs(lambda x: 10.0 + 0.5 * x.square().sum(), x0, lr=0.125, **({"step_tol": 0.0} | options))
+    assert res.converged and res.message == message
+    # The first step uses steepest descent; the second moves by 0.984375 with a non-zero loss decrease.
+    assert res.n_iter == 2 and res.x.item() == 6.890625

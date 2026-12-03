@@ -7,6 +7,7 @@ import torch
 from problems import fun_rosenbrock
 
 import piazzi
+from piazzi._dogleg import _box_step
 
 
 def exp_problem(dtype):
@@ -38,14 +39,10 @@ def test_counts_match_the_callback():
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize(
-    "device",
-    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable"))],
-)
-def test_box_dogleg_hits_the_rosenbrock_bound(dtype, device):
+def test_box_dogleg_hits_the_rosenbrock_bound(dtype):
     scipy = pytest.importorskip("scipy.optimize")
-    x0 = torch.tensor([-1.2, 1.0], dtype=dtype, device=device)
-    ub = torch.tensor([0.8, math.inf], dtype=dtype, device=device)
+    x0 = torch.tensor([-1.2, 1.0], dtype=dtype)
+    ub = torch.tensor([0.8, math.inf], dtype=dtype)
     seen = []
 
     def residual(x):
@@ -66,16 +63,83 @@ def test_box_dogleg_hits_the_rosenbrock_bound(dtype, device):
     assert len(seen) == res.n_system + res.n_fun
 
 
-@pytest.mark.parametrize("sparse", [False, True])
-def test_box_dogleg_reduces_rank_deficient_normal_equations(sparse):
+@pytest.mark.parametrize("first_trial", ["system", "value"])
+def test_box_dogleg_float32_converges_when_the_full_prediction_is_below_noise(first_trial):
+    generator = torch.Generator().manual_seed(1)
+    matrix = torch.randn(12, 4, generator=generator)
+    observations = torch.randn(12, generator=generator)
+    x0 = torch.zeros(4)
+    infos = []
+    res = piazzi.least_squares(
+        lambda x: matrix @ x.exp() - observations,
+        x0,
+        method="dogleg",
+        region="box",
+        bounds=(-2.0, 1.0),
+        first_trial=first_trial,
+        callback=infos.append,
+    )
+    assert res.converged, res.message
+    assert res.n_system == infos[-1].n_system and res.n_fun == infos[-1].n_fun
+    if first_trial == "value":
+        assert res.n_system == 1 + sum(info.accepted for info in infos)
+
+
+def test_box_step_uses_finite_segment_when_the_cauchy_ray_has_no_end():
+    g = torch.tensor([1.0, 0.0])
+    lower, upper = g.new_tensor([-math.inf, -math.inf]), g.new_tensor([math.inf, 1.0])
+    step = _box_step(g, g.new_tensor([-0.5, 3.0]), math.inf, lower, upper)
+    torch.testing.assert_close(step, g.new_tensor([-1.0 / 6.0, 1.0]))
+
+
+def test_box_dogleg_stops_on_an_accepted_short_feasible_step_without_an_extra_trial():
+    x0 = torch.zeros(1, dtype=torch.float64)
+    res = piazzi.least_squares(
+        lambda x: x - 5e-6,
+        x0,
+        method="dogleg",
+        region="box",
+        bounds=(-1.0, 1.0),
+        first_trial="system",
+    )
+    assert res.converged and res.message == "step below step_tol"
+    assert res.n_system == 2 and res.n_fun == 0
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"region": "unknown"}, "region must be"),
+        ({"bounds": (-1.0, 1.0)}, "bounds require"),
+        ({"region": "box", "bounds": (1.0, 2.0)}, "outside bounds"),
+        ({"region": "box", "dogleg_type": "subspace"}, "requires traditional"),
+        ({"region": "box", "damping": "marquardt"}, "requires traditional"),
+        ({"region": "box", "manifold": piazzi.Subset(2, [0])}, "requires traditional"),
+    ],
+)
+def test_box_dogleg_rejects_incompatible_options(options, message):
+    with pytest.raises(ValueError, match=message):
+        piazzi.dogleg(lambda x: pytest.fail("invalid options evaluated the system"), torch.zeros(2), **options)
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "dense",
+        "coo",
+        pytest.param(
+            "csr", marks=pytest.mark.filterwarnings("ignore:Sparse CSR tensor support is in beta:UserWarning")
+        ),
+    ],
+)
+def test_box_dogleg_reduces_rank_deficient_normal_equations(layout):
     dtype = torch.float64
     x0 = torch.tensor([0.0, 1.0, 0.0, 0.0], dtype=dtype)
     lower = x0.new_tensor([0.0, -math.inf, -math.inf, -math.inf])
     upper = x0.new_tensor([0.0, 4.0, math.inf, math.inf])
     j = x0.new_tensor([[1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 1.0]])
     H = j.T @ j
-    if sparse:
-        H = H.to_sparse_coo()
+    H = {"dense": lambda: H, "coo": H.to_sparse_coo, "csr": H.to_sparse_csr}[layout]()
     calls = []
 
     def system(x):
@@ -86,10 +150,14 @@ def test_box_dogleg_reduces_rank_deficient_normal_equations(sparse):
     seen = []
 
     def solve(model, damping):
-        assert model.H.layout == H.layout
+        assert model.H.layout == (torch.strided if layout == "dense" else torch.sparse_coo)
         assert model.g.numel() < x0.numel()
         seen.append(model.g.numel())
-        dense = model if not sparse else piazzi.LocalQuadraticModel.from_normal(model.loss, model.g, model.H.to_dense())
+        dense = (
+            model
+            if layout == "dense"
+            else piazzi.LocalQuadraticModel.from_normal(model.loss, model.g, model.H.to_dense())
+        )
         return piazzi.dense_solver(dense, damping)
 
     res = piazzi.dogleg(system, x0, region="box", bounds=(lower, upper), linear_solver=solve)

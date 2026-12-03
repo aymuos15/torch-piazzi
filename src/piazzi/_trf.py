@@ -21,6 +21,7 @@ from collections.abc import Callable
 import torch
 
 from ._common import (
+    LINALG_ERROR,
     Callback,
     IterationInfo,
     OptimizeResult,
@@ -39,9 +40,6 @@ from ._progress import with_progress
 from ._sparse import all_finite, diagonal, is_sparse, matvec
 
 __all__ = ["trf"]
-
-# torch.linalg.LinAlgError is not seen as exported by pyright; it is what a singular solve raises.
-LINALG_ERROR: type[Exception] = getattr(torch.linalg, "LinAlgError", RuntimeError)
 
 THETA_MIN = 0.995  # how far a step may go towards a bound (SciPy's theta)
 
@@ -320,7 +318,7 @@ def trf(
     See Also:
         - :func:`piazzi.least_squares`: the high-level interface, which runs this method with
           ``method="trf"`` and ``bounds``.
-        - :func:`piazzi.dogleg`: a trust-region method without bounds, with Powell's path.
+        - :func:`piazzi.dogleg`: Powell's trust-region method, with bounds in rectangular mode.
 
     Example::
 

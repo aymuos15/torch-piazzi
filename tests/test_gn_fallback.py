@@ -102,40 +102,27 @@ def test_the_noise_floor_exit_is_not_taken_on_a_fallback_step():
 
 
 @pytest.mark.parametrize("damping", ["identity", "marquardt"])
-def test_lm_float32_solve_many_rejections_does_not_overflow(damping):
+@pytest.mark.parametrize("scale", [1e-9, 1.0, 1e12])
+def test_lm_float32_solve_many_rejections_does_not_overflow(damping, scale):
     """Regression (#74): lam grew by 2^210 over max_rejections rejections and overflowed float32."""
-    t = torch.linspace(0, 1, 40, dtype=torch.float64)
-    V = torch.stack([t**k for k in range(10)], dim=1).float()
-    y = V @ torch.ones(10)
+    # A consistently uphill custom step forces damping to grow, independently of roundoff
+    # in a particular ill-conditioned solve or the size of an accepted step.
+    dampings = []
+
+    def uphill(model, ridge):
+        dampings.append(ridge.item())
+        return model.g / (model.diag() + ridge)
+
     res = piazzi.least_squares(
-        lambda c: V @ c - y,
-        torch.zeros(10),
+        lambda x: scale**0.5 * x,
+        torch.ones(1, dtype=torch.float32),
         method="lm",
         damping=damping,
         solve_dtype=torch.float32,
-        max_iter=200,
-        step_tol=1e-9,
+        linear_solver=uphill,
     )
-    assert torch.isfinite(res.x).all()
-    assert not res.converged
+    assert res.x.item() == 1 and not res.converged
     assert res.message == "too many rejected steps in a row"
-
-
-@pytest.mark.parametrize("damping", ["identity", "marquardt"])
-@pytest.mark.parametrize("scale", [1e-9, 1e12])
-def test_lm_float32_solve_damping_cap_is_scale_invariant(damping, scale):
-    """The damping cap is relative to H, so an objective multiplied by a constant ends alike."""
-    t = torch.linspace(0, 1, 40, dtype=torch.float64)
-    V = torch.stack([t**k for k in range(10)], dim=1).float()
-    y = V @ torch.ones(10)
-    res = piazzi.least_squares(
-        lambda c: scale * (V @ c - y),
-        torch.zeros(10),
-        method="lm",
-        damping=damping,
-        solve_dtype=torch.float32,
-        max_iter=200,
-        step_tol=1e-9,
-    )
-    assert torch.isfinite(res.x).all()
-    assert res.message == "too many rejected steps in a row"
+    assert res.n_iter == 20
+    assert dampings[:4] == pytest.approx([scale * lam for lam in (1e-3, 2e-3, 8e-3, 64e-3)], rel=1e-6, abs=0)
+    assert max(dampings) == pytest.approx(torch.finfo(torch.float32).max / 8)

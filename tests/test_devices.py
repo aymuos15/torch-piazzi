@@ -65,6 +65,20 @@ EXP_SOLUTION = torch.tensor([2.5, 1.3], dtype=torch.float64)
 
 
 @device_dtype
+@pytest.mark.parametrize("line_search", ["hager_zhang", "strong_wolfe"])
+def test_hzcg(device, dtype, line_search):
+    result = piazzi.hzcg(
+        rosen,
+        tensor([-1.2, 1.0], device, dtype),
+        line_search=line_search,
+        max_iter=500,
+        gtol=1e-5 if dtype == torch.float32 else 1e-9,
+    )
+    assert result.converged, result.message
+    assert_result(result, device, dtype, torch.ones(2))
+
+
+@device_dtype
 @pytest.mark.parametrize("line_search", ["armijo", "strong_wolfe", "hager_zhang"])
 def test_lbfgs_with_bounds(device, dtype, line_search):
     """L-BFGS-B: the direction is computed on the CPU in float64 and moved back; the solution is on a bound."""
@@ -104,6 +118,24 @@ def test_tolerances(device, dtype, placement, method, kwargs, message):
     res = piazzi.least_squares(fun, x0, method=method, **kwargs, **solve_options(placement, device, dtype))
     assert res.converged and res.message == message, res.message
     assert res.x.device.type == x0.device.type and res.x.dtype == dtype
+
+
+@device_dtype
+@placement
+def test_box_dogleg_keeps_active_bounds_exact(device, dtype, placement):
+    x0 = tensor([0.0, 0.0], device, dtype)
+    target = tensor([2.0, 1.0], device, dtype)
+    result = piazzi.least_squares(
+        lambda x: x - target,
+        x0,
+        method="dogleg",
+        region="box",
+        bounds=(-2.0, 1.0),
+        **solve_options(placement, device, dtype),
+    )
+    assert result.converged, result.message
+    assert result.x[0].item() == 1.0
+    assert_result(result, device, dtype, torch.ones(2))
 
 
 @device_dtype
