@@ -64,10 +64,12 @@ def minimize(
     default, since some optimisers, such as Rprop, skip steps) and, for LBFGS,
     ``max_eval``. Each iteration is one optimiser step, ``callback`` is called after each,
     and every evaluation computes the value and gradient together.
-    The result is the best point evaluated: the native methods are monotone, so it is their last
-    iterate (up to ``hz_epsilon`` for Hager-Zhang), but a non-monotone :class:`torch.optim.Optimizer`
-    such as Adam or SGD may have passed through a better point than the one it ends at, and that one
-    is returned.
+    Non-monotone GLL and Zhang-Hager backtracking return the best accepted point, as
+    documented by :func:`piazzi.lbfgs`. Ordinary Armijo (including the degenerate GLL
+    and Zhang-Hager settings) and strong Wolfe are monotone, so the last iterate is the
+    best. Hager-Zhang returns the last iterate and may allow increases bounded by
+    ``hz_epsilon``. The :class:`torch.optim.Optimizer` methods return the best point
+    evaluated, which may be an earlier iterate.
 
     A non-finite value or gradient is treated as an uphill step: the line search of
     :class:`torch.optim.LBFGS` shrinks the step instead of failing, a run that ends on such a point
@@ -84,6 +86,16 @@ def minimize(
     :class:`torch.optim.Optimizer` works in tangent coordinates about the fixed anchor ``x0``.
     ``fun``, the callback and ``result.x`` see ambient points; the parameters in ``result.raw``
     remain tangent vectors. The tangent space must have at least one free parameter.
+
+    The result and every :class:`piazzi.IterationInfo` count the evaluations by kind, since
+    their costs differ: ``n_fun_grad`` for value-and-gradient evaluations and ``n_fun`` for
+    value-only ones, whose gradient is not computed (the rejected trials of the default
+    Armijo line search skip the backward pass). To compare with a derivative-free method,
+    run :func:`piazzi.scipy.minimize` with ``method="Nelder-Mead"``, ``"Powell"``,
+    ``"COBYLA"`` or ``"COBYQA"`` on the same ``fun``: it calls ``fun`` under
+    ``torch.no_grad()`` and counts every call in ``n_fun``.
+    :meth:`piazzi.OptimizeResult.evaluation_cost` (and the same method of ``info`` in a
+    callback) weighs the counts into one number, so the runs compare at equal cost.
 
     Args:
         fun (Callable): ``fun(x) -> loss``, or ``(loss, aux)`` with ``has_aux=True``, where

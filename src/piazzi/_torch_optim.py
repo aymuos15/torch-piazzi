@@ -131,7 +131,7 @@ def torch_optimizer(
 
     def result(n_iter, converged, message, tol=None):
         # The best point evaluated, which for a non-monotone optimiser need not be the last one.
-        # None is finite only if x0 is not (then the result is x0 itself).
+        # best is empty only if no evaluated point had a finite value and gradient (then the result is x0 itself).
         bx, bf, baux = best[0] if best else (param.detach(), f, aux)
         # The stopping test was judged at the last iterate, not at the point returned: it vouches for the
         # returned point only if that is within the test's own tolerance (``tol``, in x) of the iterate.
