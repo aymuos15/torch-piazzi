@@ -472,3 +472,38 @@ def test_stopping_messages(options, message):
 def test_invalid_options(options):
     with pytest.raises(ValueError, match="line_search|line search|hager_zhang|" + next(iter(options))):
         piazzi.hzcg(rosen, torch.zeros(2), **options)
+
+
+def test_a_cycle_stops_at_its_lowest_point():
+    # Started near the minimiser of a small linear least-squares problem, the initial gradient is so small that the
+    # relative gradient test lies below the gradient's rounding noise. The Hager-Zhang search then went round a cycle
+    # of two or three neighbouring points (accepting rises within hz_epsilon) until max_iter: from 19 of these 40
+    # starts, with up to 1006 evaluations each. Scalar arithmetic, and many starts, so that the test does not hang
+    # on one platform's last bits.
+    rows = [(1.0, 1.0, 2.0), (1.0, 2.0, 2.9), (1.0, 3.0, 4.2), (1.0, 4.0, 4.8)]
+
+    def fun(x):
+        loss = x.new_zeros(())
+        for a, b, y in rows:
+            r = a * x[0] + b * x[1] - y
+            loss = loss + r * r
+        return loss
+
+    minimiser = torch.tensor([1.05, 0.97], dtype=torch.float64)  # the least-squares solution of the rows
+    cycles = 0
+    for k in range(40):
+        offset = torch.tensor([(k % 7 - 3) * 1e-7, (k % 5 - 2) * 1e-7 + 1e-8 * k], dtype=torch.float64)
+        history = []
+        res = piazzi.hzcg(fun, minimiser + offset, max_iter=500, callback=history.append)
+        assert res.message != "max_iter reached" and res.n_fun_grad < 200, (k, res.message, res.n_fun_grad)
+        assert not res.converged
+        if res.message == "iterates cycle":
+            cycles += 1
+            # The run stops at the lowest point of the cycle, a point it already evaluated: one of its latest
+            # accepted points, and no higher than the last step's two ends.
+            points = [(info.x, info.fun.item()) for info in history if info.accepted][-(_hzcg.CYCLE_MEMORY + 1) :]
+            assert any(torch.equal(res.x, x) for x, _ in points)
+            assert res.fun.item() <= min(points[-1][1], points[-2][1])
+            torch.testing.assert_close(res.fun, fun(res.x))
+        torch.testing.assert_close(res.x, minimiser)
+    assert cycles > 0

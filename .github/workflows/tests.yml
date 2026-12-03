@@ -69,11 +69,12 @@ jobs:
           python-version: "3.12"
       - run: uv venv && uv pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: uv pip install -e . --group notebooks
-      # The bundle adjustment data, downloaded once rather than from its host on every run.
+      # The bundle adjustment data, downloaded once rather than from its host on every run. piazzi.benchmark keeps it
+      # in data/downloads/ of the clone (src/piazzi/benchmark/_data.py), the path cached here.
       - uses: actions/cache@v4
         with:
-          path: notebooks/problem-49-7776-pre.txt.bz2
-          key: bal-ladybug-49-7776
+          path: data/downloads/bal/problem-49-7776-pre.txt.bz2
+          key: data-downloads-bal-ladybug-49-7776
       # Fails on any error, warning or other stderr output in a cell. --smoke caps the iterations of the slow
       # notebooks: this job checks that they run, not that the solvers converge.
       - run: uv run --no-sync python scripts/execute_notebooks.py --smoke

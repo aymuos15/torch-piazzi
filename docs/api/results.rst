@@ -8,9 +8,9 @@ Every solver and wrapper returns an :class:`OptimizeResult`, and passes an
 ready-made callback that prints them.
 
 .. autoclass:: OptimizeResult
-   :no-members:
+   :members: evaluation_cost
 
 .. autoclass:: IterationInfo
-   :no-members:
+   :members: evaluation_cost
 
 .. autofunction:: print_progress

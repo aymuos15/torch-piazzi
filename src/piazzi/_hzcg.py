@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -33,6 +34,8 @@ STEP_GROWTH = 2.0
 # Require a tighter gradient while progressing than at a failed uncapped search.
 GRADIENT_PROGRESS_EPS = 0.25
 GRADIENT_ROUNDOFF_EPS = 4.0
+# Earlier iterates kept to detect a cycle: an accepted point equal to one of them stops the run.
+CYCLE_MEMORY = 8
 
 
 def _host_scalars(*values: torch.Tensor) -> list[float]:
@@ -106,7 +109,8 @@ def hzcg(
     -1 / (norm(d) * min(eta, norm(g))))``. A degenerate curvature denominator or
     a non-descent direction restarts from steepest descent. The method keeps a
     fixed number of vectors between iterations, without a Hessian or curvature
-    history. Including the line search's bounded trial cache, storage is
+    history. Including the line search's bounded trial cache and the last
+    ``CYCLE_MEMORY = 8`` iterates and gradients kept to detect a cycle, storage is
     ``O(n * (max_backtracks + 1))``.
 
     Every trial evaluates value and gradient together, counted in ``n_fun_grad``;
@@ -132,7 +136,11 @@ def hzcg(
     accepted step stops as stagnation (``converged=False``) unless the gradient
     test already passed. Optional ``xtol`` applies to the actual accepted movement.
     A failed search or an unchanged point never establishes convergence on its
-    own. Non-finite trial values or gradients are never accepted.
+    own. When an accepted step repeats an earlier step between two consecutive
+    iterates (the approximate Wolfe conditions accept small rises, so the searches
+    can go round a cycle of neighbouring points at the rounding floor), the run
+    stops at the lowest point of the cycle with ``converged=False`` and
+    ``iterates cycle``. Non-finite trial values or gradients are never accepted.
 
     Args:
         fun (Callable): ``fun(x) -> loss`` or, with ``has_aux=True``,
@@ -191,11 +199,13 @@ def hzcg(
             Default: ``False``
 
     Returns:
-        OptimizeResult: the last accepted point, with the shape, dtype and device
+        OptimizeResult: the last accepted point (the lowest point of the cycle after
+        ``iterates cycle``), with the shape, dtype and device
         of ``x0``, its loss and auxiliary output, iteration/evaluation counts and
         stopping verdict. Messages include ``gradient below gtol``,
         ``function change below ftol``, ``step below xtol``, ``line search failed``,
-        ``no finite descent direction``, ``stopped by callback`` and ``max_iter reached``.
+        ``no finite descent direction``, ``iterates cycle``, ``stopped by callback`` and
+        ``max_iter reached``.
 
     See Also:
         - :func:`piazzi.minimize`: the high-level interface; use ``method="hzcg"``.
@@ -223,7 +233,7 @@ def hzcg(
         raise ValueError("max_step must be positive")
     check_tolerances(ftol, 0.0 if gtol is None else gtol, xtol)
     callback = with_progress(callback, verbose)
-    x, shape = check_x0(x0)
+    x, shape = check_x0(x0, manifold)
     manifold = scaled_manifold(manifold, x_scale)
     n_fun_grad = 0
     # At most two search budgets: retain a failed conjugate search through its retry.
@@ -308,6 +318,8 @@ def hzcg(
     if message is not None:
         return result(0, True, message)
     last_uncapped_start = None
+    # The latest earlier iterates, (x, f, aux, g), to detect a cycle.
+    recent: deque[tuple[torch.Tensor, torch.Tensor, Any, torch.Tensor]] = deque(maxlen=CYCLE_MEMORY)
     d, conjugate, length = -g, False, initial_length()
     for it in range(max_iter):
         f_start, x_start = f, x
@@ -343,7 +355,7 @@ def hzcg(
                 return result(it + 1, False, "line search failed")
             d, conjugate, length = -g, False, initial_length()
             continue
-        old_g, old_d = g, d
+        old_g, old_d, old_aux = g, d, aux
         x, f, aux, g, new_key, f_new_val, g_max = next_point
         last_uncapped_start = x_start if length < cap else None
         cache[:] = [(new_key, f, aux, g)]
@@ -351,6 +363,26 @@ def hzcg(
         message = stationary(g_max, tolerance, last_uncapped_start)
         if message is not None:
             return result(it + 1, True, message)
+        recent.append((x_start, f_start, old_aux, old_g))
+        # The step just taken, from x_start to x, repeats an earlier step between two consecutive iterates. A single
+        # revisited point is not enough: the direction there depends on the steps before it, and a run can leave it
+        # by another way (NIST's Misra1d from its first start does, and certifies 11 digits later on).
+        points = list(recent)
+        repeat = next(
+            (
+                i
+                for i in range(len(points) - 2)
+                if torch.equal(x, points[i + 1][0]) and torch.equal(x_start, points[i][0])
+            ),
+            None,
+        )
+        if repeat is not None:
+            # The searches went round a cycle (the approximate Wolfe conditions accept a rise within hz_epsilon),
+            # which they would repeat until max_iter, as on NIST problems at their rounding floor (Misra1a, BoxBOD,
+            # ENSO). No point of the cycle passed the gradient test, so this is no certificate: stop without
+            # converging, at the lowest point of the cycle, all already evaluated.
+            x, f, aux, g = min(points[repeat:], key=lambda point: point[1].item())
+            return result(it + 1, False, "iterates cycle")
         if length < cap and function_change_small(ftol, f_val, f_new_val):
             return result(it + 1, False, "function change below ftol")
         f_val = f_new_val

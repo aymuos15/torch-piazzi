@@ -1,9 +1,7 @@
 """Powell's dog-leg trust-region method on user-supplied normal equations.
 
-Modelled on Ceres Solver's ``DoglegStrategy`` (``internal/ceres/dogleg_strategy.cc``). Everything
-except the truncation of the dog-leg path to the trust region (:func:`_traditional_step`,
-:func:`_subspace_step`) is independent of the region's shape, so that other regions (the
-rectangular one of SciPy's ``dogbox``, for bounds) can share the loop.
+Modelled on Ceres Solver's ``DoglegStrategy`` (``internal/ceres/dogleg_strategy.cc``), with its
+traditional (:func:`_traditional_step`) and subspace (:class:`_Subspace`) variants of the step.
 """
 
 from __future__ import annotations
@@ -182,8 +180,9 @@ def dogleg(
     is the method's advantage over Levenberg-Marquardt when the linear solve is expensive.
 
     The trust region is the ellipsoid ``|D s| <= radius``, with ``D = I``, or
-    ``D = sqrt(diag(H))`` with ``damping="marquardt"`` (floored at ``1e-12 * max(diag H)``,
-    as in Ceres Solver). The gain ratio ``rho`` (actual over predicted decrease) drives the
+    ``D = sqrt(abs(diag(H)))`` with ``damping="marquardt"`` (floored at
+    ``1e-12 * max(abs(diag H))``, as in Ceres Solver; the absolute value matters only for an
+    indefinite ``H``). The gain ratio ``rho`` (actual over predicted decrease) drives the
     radius, as in Ceres: a trial is accepted when ``rho > min_gain``, the radius is halved
     after an accepted step with ``rho < 0.25`` and raised to at least three times the step
     after one with ``rho > 0.75``, and halved after a rejected one.
@@ -197,9 +196,13 @@ def dogleg(
     evaluation at that point. That needs a ``value_fun``: without one every trial is a full
     evaluation (counted in ``n_system``), kept if the trial is accepted, so nothing is evaluated twice.
 
-    The Gauss-Newton step is solved with a ridge of ``mu * D^2`` (``mu * mean(diag H)`` for
-    ``D = I``), starting from ``1e-8``: it is raised by a factor of 10 when the solve fails,
-    returns a non-finite step or one that is not a descent direction (up to ``1``, beyond
+    The Gauss-Newton step is solved with a ridge of ``mu * diag(H)``, floored at
+    ``1e-12 * max(abs(diag H))``, for both values of ``damping`` (Ceres's ``mu * diag(J^T J)``);
+    a negative diagonal entry, which only an indefinite ``H`` has, takes ``mu * mean(abs(diag H))``
+    instead, which makes its pivot positive at a large enough ``mu`` unless the entry dominates
+    the diagonal; then the Cauchy step is used. The ridge starts from ``1e-8``: it is raised by
+    a factor of 10 when the solve fails, returns a non-finite step or one that is not a descent
+    direction (until it would reach ``1``, beyond
     which the Cauchy step alone is used), and lowered after every accepted step. Directions
     of non-positive curvature take the steepest-descent step to the trust-region boundary.
 
@@ -308,8 +311,8 @@ def dogleg(
         >>> y = 2 * torch.exp(-3 * t)
         >>> system = piazzi.residual_model(lambda p: p[0] * torch.exp(-p[1] * t) - y)
         >>> res = piazzi.dogleg(system, torch.tensor([1.0, 1.0], dtype=torch.float64))
-        >>> res.x
-        tensor([2.0000, 3.0000], dtype=torch.float64)
+        >>> res.converged, torch.allclose(res.x, torch.tensor([2.0, 3.0], dtype=torch.float64))
+        (True, True)
     """
     if dogleg_type not in ("traditional", "subspace"):
         raise ValueError(f"dogleg_type must be 'traditional' or 'subspace', got {dogleg_type!r}")
@@ -322,8 +325,11 @@ def dogleg(
     check_tolerances(ftol, gtol, xtol)
     callback = with_progress(callback, verbose)
     linear_solver = resolve_linear_solver(linear_solver)
-    x, shape = check_x0(x0)
-    counts = {"sys": 0, "f": 0}
+    x, shape = check_x0(x0, manifold)
+    counts = {"sys": 0, "f": 0, "linear": 0}
+
+    def count_linear(iterations):
+        counts["linear"] += iterations
 
     def eval_sys(xv):
         with torch.no_grad():
@@ -355,9 +361,6 @@ def dogleg(
         counts["f"] += 1
         return loss.detach(), None, None
 
-    def host(t):
-        return transfer(t, solve_device, solve_dtype)
-
     def noise(f_val):
         return 8 * torch.finfo(f.dtype).eps * abs(f_val)
 
@@ -368,7 +371,7 @@ def dogleg(
         return -(torch.dot(gc, d) + 0.5 * torch.dot(d, matvec(Hc, d))).item()
 
     def solve(mc, ridge):
-        return mc._solve(ridge, linear_solver)
+        return mc._solve(ridge, linear_solver, report_iterations=count_linear)
 
     def result(n_iter, converged, message):
         return OptimizeResult(
@@ -377,6 +380,7 @@ def dogleg(
             aux=aux,
             n_iter=n_iter,
             n_system=counts["sys"],
+            n_linear_iter=counts["linear"],
             n_fun=counts["f"],
             converged=converged,
             message=message,
@@ -385,7 +389,17 @@ def dogleg(
     def notify(it, f_start, accepted):
         if callback is None:
             return False
-        info = IterationInfo(it, x.reshape(shape), f, f_start, aux, accepted, n_fun=counts["f"], n_system=counts["sys"])
+        info = IterationInfo(
+            it,
+            x.reshape(shape),
+            f,
+            f_start,
+            aux,
+            accepted,
+            n_fun=counts["f"],
+            n_system=counts["sys"],
+            n_linear_iter=counts["linear"],
+        )
         return bool(callback(info))
 
     mu_state = [MIN_MU]  # the ridge: lowered on acceptance, raised on a failed solve
@@ -395,14 +409,22 @@ def dogleg(
 
         def __init__(self, mc):
             Hc, gc = mc.H, mc.g
-            self.H, self.g = Hc, gc
+            self.H = Hc
             diag = diagonal(Hc)
+            magnitude = diag.abs()
+            floor = max(1e-12 * magnitude.max().item(), torch.finfo(gc.dtype).tiny)
+            # The ridge is relative to each diagonal entry, as in Ceres (mu * diag(J^T J)), whatever the shape of the
+            # trust region: a ridge of mu * mean(diag H) for every variable swamps the curvature of a weakly curved one
+            # next to a stiff one, and shortens every Gauss-Newton step along it. A negative entry (an indefinite H,
+            # which J^T J never is) takes the mean magnitude instead, so that raising mu can make its pivot positive.
+            # A ridge large enough for an entry that dominates the diagonal would over-damp its step: measured, a
+            # unit of 20 * abs(diag_i) cost up to twice the evaluations of the Cauchy steps that the run falls back to.
+            ridge_unit = torch.where(diag < 0, max(magnitude.mean().item(), floor), diag.clamp(min=floor))
             if damping == "identity":
                 self.scale = torch.ones_like(gc)
-                ridge_unit = torch.full_like(gc, max(diag.mean().item(), torch.finfo(gc.dtype).tiny))
             else:
-                self.scale = diag.clamp(min=1e-12 * diag.max().item()).sqrt()
-                ridge_unit = self.scale**2
+                # The magnitude, not diag itself: the square root of a negative entry is NaN.
+                self.scale = magnitude.clamp(min=floor).sqrt()
             self.gs = gc / self.scale
             g_norm2 = torch.dot(self.gs, self.gs).item()
             u = self.gs / self.scale
@@ -458,7 +480,8 @@ def dogleg(
     for it in range(max_iter):
         f_val, f_start = f.item(), f
         if new_model:
-            if not (all_finite(gc) and all_finite(Hc)):
+            # Checks the H read into Hc above (mc caches it), not J: J^T J can overflow where J is finite.
+            if not mc._is_finite():
                 return result(it, False, "gradient or curvature is not finite")
             g_max = gc.abs().max().item()
             if g_max == 0:

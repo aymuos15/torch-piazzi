@@ -3,13 +3,17 @@
 Agarwal, Snavely, Seitz and Szeliski, *Bundle Adjustment in the Large*, ECCV 2010
 (https://grail.cs.washington.edu/projects/bal/). The files are downloaded on first use and cached in the data
 folder (see ``data/README.md``). The problems are named ``"bal.<family>_<cameras>"``, for example
-``"bal.ladybug_49"``, the Ladybug problem with 49 cameras and 7776 points.
+``"bal.ladybug_49"``, the Ladybug problem with 49 cameras and 7776 points. The problems are a subset of the Ladybug,
+Trafalgar, Dubrovnik and Venice families, small enough that :func:`piazzi.schur_solver` solves their normal equations.
 
 The parameters are on a manifold: each camera is a pose in SE(3), stored as a 4 x 4 rigid transform that maps world
 coordinates to camera coordinates, and its three intrinsics (focal length and two radial distortion coefficients),
 then the 3D points. The vector ``x`` is the ambient one, ``19`` numbers per camera (16 for the pose, 3 for the
 intrinsics) followed by 3 per point; ``metadata["unpack"]`` splits it. The problem has the residual blocks, whose
 sparse normal equations are what the solvers of piazzi take.
+
+A bundle adjustment has no certified minimum, so ``optimal_cost`` is ``None``, and ``metadata["best_known_cost"]`` is
+the lowest cost ``0.5 * r.square().sum()`` known from BAL's initial guess, without a robust loss (``BEST_KNOWN_COSTS``).
 """
 
 from __future__ import annotations
@@ -37,10 +41,31 @@ REFERENCE = "Agarwal, Snavely, Seitz and Szeliski, Bundle Adjustment in the Larg
 PROBLEMS = {
     "ladybug_49": ("ladybug", 49, 7776),
     "ladybug_73": ("ladybug", 73, 11032),
-    "ladybug_138": ("ladybug", 138, 19878),
     "trafalgar_21": ("trafalgar", 21, 11315),
-    "trafalgar_39": ("trafalgar", 39, 18060),
+    "trafalgar_50": ("trafalgar", 50, 20431),
     "dubrovnik_16": ("dubrovnik", 16, 22106),
+    "dubrovnik_88": ("dubrovnik", 88, 64298),
+    "ladybug_138": ("ladybug", 138, 19878),
+    "venice_52": ("venice", 52, 64053),
+}
+
+# name -> the lowest cost known from BAL's initial guess, 0.5 * |r|^2 without a robust loss, to 10 digits. Each is the
+# end of a run of piazzi's Levenberg-Marquardt with the Schur solver in float64 (damping="marquardt", max_step=1e3,
+# up to 500 iterations for the subset of the slow test, 300 for the larger problems), stopped by its own convergence
+# test unless noted, and no lower than any run of tests/bal_benchmark.py. scripts/bal_baseline.py reports a run
+# that ends lower: update the value then. A problem without an entry (one just added, before its first long run)
+# has None.
+BEST_KNOWN_COSTS = {
+    "ladybug_49": 13344.30081,  # after 500 iterations, not converged: the slowest of the subset
+    "ladybug_73": 17099.47197,
+    "trafalgar_21": 30378.63580,
+    "trafalgar_50": 51609.14105,
+    # Ceres Solver's bundle_adjuster reaches 1.803391e+04 from 4.185660e+06, the initial cost here too (the example
+    # of Solver::Summary::FullReport() in http://ceres-solver.org/solving_faqs.html, Ceres 2.3).
+    "dubrovnik_16": 18033.90348,
+    "dubrovnik_88": 288345.8975,  # after 300 iterations, not converged
+    "ladybug_138": 59386.90873,  # dogleg of tests/bal_benchmark.py (100 iterations, not converged), below LM after 300
+    "venice_52": 253546.3149,  # after 300 iterations, not converged
 }
 
 
@@ -165,6 +190,7 @@ def _build(name: str, dtype: torch.dtype, device: torch.device | str | None) -> 
         "n_cameras": n_cameras,
         "n_points": n_points,
         "n_observations": len(points_2d),
+        "best_known_cost": BEST_KNOWN_COSTS.get(name),  # None until one is computed
         "unpack": partial(unpack, n_cameras=n_cameras, n_points=n_points),
         "camera_params": camera_params,
         "points_3d": points_3d,

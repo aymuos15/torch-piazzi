@@ -55,13 +55,16 @@ class _BlockManifold(Manifold):
 
     def minus(self, y, x):
         # The tangent vectors at x that reach y, one per block: they come back in the tangent layout.
+        return self._apply(lambda m: m.minus, y, x)
+
+    def project(self, x):
+        # Once per solve, outside vmap: each group's manifold projects its blocks as one batch (n, *shape).
         out, offset = [], 0
         for g in self.groups:
-            yb = y.reshape(-1)[offset : offset + g.n * g.size].reshape(g.n, *g.shape)
             xb = x.reshape(-1)[offset : offset + g.n * g.size].reshape(g.n, *g.shape)
-            out.append(torch.vmap(g.manifold.minus)(yb, xb).reshape(-1))
+            out.append(g.manifold.project(xb).reshape(-1))
             offset += g.n * g.size
-        return torch.cat(out)
+        return torch.cat(out).reshape(x.shape)
 
     def entry_scale(self, x):
         return self._apply(lambda m: m.entry_scale, x).reshape(x.shape)
@@ -160,9 +163,7 @@ class ResidualBlocks:
         f_scale: float = 1.0,
         curvature: str = "irls",
     ):
-        check_loss(loss, f_scale)
-        if curvature not in ("irls", "scipy"):
-            raise ValueError(f"curvature must be 'irls' or 'scipy', got {curvature!r}")
+        check_loss(loss, f_scale, curvature=curvature)
         if not groups:
             raise ValueError("groups must not be empty")
         self._groups = []
@@ -192,12 +193,12 @@ class ResidualBlocks:
             if idx.is_floating_point():
                 raise ValueError(f"index[{k}] must be an integer tensor")
             group = self._groups[args[k]]
-            if n_obs and (int(idx.min()) < 0 or int(idx.max()) >= group.n):
+            if int(idx.min()) < 0 or int(idx.max()) >= group.n:
                 raise ValueError(f"index[{k}] has entries outside the {group.n} blocks of its group")
         for k, d in enumerate(data):
             if d.shape[:1] != (n_obs,):
                 raise ValueError(f"data[{k}] must have {n_obs} rows (one per observation), got shape {tuple(d.shape)}")
-        self._residual, self._arguments, self._n_obs = residual, args, n_obs
+        self._residual, self._arguments = residual, args
         self._index, self._data = tuple(index), tuple(data)
         self._loss, self._f_scale, self._curvature = loss, f_scale, curvature
         self._ambient = [sum(g.n * g.size for g in self._groups[:i]) for i in range(len(self._groups))]
@@ -285,7 +286,10 @@ class ResidualBlocks:
             jac, r = torch.vmap(torch.func.jacfwd(moved, argnums=0, has_aux=True), in_dims=(None, 0, 0))(
                 zeros, blocks, data
             )
-        return r, list(jac)
+        # pytorch/pytorch#207479: a residual that combines a 0-d float32 tensor with a Python scalar gets float64
+        # tangents under jacfwd. Cast the Jacobians to the residuals' dtype; remove when #207479 is fixed in a PyTorch
+        # release (see docs/contributing.md).
+        return r, [j if j.dtype == r.dtype else j.to(r.dtype) for j in jac]
 
     def _residuals(self, x: torch.Tensor) -> torch.Tensor:
         blocks = self._blocks(x)
