@@ -53,7 +53,8 @@ PROBLEMS = {
 # end of a run of piazzi's Levenberg-Marquardt with the Schur solver in float64 (damping="marquardt", max_step=1e3,
 # up to 500 iterations for the subset of the slow test, 300 for the larger problems), stopped by its own convergence
 # test unless noted, and no lower than any run of tests/bal_benchmark.py. scripts/bal_baseline.py reports a run
-# that ends lower: update the value then.
+# that ends lower: update the value then. A problem without an entry (one just added, before its first long run)
+# has None.
 BEST_KNOWN_COSTS = {
     "ladybug_49": 13344.30081,  # after 500 iterations, not converged: the slowest of the subset
     "ladybug_73": 17099.47197,
@@ -187,7 +188,7 @@ def _build(name: str, dtype: torch.dtype, device: torch.device | str | None) -> 
         "n_cameras": n_cameras,
         "n_points": n_points,
         "n_observations": len(points_2d),
-        "best_known_cost": BEST_KNOWN_COSTS[name],
+        "best_known_cost": BEST_KNOWN_COSTS.get(name),  # None until one is computed
         "unpack": partial(unpack, n_cameras=n_cameras, n_points=n_points),
         "camera_params": camera_params,
         "points_3d": points_3d,

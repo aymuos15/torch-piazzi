@@ -1,7 +1,7 @@
 """The Bundle Adjustment in the Large benchmark of the regression test: piazzi's solvers on the BAL subset.
 
 The problems are those of ``piazzi.benchmark`` (``bal.*``), from their one start, BAL's initial guess, in two tiers:
-``PROBLEMS``, the subset of the slow test (a few minutes in all), and ``LARGE_PROBLEMS``, the very slow tier (about ten
+``PROBLEMS``, the subset of the slow test (a few minutes in all), and ``LARGE_PROBLEMS``, the very slow tier (up to ten
 minutes per run: :func:`piazzi.schur_solver` makes ``V^-1 W^T`` dense, which costs points times cameras).
 
 Every solver is a method of :func:`piazzi.least_squares_system` on the problem's sparse normal equations, on its
@@ -115,6 +115,11 @@ def cost_digits(problem: piazzi.benchmark.BenchmarkProblem, cost: float) -> floa
     if not math.isfinite(cost):
         return 0.0
     best = problem.metadata["best_known_cost"]
+    if best is None:
+        raise ValueError(
+            f"{problem.name} has no best known cost: add one to BEST_KNOWN_COSTS in src/piazzi/benchmark/_bal.py "
+            "(the lowest cost of a long run, see the comment there) before benchmarking it"
+        )
     excess = (cost - best) / best
     return MAX_DIGITS if excess <= 0 else min(max(-math.log10(excess), 0.0), MAX_DIGITS)
 

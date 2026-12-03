@@ -3,7 +3,7 @@
 Usage: uv run python scripts/bal_baseline.py [--large] [--device DEVICE] [--dtype DTYPE] [--placement PLACEMENT]
 
 Runs every solver of tests/bal_benchmark.py on the subset of BAL problems of the slow test (about six minutes; the
-files are downloaded the first time), or with --large on the problems of the very slow tier (more than an hour), writes
+files are downloaded the first time), or with --large on the problems of the very slow tier (about 45 minutes), writes
 their runs into the baseline, keeping those of the other tier, and prints what changed. Review the changes before
 committing: a run that is no longer solved (BROKEN) is a regression to explain in the commit message,
 and a confirmed improvement (FIXED, more digits, fewer evaluations) is to be recorded by committing the new baseline
@@ -49,6 +49,10 @@ def main() -> int:
     new = {}
     for problem in problems:
         best = piazzi.benchmark.get_problem(problem).metadata["best_known_cost"]
+        if best is None:
+            parser.error(
+                f"{problem} has no best known cost: add one to BEST_KNOWN_COSTS in src/piazzi/benchmark/_bal.py."
+            )
         for solver in bench.SOLVERS:
             for start in bench.STARTS:
                 k = bench.key(solver, problem, start)

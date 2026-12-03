@@ -4,7 +4,7 @@ Run it with ``uv run pytest -m slow tests/test_bal_benchmark.py`` (about six min
 the first time) after a change that could alter how a solver behaves on a large sparse problem: the solvers on a
 manifold, the Schur solver, :class:`piazzi.ResidualBlocks`, the stopping rules. See AGENTS.md. The runs on the large
 problems are marked ``very_slow`` instead, which ``-m slow`` leaves out: ``uv run pytest -m very_slow
-tests/test_bal_benchmark.py`` runs them (more than an hour), for a change to the Schur solver or the residual blocks
+tests/test_bal_benchmark.py`` runs them (about 45 minutes), for a change to the Schur solver or the residual blocks
 that could behave differently at scale.
 
 By default the runs are on the CPU in float64. ``--bal-device``, ``--bal-dtype`` and ``--bal-placement`` run them
@@ -26,8 +26,12 @@ to keep it: see AGENTS.md.
 
 from __future__ import annotations
 
+import types
+
 import bal_benchmark as bench
 import pytest
+
+import piazzi.benchmark
 
 DIGITS_SLACK = 1.0  # digits a solved run may lose, for platform differences in rounding
 MARGIN = 5.0  # a run with more digits than this must keep this many, so that it stays solved
@@ -69,7 +73,6 @@ def baseline(config) -> dict[str, dict]:
     return runs
 
 
-@pytest.mark.slow
 def test_baseline_covers_the_benchmark(config, baseline):
     """Adding a solver or a problem needs a regenerated baseline (of the default configuration; one of another
     configuration may hold only the runs that were made)."""
@@ -120,3 +123,23 @@ def test_an_error_of_a_solver_is_not_a_skip(monkeypatch):
             test_no_regression("lm|bal.ladybug_49|1", bench.DEFAULT, {"lm|bal.ladybug_49|1": {"lre": 12.0}})
     except pytest.skip.Exception as skip:
         pytest.fail(f"an error of the solver was reported as a skip: {skip}")
+
+
+def test_a_problem_without_a_best_known_cost_says_so():
+    """A BAL problem just added, before its first long run, has no best known cost: scoring it must say what to do,
+    not fail with a TypeError on None."""
+    problem = types.SimpleNamespace(name="bal.new_1", metadata={"best_known_cost": None})
+    with pytest.raises(ValueError, match="no best known cost: add one to BEST_KNOWN_COSTS"):
+        bench.cost_digits(problem, 1.0)
+
+
+def test_a_missing_best_known_cost_is_none(monkeypatch):
+    """get_problem must not fail with a KeyError on a BAL problem without an entry in BEST_KNOWN_COSTS."""
+    np = pytest.importorskip("numpy")  # not a required dependency: only reading a BAL file needs it
+    from piazzi.benchmark import _bal
+
+    monkeypatch.delitem(_bal.BEST_KNOWN_COSTS, "ladybug_49")
+    camera = [0.01, 0.02, 0.03, 0.1, 0.2, 0.3, 500.0, 0.0, 0.0]  # BAL's 9 parameters of one camera
+    data = (np.array([camera]), np.array([[0.0, 0.0, -10.0]]), np.array([0]), np.array([0]), np.array([[1.0, 2.0]]))
+    monkeypatch.setattr(_bal, "read_bal_data", lambda name: data)
+    assert piazzi.benchmark.get_problem("bal.ladybug_49").metadata["best_known_cost"] is None

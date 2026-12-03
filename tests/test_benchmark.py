@@ -254,8 +254,14 @@ def test_every_bal_problem_has_its_sizes_checked():
     assert set(BAL_SIZES) == set(piazzi.benchmark.list_problems("bal"))
 
 
-@needs_data
-@pytest.mark.parametrize("name", sorted(BAL_SIZES))
+def _bal_tier(name):
+    """The marker of the BAL tier of ``name``: the large problems are downloaded only by ``-m very_slow``."""
+    import bal_benchmark  # tests/bal_benchmark.py, the tiers of the BAL benchmark
+
+    return pytest.mark.very_slow if name in bal_benchmark.LARGE_PROBLEMS else needs_data
+
+
+@pytest.mark.parametrize("name", [pytest.param(name, marks=_bal_tier(name)) for name in sorted(BAL_SIZES)])
 def test_bal_sizes_and_best_known_cost(name):
     """The sizes are those of the BAL file name, and the best known cost is below the initial cost."""
     from piazzi.benchmark import _bal

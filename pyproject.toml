@@ -107,7 +107,7 @@ testpaths = ["tests", "src"]
 addopts = "--doctest-modules -m 'not slow and not very_slow'"
 markers = [
     "slow: slow regression benchmarks, run on demand with -m slow (minutes; see AGENTS.md)",
-    "very_slow: the large-problem tier of the regression benchmarks, run on demand with -m very_slow (an hour or more)",
+    "very_slow: the large-problem tier of the regression benchmarks, run on demand with -m very_slow (about 45 minutes)",
 ]
 filterwarnings = ["error"]
 
