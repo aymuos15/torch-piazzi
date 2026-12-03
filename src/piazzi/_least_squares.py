@@ -436,8 +436,14 @@ def least_squares(
     if x_scale is not None and method == "trf":
         raise ValueError("x_scale is not supported by method='trf'; it scales its variables itself (see damping)")
     if jacobian_mode == "products":
-        solver = resolve_linear_solver(kwargs.get("linear_solver"))
-        if {"J", "J_dense", "r"}.intersection(getattr(solver, "requires", ())):
+        chosen = kwargs.get("linear_solver")
+        # "qr" and "lsmr" are named here rather than resolved: resolving "lsmr" imports an optional dependency
+        needs_jacobian = chosen in ("qr", "lsmr")
+        if not needs_jacobian and not isinstance(chosen, str):
+            needs_jacobian = bool(
+                {"J", "J_dense", "r"}.intersection(getattr(resolve_linear_solver(chosen), "requires", ()))
+            )
+        if needs_jacobian:
             raise ValueError("jacobian_mode='products' cannot use a linear solver that requires J or r")
     scaled = scaled_manifold(manifold, x_scale)
     if jac is None:  # autodiff through the scaled manifold gives the Jacobian in the scaled variables directly
