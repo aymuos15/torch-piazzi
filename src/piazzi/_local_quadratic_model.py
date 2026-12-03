@@ -482,8 +482,3 @@ def _checked_diag(diag: torch.Tensor, n: int) -> torch.Tensor:
     if diag.numel() != n:
         raise ValueError(f"diag has {diag.numel()} entries, the model has {n} variables")
     return diag
-
-
-def system_loss(out: Any) -> torch.Tensor:
-    """The loss of what a ``system`` returned (a model, or a tuple whose first element is the loss)."""
-    return out.loss if isinstance(out, LocalQuadraticModel) else out[0]

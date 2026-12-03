@@ -115,9 +115,7 @@ def residual_model(
         - :func:`piazzi.least_squares_system`: solves a system, from this builder or written by hand, with any method.
         - :func:`piazzi.robust_weights`: the weighting of a robust loss, for a system written by hand.
     """
-    check_loss(loss, f_scale)
-    if curvature not in ("irls", "scipy"):
-        raise ValueError(f"curvature must be 'irls' or 'scipy', got {curvature!r}")
+    check_loss(loss, f_scale, curvature=curvature)
     robust = loss != "linear"
     if jacobian_mode not in ("forward", "products"):
         raise ValueError(f"jacobian_mode must be 'forward' or 'products', got {jacobian_mode!r}")
@@ -166,6 +164,12 @@ def residual_model(
                     plus = manifold.plus
                     J, extra = torch.func.jacfwd(lambda d: flat(plus(x, d)), has_aux=True)(delta)
         r, aux = extra[0], (rebuild(extra[1]) if has_aux else None)
+        if J.dtype != r.dtype:
+            # pytorch/pytorch#207479: under jacfwd, a 0-d float32 tensor combined with a Python scalar (as in
+            # 1e4 * x[0] * x[1] - 1.0) gets a float64 tangent, so J comes out float64 for float32 residuals and the
+            # products with r fail. The float64 tangent is only more precise: cast it to the residuals' dtype.
+            # Remove when #207479 is fixed in a PyTorch release (see docs/contributing.md).
+            J = J.to(r.dtype)
         return weighted_model(r, J, aux)
 
     def model_from_products(flat, point, rebuild):
@@ -237,6 +241,8 @@ def _dispatch(
     system: Callable, x0: torch.Tensor, *, method: str, has_aux: bool, manifold: Manifold | None, bounds, **kwargs
 ) -> OptimizeResult:
     """Run the solver that ``method`` names, for :func:`least_squares` and :func:`least_squares_system`."""
+    if method in ("trf", "dogleg") and any(k in kwargs for k in ("line_search", "gll_memory", "zh_eta")):
+        raise ValueError(f"line_search, gll_memory and zh_eta need method='gn': method={method!r} has no line search")
     if method == "trf":
         if manifold is not None:
             raise ValueError("method='trf' does not support a manifold")
