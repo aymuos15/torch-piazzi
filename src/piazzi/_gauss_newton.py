@@ -225,8 +225,11 @@ def gauss_newton(
             ``torchsparsegradutils``) for a sparse one.
         inexact_linear (bool, optional): relax the built-in iterative solver's relative
             tolerance to ``0.1 * sqrt(min(1, g_max / initial_g_max))`` when that is looser
-            than its configured tolerance. Requires an explicit built-in iterative ``linear_solver``.
-            Check distance with the uncapped undamped solve at the original tolerance. In LM,
+            than its configured tolerance (as the relative residual of CG and iterative Schur,
+            and as ``atol`` and ``btol`` of LSMR); it never tightens a solve beyond that tolerance.
+            Requires an explicit built-in iterative ``linear_solver``. Check distance with the
+            uncapped undamped solve at the original tolerance, or, where that solve leaves a
+            large normal-equation residual (a singular ``H``), with the lightly ridged one. In LM,
             reject a loss increase even at the rounding floor.
             Default: ``False``
         callback (Callable, optional): called with an :class:`piazzi.IterationInfo` after
@@ -400,15 +403,18 @@ def gauss_newton(
     def gauss_newton_step(mc):
         """The lightly ridged Gauss-Newton descent step, or None if unavailable."""
         if inexact_linear:
-            # Even a light ridge can hide a large error in a weakly constrained direction.
+            # Even a light ridge can hide a large error in a weakly constrained direction, so the undamped step is
+            # tried first, and trusted only with a small normal-equation residual. Where it has none (a singular
+            # or very ill-conditioned H), the lightly ridged step below, solved at the configured tolerance as
+            # without inexact_linear, is the estimate.
             try:
                 d = descent_or_none(mc.g, solve(mc, 0.0, cap_step=False))
             except LINALG_ERROR:
-                return None
-            if d is None:
-                return None
-            residual = torch.linalg.vector_norm(mc.matvec(d) + mc.g)
-            return d if residual <= DISTANCE_RESIDUAL_TOLERANCE * torch.linalg.vector_norm(mc.g) else None
+                d = None
+            if d is not None:
+                residual = torch.linalg.vector_norm(mc.matvec(d) + mc.g)
+                if residual <= DISTANCE_RESIDUAL_TOLERANCE * torch.linalg.vector_norm(mc.g):
+                    return d
         ridge = check_ridge * (curvature_scale(mc, "mean") if damping == "identity" else 1.0)
         try:
             d = solve(mc, ridge, current=True)
