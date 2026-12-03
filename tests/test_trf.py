@@ -326,7 +326,7 @@ def test_a_singular_h_in_the_subspace_solver_does_not_crash():
     LinAlgError instead of falling back to a ridged solve or the Cauchy step."""
     import piazzi.benchmark
 
-    gulf = piazzi.benchmark.get_problem("mgh.pb11")
+    gulf = piazzi.benchmark.get_problem("mgh.pb11", bounded=True)
     for trial in (1, 2):
         res = run(gulf.fun, gulf.starts[trial], gulf.bounds, tr_solver="subspace", step_tol=1e-12, max_iter=1000)
         assert torch.isfinite(res.fun), res.message

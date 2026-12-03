@@ -37,9 +37,20 @@ print(res.x, res.message)  # tensor([2.5026, 1.3005]) step below step_tol; loss=
 
 For independent fits with supplied Jacobians, see the [batched example](https://cai4cai.github.io/torch-piazzi/guide/least-squares.html#independent-batched-fits).
 
+For a scalar objective, choose a method through `minimize`, for example Hager-Zhang nonlinear conjugate gradients:
+
+```python
+res = piazzi.minimize(
+    lambda x: 100 * (x[1] - x[0] ** 2) ** 2 + (1 - x[0]) ** 2,
+    torch.tensor([-1.2, 1.0]),
+    method="hzcg",
+    options={"max_iter": 500},
+)
+```
+
 ## Features
 
-- **[Solvers](https://cai4cai.github.io/torch-piazzi/guide/solvers.html):** L-BFGS (and dense BFGS for problems with few variables) with an Armijo, strong Wolfe or Hager-Zhang line search that counts every evaluation, Gauss-Newton, Levenberg-Marquardt and Powell's dog-leg trust region (Ceres's traditional and subspace variants), Trust Region Reflective with bound constraints for `least_squares` and L-BFGS-B for `minimize`, and SciPy-style `least_squares` and `minimize`.
+- **[Solvers](https://cai4cai.github.io/torch-piazzi/guide/solvers.html):** L-BFGS (and dense BFGS for problems with few variables) with an Armijo, strong Wolfe or Hager-Zhang line search that counts every evaluation, Hager-Zhang nonlinear conjugate gradients (HZCG), Gauss-Newton, Levenberg-Marquardt and Powell's dog-leg trust region (Ceres's traditional and subspace variants), Trust Region Reflective with bound constraints for `least_squares` and L-BFGS-B for `minimize`, and SciPy-style `least_squares` and `minimize`.
 - **[Robust losses](https://cai4cai.github.io/torch-piazzi/guide/least-squares.html):** SciPy's losses or any PyTorch `rho(z)`, with IRLS or SciPy curvature.
 - **[Batched fits](https://cai4cai.github.io/torch-piazzi/guide/least-squares.html#independent-batched-fits):** dense Levenberg-Marquardt with independent damping and stopping for each fit.
 - **[Separable problems](https://cai4cai.github.io/torch-piazzi/guide/separable.html):** variable projection eliminates the parameters a model is linear in, and correlation maximisation an unknown gain and offset, as residuals for `least_squares`.
@@ -47,7 +58,7 @@ For independent fits with supplied Jacobians, see the [batched example](https://
 - **[Manifolds](https://cai4cai.github.io/torch-piazzi/guide/manifolds.html):** keep rotations and poses on SO(3) and SE(3), as Ceres's `Manifold` does, with batched exp/log maps.
 - **[Large sparse problems](https://cai4cai.github.io/torch-piazzi/guide/sparse.html):** sparse normal equations (assembled from residual blocks) or matrix-free products, conjugate gradients, QR or LSMR on the Jacobian, a Schur complement for bundle adjustment, and custom linear solvers.
 - **[Devices and precision](https://cai4cai.github.io/torch-piazzi/guide/devices-precision.html):** run the objective in float32 on CUDA or Apple MPS, and solve the normal equations in float64 on the CPU or on the GPU.
-- **[Benchmark problems](https://cai4cai.github.io/torch-piazzi/guide/benchmark.html):** `piazzi.benchmark.get_problem("nist.strd.MGH09")` gives the 27 NIST StRD problems, the bounded Moré-Garbow-Hillstrom problems, a bundle adjustment on SE(3) and SciPy's test problems, with starting points, bounds and known optima, and scores a result in correct digits.
+- **[Benchmark problems](https://cai4cai.github.io/torch-piazzi/guide/benchmark.html):** `piazzi.benchmark.get_problem("nist.strd.MGH09")` gives the 27 NIST StRD problems, the 35 Moré-Garbow-Hillstrom problems, a bundle adjustment on SE(3) and SciPy's test problems, with starting points, bounds and known optima, and scores a result in correct digits.
 - **[`torch.optim` optimisers](https://cai4cai.github.io/torch-piazzi/guide/torch-optim.html)** and **[SciPy, PyPose and pytorch-minimize backends](https://cai4cai.github.io/torch-piazzi/guide/backends.html)** behind the same interface, to compare methods on the same problem.
 
 ## Notebooks

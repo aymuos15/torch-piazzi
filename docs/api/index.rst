@@ -40,6 +40,7 @@ assemble yourself, :func:`least_squares_system` chooses the method by name.
    trf
    lbfgs
    bfgs
+   hzcg
    residual_model
    ResidualBlocks
    LocalQuadraticModel

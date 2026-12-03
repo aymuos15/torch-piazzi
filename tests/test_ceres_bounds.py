@@ -51,28 +51,29 @@ def solve(solver, fun, x0, bounds):
     )
 
 
-# Problems this port does not solve, per solver.
-GULF = "Gulf (as Ceres writes the residual): every solver here stops in a local minimum above the optimum"
+# Runs that this port does not solve: (solver, problem, trial) -> why.
+GULF = "Gulf from a far start: the cost is flat there (exp(-large)) and the solver stops above the optimum"
 WOOD = "Wood: L-BFGS-B with an Armijo search ends in another local minimum (SciPy's, with a Wolfe search, does not)"
 POWELL = "Powell badly scaled from a start on the bounds: SciPy's L-BFGS-B also stops far from the optimum"
 XFAIL = {
-    ("trf-exact", "mgh.pb11"): GULF,
-    ("trf-subspace", "mgh.pb11"): GULF,
-    ("lbfgs", "mgh.pb11"): GULF,
-    ("lbfgs", "mgh.pb14"): WOOD,
+    ("trf-exact", "mgh.pb11", 2): GULF,
+    ("trf-subspace", "mgh.pb11", 2): GULF,
+    ("lbfgs", "mgh.pb11", 1): GULF,
+    ("lbfgs", "mgh.pb11", 2): GULF,
+    ("lbfgs", "mgh.pb3", 0): POWELL,
+    **{("lbfgs", "mgh.pb14", trial): WOOD for trial in (0, 1, 2)},
 }
-XFAIL_TRIAL0 = {("lbfgs", "mgh.pb3"): POWELL}
 
 
-# The bounded problems of the family: the unbounded Rosenbrock problem (an alias of mgh.pb1) is not one of them.
-BOUNDED = [n for n in piazzi.benchmark.list_problems("mgh") if piazzi.benchmark.get_problem(n).bounds is not None]
+# The ten problems that Gay gave bounds to (get_problem(name, bounded=True)).
+BOUNDED = [f"mgh.pb{k}" for k in (3, 4, 5, 7, 9, 11, 12, 14, 16, 18)]
 
 
 def cases():
     for solver in SOLVERS:
         for name in BOUNDED:
             for trial in (0, 1, 2):
-                reason = XFAIL.get((solver, name)) or (XFAIL_TRIAL0.get((solver, name)) if trial == 0 else None)
+                reason = XFAIL.get((solver, name, trial))
                 marks = [pytest.mark.xfail(reason=reason, raises=AssertionError, strict=True)] if reason else []
                 yield pytest.param(solver, name, trial, id=f"{solver}-{name}-t{trial}", marks=marks)
 
@@ -80,7 +81,7 @@ def cases():
 @pytest.mark.parametrize(("solver", "name", "trial"), list(cases()))
 def test_more_garbow_hillstrom_with_bounds(solver, name, trial):
     """Ceres: examples/more_garbow_hillstrom.cc, the constrained problems (solved at 4 correct digits)."""
-    problem = piazzi.benchmark.get_problem(name)
+    problem = piazzi.benchmark.get_problem(name, bounded=True)
     assert problem.bounds is not None
     res = solve(solver, problem.fun, problem.starts[trial], problem.bounds)
     assert problem.log_relative_error(res.fun.item()) >= 4.0, (res.message, res.fun.item())

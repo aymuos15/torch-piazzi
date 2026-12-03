@@ -15,10 +15,11 @@ the canonical names with their aliases.
    * - Family
      - Problems
    * - ``mgh``
-     - The bounded problems of Moré, Garbow and Hillstrom, as in Ceres Solver: ``"mgh.pb3"``, ``"mgh.pb4"``,
-       ``"mgh.pb5"``, ``"mgh.pb7"``, ``"mgh.pb9"``, ``"mgh.pb11"``, ``"mgh.pb12"``, ``"mgh.pb14"``, ``"mgh.pb16"``
-       and ``"mgh.pb18"``, from the three starts of the paper. Problem 1, Rosenbrock, is ``"mgh.pb1"``, an alias of
-       ``"scipy.rosen"``.
+     - The 35 problems of Moré, Garbow and Hillstrom, with the numbering of the paper (``"mgh.pb2"`` to
+       ``"mgh.pb35"``; problem 1, Rosenbrock, is ``"mgh.pb1"``, an alias of ``"scipy.rosen"``), with the starts
+       ``x0``, ``10 x0`` and ``100 x0``, the minimum of the paper, and parameters for the variable sizes (``m``,
+       ``n``). Ten of them also have the bounds of Gay and the constrained optimum of Ceres Solver:
+       ``get_problem("mgh.pb12", bounded=True)``.
    * - ``nist.strd``
      - The 27 nonlinear regression problems of the NIST Statistical Reference Datasets, by NIST's names
        (``"nist.strd.MGH09"``), with certified parameters. The data files are downloaded on first use.
