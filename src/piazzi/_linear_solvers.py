@@ -505,6 +505,23 @@ class _LSMRSolver:
         return y if scale is None else y / scale
 
 
+def _check_arrow(n_eliminate: int, block_size: int) -> None:
+    """Raise a :class:`ValueError` unless ``n_eliminate`` is a positive multiple of a positive ``block_size``."""
+    if block_size < 1:
+        raise ValueError(f"block_size must be at least 1, got {block_size!r}")
+    if n_eliminate < block_size or n_eliminate % block_size:
+        raise ValueError(f"n_eliminate must be a positive multiple of block_size={block_size}, got {n_eliminate!r}")
+
+
+def _damped_block_inverse(V: torch.Tensor, damping: torch.Tensor) -> torch.Tensor:
+    """The inverses of the blocks ``V`` ``(n_p, b, b)`` with ``damping`` ``(n_p * b,)`` added to their diagonals."""
+    n_p, b = V.shape[0], V.shape[1]
+    V = V.clone()
+    idx = torch.arange(b, device=V.device)
+    V[:, idx, idx] += damping.reshape(n_p, b)
+    return torch.linalg.inv(V)
+
+
 def _read_arrow(H: torch.Tensor, n_e: int, b: int):
     """The entries of an arrow-shaped ``H`` as stored, the number of kept variables and the blocks ``V`` (summed).
 
@@ -577,10 +594,7 @@ def schur_solver(n_eliminate: int, block_size: int = 3) -> LinearSolver:
         >>> torch.allclose(step, exact)
         True
     """
-    if block_size < 1:
-        raise ValueError(f"block_size must be at least 1, got {block_size!r}")
-    if n_eliminate < block_size or n_eliminate % block_size:
-        raise ValueError(f"n_eliminate must be a positive multiple of block_size={block_size}, got {n_eliminate!r}")
+    _check_arrow(n_eliminate, block_size)
     return _SchurSolver(n_eliminate, block_size)
 
 
@@ -683,10 +697,7 @@ class _SchurSolver:
         n_r, n_p, b = U0.shape[0], V0.shape[0], self.block_size
         g_c, g_p = model.g[:n_r], model.g[n_r:]
         U = U0 + torch.diag(damping[:n_r])
-        V = V0.clone()
-        diagonal_of_blocks = torch.arange(b, device=V.device)
-        V[:, diagonal_of_blocks, diagonal_of_blocks] += damping[n_r:].reshape(n_p, b)
-        V_inv = torch.linalg.inv(V)  # n_p small blocks at once
+        V_inv = _damped_block_inverse(V0, damping[n_r:])  # n_p small blocks at once
         # Subtract once: individually subtracting many small terms from U loses them in float32.
         S = torch.zeros_like(U)
         _point_contributions(S, V_inv, cross, retained, groups)
@@ -771,10 +782,7 @@ def iterative_schur_solver(
 
     .. _torchsparsegradutils: https://github.com/cai4cai/torchsparsegradutils
     """
-    if block_size < 1:
-        raise ValueError(f"block_size must be at least 1, got {block_size!r}")
-    if n_eliminate < block_size or n_eliminate % block_size:
-        raise ValueError(f"n_eliminate must be a positive multiple of block_size={block_size}, got {n_eliminate!r}")
+    _check_arrow(n_eliminate, block_size)
     if not tol > 0:
         raise ValueError(f"tol must be positive, got {tol!r}")
     if isinstance(preconditioner, ModelPreconditioner):
@@ -858,10 +866,7 @@ class _IterativeSchurSolver:
         n_r, n_p, b = U.shape[0], V0.shape[0], self.block_size
         g_c, g_p = model.g[:n_r], model.g[n_r:]
         d_c_damp = damping[:n_r]
-        V = V0.clone()
-        idx = torch.arange(b, device=V.device)
-        V[:, idx, idx] += damping[n_r:].reshape(n_p, b)
-        V_inv = torch.linalg.inv(V)
+        V_inv = _damped_block_inverse(V0, damping[n_r:])
 
         def v_inv(x):  # V^-1 x for x of shape (n_e,) or (n_e, k)
             y = x.reshape(n_p, b, -1)
