@@ -324,22 +324,25 @@ def so3_exp(omega: torch.Tensor) -> torch.Tensor:
 def _orthonormalise(M: torch.Tensor, R: torch.Tensor) -> torch.Tensor:
     """One Newton-Schulz step of the polar decomposition: pulls a nearly orthogonal ``M`` back onto SO(3).
 
-    ``1.5 M - 0.5 M M^T M``. If ``M = Q (I + E)`` with ``Q`` orthogonal and ``E`` small and symmetric, the result is
-    ``Q (I - 1.5 E^2 + O(E^3))``: the error is squared, so applied after every update it keeps a rotation orthogonal to
-    working precision instead of letting rounding errors accumulate. At an orthogonal ``M`` its derivative is the
-    orthogonal projection onto the tangent space (it keeps ``M S`` for skew ``S`` and removes ``M Y`` for symmetric
-    ``Y``), so the derivative of ``plus`` at ``delta = 0`` is unchanged. It commutes with rotations on either side and
-    keeps the sign of the determinant. Unlike an SVD it has finite forward-mode derivatives at a rotation (whose
-    singular values are all 1), no branches and no host sync, and costs two ``(3, 3)`` products. It converges only for
-    singular values in ``(0, sqrt(3))``, so it is a correction for rounding, not a projection of arbitrary matrices.
+    ``1.5 M - 0.5 M M^T M``, computed as ``M - 0.5 M (M^T M - I)``: the correction is then computed from a small matrix,
+    almost without rounding, and the step moves a rotation by at most half an ulp of jitter (2 ulps in the first
+    form, enough to make float32 runs on MPS noisier near convergence). If ``M = Q (I + E)`` with ``Q`` orthogonal
+    and ``E`` small and symmetric, the result is ``Q (I - 1.5 E^2 + O(E^3))``: the error is squared, so applied
+    after every update it keeps a rotation orthogonal to working precision instead of letting rounding errors
+    accumulate. At an orthogonal ``M`` its derivative is the orthogonal projection onto the tangent space (it keeps
+    ``M S`` for skew ``S`` and removes ``M Y`` for symmetric ``Y``), so the derivative of ``plus`` at ``delta = 0``
+    is unchanged. It commutes with rotations on either side and keeps the sign of the determinant. Unlike an SVD it
+    has finite forward-mode derivatives at a rotation (whose singular values are all 1), no branches and no host
+    sync, and costs two ``(3, 3)`` products. It converges only for singular values in ``(0, sqrt(3))``, so it is a
+    correction for rounding, not a projection of arbitrary matrices.
 
-    The step is not a fixed point to the last bit: applied to a rotation it changes it by a few units in the last
-    place. The solvers recognise a step that does not move ``x`` by ``torch.equal(plus(x, d), x)``, so ``M`` is
+    The step is not a fixed point to the last bit: applied to a rotation it may change it by up to half a unit in
+    the last place. The solvers recognise a step that does not move ``x`` by ``torch.equal(plus(x, d), x)``, so ``M`` is
     returned unchanged when it equals ``R``, the rotation it was composed from (``plus(x, 0)`` is then ``x`` exactly).
     The choice is made with :func:`torch.where`, without a host sync and inside :func:`torch.vmap`; the derivative
     flows through ``M`` in both branches, and both have the same derivative at ``delta = 0``.
     """
-    corrected = 1.5 * M - 0.5 * (M @ M.mT) @ M
+    corrected = M - 0.5 * M @ (M.mT @ M - torch.eye(3, dtype=M.dtype, device=M.device))
     unchanged = (M == R).all(dim=-1, keepdim=True).all(dim=-2, keepdim=True)
     return torch.where(unchanged, M, corrected)
 
@@ -513,11 +516,12 @@ class SO3(Manifold):
     """Rotations, stored as ``(3, 3)`` matrices, with 3 degrees of freedom.
 
     ``plus`` composes the rotation with ``so3_exp(delta)`` and then applies one Newton-Schulz step of the polar
-    decomposition, ``R <- 1.5 R - 0.5 R R^T R``, so that rounding errors do not accumulate over the updates: the result
-    stays orthogonal to working precision however many times ``plus`` is called, in float32 as in float64. The step
-    does not change the derivative of ``plus`` at ``delta = 0``. It only corrects rounding errors, so the solvers first
-    move ``x0`` to the nearest rotation with :meth:`project` (a float32 rotation refined in float64, for example, is
-    only orthogonal to about ``1e-7``); a rotation that is orthogonal to working precision is left unchanged.
+    decomposition, ``R <- R - 0.5 R (R^T R - I)``, so that rounding errors do not accumulate over the updates: the
+    result stays orthogonal to working precision however many times ``plus`` is called, in float32 as in float64.
+    The step does not change the derivative of ``plus`` at ``delta = 0``. It only corrects rounding errors, so the
+    solvers first move ``x0`` to the nearest rotation with :meth:`project` (a float32 rotation refined in float64,
+    for example, is only orthogonal to about ``1e-7``); a rotation that is orthogonal to working precision is left
+    unchanged.
 
     Args:
         side (str, optional): ``"right"`` gives ``plus(R, w) = R @ so3_exp(w)``, a rotation
