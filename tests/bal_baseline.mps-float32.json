@@ -1,0 +1,19 @@
+{
+ "runs": {
+  "dogleg|bal.dubrovnik_16|1": {"lre": 6.6, "converged": true, "evals": 19},
+  "dogleg|bal.ladybug_49|1": {"lre": 2.1, "converged": false, "evals": 108},
+  "dogleg|bal.ladybug_73|1": {"lre": 5.0, "converged": true, "evals": 63},
+  "dogleg|bal.trafalgar_21|1": {"lre": 3.7, "converged": true, "evals": 94},
+  "dogleg|bal.trafalgar_50|1": {"lre": 2.3, "converged": false, "evals": 103},
+  "gn|bal.dubrovnik_16|1": {"lre": 1.2, "converged": false, "evals": 101},
+  "gn|bal.ladybug_49|1": {"lre": 1.5, "converged": false, "evals": 105},
+  "gn|bal.ladybug_73|1": {"lre": 3.3, "converged": false, "evals": 101},
+  "gn|bal.trafalgar_21|1": {"lre": 1.2, "converged": false, "evals": 101},
+  "gn|bal.trafalgar_50|1": {"lre": 0.7, "converged": false, "evals": 101},
+  "lm|bal.dubrovnik_16|1": {"lre": 7.8, "converged": true, "evals": 12},
+  "lm|bal.ladybug_49|1": {"lre": 3.4, "converged": false, "evals": 126},
+  "lm|bal.ladybug_73|1": {"lre": 6.5, "converged": true, "evals": 31},
+  "lm|bal.trafalgar_21|1": {"lre": 7.3, "converged": true, "evals": 12},
+  "lm|bal.trafalgar_50|1": {"lre": 6.3, "converged": true, "evals": 13}
+ }
+}

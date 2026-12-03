@@ -14,6 +14,12 @@ The baseline, ``tests/bal_baseline.json``, holds for every run (solver, problem,
 solver reported convergence, and the evaluations used, in the format of the MGH and NIST baselines. Regenerate it with
 ``uv run python scripts/bal_baseline.py`` (``--large`` for the very slow tier) and review the diff. Every run is slow
 or very slow (see ``test_bal_benchmark.py``).
+
+The default configuration runs on the CPU in float64. A :class:`Config` runs the benchmark elsewhere, for example on a
+GPU in float32: the objective runs on ``device`` in ``dtype``, and the normal equations are solved where ``placement``
+says (``"cpu64"``, piazzi's default: float64 on the CPU; ``"device"``: on ``device`` in ``dtype``). Its runs are
+scored by the final cost re-evaluated in float64 on the CPU, and compared with a baseline of their own,
+``tests/bal_baseline.<config>.json`` (``scripts/bal_baseline.py --device mps --dtype float32``).
 """
 
 from __future__ import annotations
@@ -22,6 +28,7 @@ import json
 import math
 import warnings
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -40,6 +47,64 @@ MAX_DIGITS = 12.0  # a run at or below the best known cost has this many digits
 MAX_ITER = 100
 
 
+@dataclass(frozen=True)
+class Config:
+    """Where the benchmark runs: the device and dtype of the objective, and where the normal equations are solved."""
+
+    device: str = "cpu"
+    dtype: str = "float64"
+    placement: str = "cpu64"  # "cpu64": float64 on the CPU (piazzi's default), "device": on device in dtype
+
+    def __post_init__(self):
+        if self.dtype not in ("float32", "float64"):
+            raise ValueError(f"dtype must be float32 or float64, got {self.dtype!r}")
+        if self.placement not in ("cpu64", "device"):
+            raise ValueError(f"placement must be cpu64 or device, got {self.placement!r}")
+        if self.device.startswith("mps") and self.dtype == "float64":
+            raise ValueError("MPS has no float64: use dtype float32")
+
+    @property
+    def torch_dtype(self) -> torch.dtype:
+        return getattr(torch, self.dtype)
+
+    @property
+    def name(self) -> str:
+        """The name of the configuration in its baseline file: empty for the default one."""
+        if self == Config():
+            return ""
+        return f"{self.device}-{self.dtype}" + ("-device-solve" if self.placement == "device" else "")
+
+    @property
+    def baseline(self) -> Path:
+        return BASELINE if not self.name else BASELINE.with_name(f"bal_baseline.{self.name}.json")
+
+    def unavailable(self) -> str | None:
+        """Why the configuration cannot run on this machine, or ``None``."""
+        if self.device.startswith("cuda") and not torch.cuda.is_available():
+            return "CUDA is not available"
+        if self.device.startswith("mps") and not torch.backends.mps.is_available():
+            return "MPS is not available"
+        return None
+
+    def solve_settings(self) -> dict:
+        if self.placement == "cpu64":
+            return {}
+        return {"solve_device": self.device, "solve_dtype": self.torch_dtype}
+
+
+DEFAULT = Config()
+
+
+def load_data(problem: str) -> None:
+    """Download (once) and read the BAL file of ``problem``: it raises ``OSError`` or ``ValueError`` if it cannot.
+
+    Only the data, not the solver: a test skips on these errors, and must not skip on an error of a solver.
+    """
+    from piazzi.benchmark import _bal
+
+    _bal.read_bal_data(problem.removeprefix("bal."))
+
+
 def cost_digits(problem: piazzi.benchmark.BenchmarkProblem, cost: float) -> float:
     """The correct digits of ``cost`` against the best known cost of ``problem``, as Ceres Solver counts them.
 
@@ -56,8 +121,8 @@ def cost_digits(problem: piazzi.benchmark.BenchmarkProblem, cost: float) -> floa
 
 def _system(
     method: str, **settings
-) -> Callable[[piazzi.benchmark.BenchmarkProblem, torch.Tensor], piazzi.OptimizeResult]:
-    def run(problem, x0):
+) -> Callable[[piazzi.benchmark.BenchmarkProblem, torch.Tensor, Config], piazzi.OptimizeResult]:
+    def run(problem, x0, config):
         assert problem.blocks is not None  # every BAL problem has its residual blocks
         schur = piazzi.schur_solver(n_eliminate=3 * problem.metadata["n_points"], block_size=3)
         return piazzi.least_squares_system(
@@ -68,6 +133,7 @@ def _system(
             value_fun=problem.blocks.value,
             max_iter=MAX_ITER,
             linear_solver=schur,
+            **config.solve_settings(),
             **settings,
         )
 
@@ -84,20 +150,47 @@ SOLVERS = {
 }
 
 
-def run(solver: str, problem: str, start: int) -> dict:
-    """Solve ``problem`` from start ``start`` (0, its only one) with ``solver``.
+def on_se3(problem: piazzi.benchmark.BenchmarkProblem, x: torch.Tensor) -> torch.Tensor:
+    """``x`` (float64) with each camera's rotation replaced by the nearest rotation matrix, and the last row of its
+    pose set to ``(0, 0, 0, 1)``.
+
+    A run in float32 leaves its rotations orthogonal only to about ``1e-7``. Evaluated as they are in float64, those
+    slightly non-rigid cameras can fit the data better than any rigid one (a float32 run on MPS ended ``2e-6``
+    below the best known cost of ``bal.dubrovnik_16``), so the score would count the rounding. Projected, it does not.
+    """
+    T, _, _ = problem.metadata["unpack"](x)
+    U, _, Vh = torch.linalg.svd(T[:, :3, :3])
+    sign = torch.linalg.det(U @ Vh)  # -1 would make a reflection: flip the last singular direction
+    U = torch.cat([U[..., :2], U[..., 2:] * sign[:, None, None]], -1)
+    T = T.clone()
+    T[:, :3, :3] = U @ Vh
+    T[:, 3] = torch.tensor([0.0, 0.0, 0.0, 1.0], dtype=x.dtype)
+    n = T.shape[0]
+    x = x.clone()
+    x[: 19 * n].view(n, 19)[:, :16] = T.reshape(n, 16)
+    return x
+
+
+def run(solver: str, problem: str, start: int, config: Config = DEFAULT) -> dict:
+    """Solve ``problem`` from start ``start`` (0, its only one) with ``solver``, in the configuration ``config``.
 
     The baseline entry, with the final cost as ``"cost"``, for ``scripts/bal_baseline.py`` to compare with the best
     known cost (it is not written to the baseline).
     """
-    pb = piazzi.benchmark.get_problem(problem, dtype=torch.float64)
+    pb = piazzi.benchmark.get_problem(problem, dtype=config.torch_dtype, device=config.device)
     with warnings.catch_warnings():
         # Solvers may warn about the cases they cannot solve (a singular system, an overflow): the score is the result.
         warnings.simplefilter("ignore")
-        result = SOLVERS[solver](pb, pb.starts[start].clone())
+        result = SOLVERS[solver](pb, pb.starts[start].clone(), config)
     evals = result.n_fun_grad + result.n_fun + result.n_system
+    if config.torch_dtype == torch.float64 and config.device == "cpu":
+        cost = result.fun.item()
+    else:  # scored in float64 on the CPU, so that the digits do not count the rounding of the run's dtype
+        pb64 = piazzi.benchmark.get_problem(problem)
+        assert pb64.fun is not None  # every BAL problem has residuals
+        x = on_se3(pb64, result.x.detach().to(device="cpu").to(torch.float64))  # to the CPU first: no float64 on MPS
+        cost = (0.5 * pb64.fun(x).square().sum()).item()
     # Rounded down, so that a run just below the threshold (3.96 digits) is unsolved here too.
-    cost = result.fun.item()
     lre = cost_digits(pb, cost)
     return {"lre": math.floor(lre * 10) / 10, "converged": bool(result.converged), "evals": evals, "cost": cost}
 
@@ -118,12 +211,12 @@ def is_large(run_key: str) -> bool:
     return run_key.split("|")[1] in LARGE_PROBLEMS
 
 
-def read_baseline() -> dict[str, dict]:
-    return json.loads(BASELINE.read_text())["runs"] if BASELINE.exists() else {}
+def read_baseline(config: Config = DEFAULT) -> dict[str, dict]:
+    return json.loads(config.baseline.read_text())["runs"] if config.baseline.exists() else {}
 
 
-def write_baseline(runs: dict[str, dict]) -> None:
+def write_baseline(runs: dict[str, dict], config: Config = DEFAULT) -> None:
     # One run per line keeps the diff of a regenerated baseline readable.
     entries = {k: {f: v for f, v in entry.items() if f != "cost"} for k, entry in runs.items()}
     lines = [f"  {json.dumps(k)}: {json.dumps(v)}" for k, v in sorted(entries.items())]
-    BASELINE.write_text('{\n "runs": {\n' + ",\n".join(lines) + "\n }\n}\n")
+    config.baseline.write_text('{\n "runs": {\n' + ",\n".join(lines) + "\n }\n}\n")
