@@ -24,7 +24,15 @@ if TYPE_CHECKING:
 
     from ._local_quadratic_model import LocalQuadraticModel
 
-__all__ = ["LinearSolver", "cg_solver", "dense_solver", "lsmr_solver", "qr_solver", "schur_solver"]
+__all__ = [
+    "LinearSolver",
+    "cg_solver",
+    "dense_solver",
+    "iterative_schur_solver",
+    "lsmr_solver",
+    "qr_solver",
+    "schur_solver",
+]
 
 #: Signature of a linear solver for :func:`piazzi.gauss_newton`: ``solver(model, damping) -> d``
 #: solves ``(H + diag(damping)) d = -g`` for the :class:`~piazzi.LocalQuadraticModel` ``model``

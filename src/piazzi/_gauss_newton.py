@@ -353,9 +353,6 @@ def gauss_newton(
         counts["f"] += 1
         return loss.detach(), None, None
 
-    def host(t):
-        return transfer(t, solve_device, solve_dtype)
-
     def noise(f_val):
         """Rounding noise of a loss value ``f_val`` in the objective's dtype."""
         return 8 * torch.finfo(f.dtype).eps * abs(f_val)
@@ -526,13 +523,14 @@ def gauss_newton(
     gc = mc.g
     solve_info = torch.finfo(solve_dtype)
     initial_gradient = None
-    lam = tau * (curvature_scale(mc, "max") if damping == "identity" else 1.0)
-    nu, rejections = 2.0, 0
-    ridge_cap = solve_info.max / 8.0  # the largest ridge that H + ridge * D can hold
 
     def curvature_unit(mc):
         """What ``lam`` multiplies: ``max(diag H)`` for identity damping, 1 for Marquardt damping (``D = diag H``)."""
         return curvature_scale(mc, "max") if damping == "identity" else 1.0
+
+    lam = tau * curvature_unit(mc)
+    nu, rejections = 2.0, 0
+    ridge_cap = solve_info.max / 8.0  # the largest ridge that H + ridge * D can hold
 
     # The smallest damping that worked after a failed solve, relative to curvature_unit: a failure shows that
     # the damping is lost in the rounding of the solve, so accepted steps stop lowering it below this level.

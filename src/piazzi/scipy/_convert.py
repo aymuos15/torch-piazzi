@@ -65,8 +65,8 @@ def bounds_to_scipy(bounds):
     if isinstance(bounds, scipy.optimize.Bounds):
         keep = np.asarray(bounds.keep_feasible)
         # Typed Any: SciPy's stubs declare scalars, but Bounds takes arrays as well.
-        lb: Any = to_scipy_array(np.asarray(t2n(bounds.lb) if isinstance(bounds.lb, torch.Tensor) else bounds.lb))
-        ub: Any = to_scipy_array(np.asarray(t2n(bounds.ub) if isinstance(bounds.ub, torch.Tensor) else bounds.ub))
+        lb: Any = to_scipy_array(bounds.lb if isinstance(bounds.lb, torch.Tensor) else np.asarray(bounds.lb))
+        ub: Any = to_scipy_array(bounds.ub if isinstance(bounds.ub, torch.Tensor) else np.asarray(bounds.ub))
         keep_feasible: Any = keep.reshape(-1) if keep.ndim else keep
         return scipy.optimize.Bounds(lb, ub, keep_feasible=keep_feasible)
     if isinstance(bounds, torch.Tensor):  # (n, 2) tensor of (min, max) pairs

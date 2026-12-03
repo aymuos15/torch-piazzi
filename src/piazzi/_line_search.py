@@ -326,7 +326,7 @@ def wolfe_search(
         if not math.isfinite(f_new_v) or f_new_v > f_val + c1 * t * gtd or (ls_iter > 0 and f_new_v >= f_prev):
             bracket = [t_prev, t]
             bracket_f = [f_prev, f_new_v]
-            bracket_g = [g_prev.clone(), g_new_v.clone()]
+            bracket_g = [g_prev, g_new_v]
             bracket_aux = [aux_prev, aux_new]
             bracket_x = [x_prev, x_new]
             bracket_gtd = [gtd_prev, gtd_new]
@@ -344,7 +344,7 @@ def wolfe_search(
             # Derivative turned positive: bracket is [t, t_prev].
             bracket = [t, t_prev]
             bracket_f = [f_new_v, f_prev]
-            bracket_g = [g_new_v.clone(), g_prev.clone()]
+            bracket_g = [g_new_v, g_prev]
             bracket_aux = [aux_new, aux_prev]
             bracket_x = [x_new, x_prev]
             bracket_gtd = [gtd_new, gtd_prev]
@@ -357,7 +357,7 @@ def wolfe_search(
         max_step = min(t * 10.0, t_max)
         t_new = cubic_interp(t_prev, f_prev, gtd_prev, t, f_new_v, gtd_new, min_step, max_step)
         t_prev, f_prev, gtd_prev = t, f_new_v, gtd_new
-        g_prev = g_new_v.clone()
+        g_prev = g_new_v
         aux_prev = aux_new
         x_prev = x_new
         t = t_new
@@ -442,7 +442,7 @@ def wolfe_search(
             # Armijo failed or not better than the current low: update the high end.
             bracket[high_pos] = t
             bracket_f[high_pos] = f_new_v
-            bracket_g[high_pos] = g_new_v.clone()
+            bracket_g[high_pos] = g_new_v
             bracket_aux[high_pos] = aux_new
             bracket_x[high_pos] = x_new
             bracket_gtd[high_pos] = gtd_new
