@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, cast
 
 import numpy as np
 import scipy.optimize
 import torch
-from torch.utils._pytree import tree_map_only
 
 from .._common import OptimizeResult, check_x0, detach_tree, split_aux
 from .._progress import with_progress
@@ -24,6 +25,8 @@ AUTO_HESS = {"trust-exact", "dogleg"}
 
 # Methods that use no derivatives: SciPy warns if given a gradient, and computing one is waste.
 GRADIENT_FREE = {"nelder-mead", "powell", "cobyla", "cobyqa"}
+# Keep recent callback outputs and pin the best one without retaining every trial's tensors.
+RECENT_AUX_LIMIT = 8
 
 
 def minimize(
@@ -55,8 +58,10 @@ def minimize(
     guaranteed otherwise. To be sure of the best point evaluated, track it in ``callback``.
 
     Nelder-Mead, Powell, COBYLA and COBYQA evaluate the objective under ``torch.no_grad()``.
-    If SciPy requests an already evaluated point, including the final point, the wrapper
-    reuses the saved value and auxiliary output. Only actual objective calls count in ``n_fun``.
+    These methods expect a deterministic objective. The wrapper reuses saved values and keeps
+    auxiliary outputs only for recent points and the best evaluated point. If the returned
+    point has no saved value or needs an auxiliary output that was evicted, the wrapper calls
+    the objective there and counts that call in ``n_fun``.
 
     Second-order information defaults to autograd, as the gradient does. With ``hess`` and
     ``hessp`` both left at ``"auto"``, ``"Newton-CG"``, ``"trust-ncg"`` and ``"trust-krylov"``
@@ -128,9 +133,9 @@ def minimize(
         finite-difference ones), and ``n_system`` Hessian or Hessian-vector product
         evaluations. ``converged`` is SciPy's ``success``, and ``raw`` is SciPy's own
         result. ``fun`` and ``aux`` correspond to SciPy's final ``x``. For derivative-free
-        methods a saved evaluation is reused when available. For other methods, if SciPy did
-        not evaluate there last, the wrapper evaluates ``fun`` once more, which the counts
-        do not include.
+        methods saved values and retained auxiliary outputs are reused when available. For other
+        methods, if SciPy did not evaluate there last, the wrapper evaluates ``fun`` once more,
+        which the counts do not include.
 
     See Also:
         - :func:`piazzi.minimize`: the native interface with the same calling convention.
@@ -186,24 +191,38 @@ def minimize(
 
     def memoised_evaluation():
         cpu_like = torch.empty(0, dtype=like.dtype, device="cpu")
-        saved_values: dict[bytes, tuple[float, torch.Tensor, Any]] = {}
+        saved_values: dict[bytes, tuple[float, torch.dtype]] = {}
+        recent_aux: OrderedDict[bytes, Any] = OrderedDict()
+        best_key, best_loss, best_aux = None, float("inf"), None
 
-        def evaluate(xn):
+        def evaluate(xn, *, final=False):
+            nonlocal best_key, best_loss, best_aux
             # Key the point in the dtype the objective sees, before transferring it to the device.
             point = None if like.dtype == torch.float64 else n2t(xn, cpu_like)
             key = (
-                np.asarray(xn, dtype=np.float64).tobytes()
+                (np.asarray(xn, dtype=np.float64) + 0.0).tobytes()
                 if point is None
-                else point.view(torch.uint8).numpy().tobytes()
+                else (point + 0.0).view(torch.uint8).numpy().tobytes()
             )
-            if key not in saved_values:
+            if key not in saved_values or (final and has_aux and key != best_key and key not in recent_aux):
                 x = to_torch(xn) if point is None else point.to(like.device).reshape(shape)
                 with torch.no_grad():
                     loss, aux = split_aux(fun(x), has_aux)
-                stored_aux = tree_map_only(torch.Tensor, torch.Tensor.clone, detach_tree(aux))
-                saved_values[key] = loss.item(), loss.detach().clone(), stored_aux
+                scalar_value = loss.item()
+                saved_values[key] = scalar_value, loss.dtype
                 counts["f"] += 1
-            return saved_values[key]
+                snapshot = None
+                if has_aux:
+                    snapshot = detach_tree(aux, clone=True)
+                    if scalar_value < best_loss:
+                        best_key, best_loss, best_aux = key, scalar_value, snapshot
+                    recent_aux[key] = snapshot
+                    recent_aux.move_to_end(key)
+                    if len(recent_aux) > RECENT_AUX_LIMIT:
+                        recent_aux.popitem(last=False)
+                return scalar_value, loss.dtype, snapshot
+            scalar_value, dtype = saved_values[key]
+            return scalar_value, dtype, best_aux if key == best_key else recent_aux.get(key)
 
         return evaluate
 
@@ -211,10 +230,23 @@ def minimize(
 
     def derivative_free_value(xn):
         assert evaluate_value is not None
-        scalar_value, loss, aux = evaluate_value(xn)
+        scalar_value, dtype, aux = evaluate_value(xn)
         if callback is not None:
-            record(xn, loss.clone(), tree_map_only(torch.Tensor, torch.Tensor.clone, aux))
+            record(xn, like.new_tensor(scalar_value, dtype=dtype), aux)
         return scalar_value
+
+    def derivative_free_callback(info):
+        assert callback is not None
+        # Clone only when the snapshot is about to reach user code, not on every trial.
+        return callback(
+            replace(
+                info,
+                fun=info.fun.clone(),
+                fun_start=info.fun_start.clone(),
+                best_fun=None,
+                aux=detach_tree(info.aux, clone=True),
+            )
+        )
 
     def value_and_grad(xn):
         xg = to_torch(xn).requires_grad_(True)
@@ -307,14 +339,21 @@ def minimize(
         hess=scipy_hess,
         hessp=scipy_hessp,
         bounds=bounds_to_scipy(bounds),
-        callback=iteration_callback(callback, like, shape, last, counts, lambda r: r.fun),
+        callback=iteration_callback(
+            derivative_free_callback if callback is not None and gradient_free else callback,
+            like,
+            shape,
+            last,
+            counts,
+            lambda r: r.fun,
+        ),
         options=options,
         **kwargs,
     )
     # SciPy's final x is usually the last point evaluated; otherwise evaluate it once more.
     if evaluate_value is not None:
-        _, loss, aux = evaluate_value(res.x)
-        record(res.x, loss, aux)
+        scalar_value, dtype, aux = evaluate_value(res.x, final=True)
+        record(res.x, like.new_tensor(scalar_value, dtype=dtype), aux)
     elif "x" not in last or not np.array_equal(last["x"], res.x):
         value(res.x, count=False)
     return OptimizeResult(

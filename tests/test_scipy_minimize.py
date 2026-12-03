@@ -209,6 +209,50 @@ def test_scipy_powell_reuses_aux_and_counts_for_the_returned_point():
 
 
 @needs_scipy
+def test_derivative_free_counts_an_unevaluated_final_point_and_reuses_signed_zero(monkeypatch):
+    import numpy as np
+    import scipy.optimize
+
+    calls = []
+
+    def fun(x):
+        calls.append(x.item())
+        return x.square().sum(), x
+
+    def backend(evaluate, x0, **kwargs):
+        evaluate(np.array([-0.0]))
+        evaluate(np.array([0.0]))
+        return scipy.optimize.OptimizeResult(x=np.array([1.0]), success=True, message="finished")
+
+    monkeypatch.setattr(scipy.optimize, "minimize", backend)
+    result = pzs.minimize(fun, torch.zeros(1), method="COBYLA", has_aux=True)
+    assert calls == [0.0, 1.0]
+    assert result.n_fun == 2
+    assert result.fun.item() == 1.0
+    torch.testing.assert_close(result.x, result.aux)
+
+
+@needs_scipy
+def test_derivative_free_reuses_an_old_scalar_but_recovers_evicted_final_aux(monkeypatch):
+    import numpy as np
+    import scipy.optimize
+
+    def fun(x):
+        return x.square().sum(), x
+
+    def backend(evaluate, x0, **kwargs):
+        for point in range(40):
+            evaluate(np.array([float(point)]))
+        assert evaluate(np.array([1.0])) == 1.0
+        return scipy.optimize.OptimizeResult(x=np.array([1.0]), success=True, message="finished")
+
+    monkeypatch.setattr(scipy.optimize, "minimize", backend)
+    result = pzs.minimize(fun, torch.zeros(1), method="COBYLA", has_aux=True)
+    assert result.n_fun == 41  # Only the result needs the evicted auxiliary output.
+    torch.testing.assert_close(result.x, result.aux)
+
+
+@needs_scipy
 @pytest.mark.parametrize(
     ("method", "kind"), [("trust-exact", "hess"), ("Newton-CG", "hessp"), ("trust-krylov", "hessp")]
 )
