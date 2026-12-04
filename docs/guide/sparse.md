@@ -47,6 +47,28 @@ to match the layout of the variables (the retained camera variables in
 Schur). The Schur variant factors only the diagonal blocks of the reduced
 system and never forms the full reduced matrix.
 
+A block should hold every variable of a camera, so that the coupling between
+its rotation, translation and intrinsics stays inside it: a camera of
+`bal.*` in {mod}`piazzi.benchmark` has 9 tangent variables (SE(3) and three
+intrinsics), so use `preconditioner_block_size=9`. Give CG a loose `tol` too,
+as Ceres's inexact steps do: at the default `1e-6`, CG on `bal.ladybug_49`
+reaches its `max_iter=500` in almost every solve whatever the preconditioner,
+and the run with block size 9 takes 601 s, nearly seven times as long as
+with `tol=0.1`, for 3.9 correct digits of the cost instead of 3.8. With
+`tol=0.1`, Levenberg-Marquardt for 100 iterations, with the settings of the
+BAL benchmark, in float64 on the CPU:
+
+| `preconditioner` | CG products | Correct digits of the cost | Time (s) |
+|---|--:|--:|--:|
+| `None` | 21,564 | 2.1 | 271 |
+| `"jacobi"` | 16,022 | 3.8 | 207 |
+| `"schur-jacobi"`, block size 3 | 11,437 | 3.8 | 155 |
+| `"schur-jacobi"`, block size 9 | 5,789 | 3.8 | 87 |
+| direct {func}`piazzi.schur_solver` | | 3.9 | 24 |
+
+With 49 cameras, the direct solver is still the fastest: its reduced system
+is only 441 by 441. The iterative solver is meant for many more cameras.
+
 For a matrix-free system, a {class}`piazzi.ModelPreconditioner` can apply a
 custom inverse using `model.matvec` and, if requested, `model.diag()`.
 Declare the capabilities it needs and implement `prepare(model, damping)`.
