@@ -375,7 +375,7 @@ def test_torch_lbfgs_strong_wolfe(device, dtype):
 
 
 @device_dtype
-@pytest.mark.parametrize("solver", ["least_squares", "minimize"])
+@pytest.mark.parametrize("solver", ["least_squares", "trf", "minimize"])
 def test_se3_registration(device, dtype, solver):
     """Rigid registration of points far from the origin, with a pivot at their centroid."""
     g = torch.Generator().manual_seed(0)
@@ -391,6 +391,8 @@ def test_se3_registration(device, dtype, solver):
     T0 = torch.eye(4, dtype=dtype, device=device)
     if solver == "least_squares":
         res = piazzi.least_squares(residuals, T0, manifold=manifold, max_step=1e3)
+    elif solver == "trf":
+        res = piazzi.least_squares(residuals, T0, method="trf", manifold=manifold)
     else:
         res = piazzi.minimize(
             lambda T: 0.5 * residuals(T).square().sum(),
