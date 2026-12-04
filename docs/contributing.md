@@ -15,7 +15,7 @@ uv run pytest -m slow tests/test_bal_benchmark.py   # when a change could alter 
 
 The slow test runs every piazzi solver on the NIST StRD benchmark and compares with a stored baseline (`tests/nist_baseline.json`, regenerated with `uv run python scripts/nist_baseline.py`). It fails on regressions only; after a confirmed improvement, regenerate the baseline so that the gain is kept. The default `pytest` run and CI skip it.
 
-The Moré-Garbow-Hillstrom benchmark works the same way (`tests/test_mgh_benchmark.py`, `tests/mgh_baseline.json`, `uv run python scripts/mgh_baseline.py`), except that its solved runs of `trf`, `lm` and `lbfgs` with a margin of digits also run in the default `pytest` run (about 10 s); the other runs are marked slow.
+The Moré-Garbow-Hillstrom benchmark works the same way (`tests/test_mgh_benchmark.py`, `tests/mgh_baseline.json`, `uv run python scripts/mgh_baseline.py`), with the bounded solvers (`trf` and `dogleg` with `region="box"`) also run on the ten problems with Gay's bounds, except that its solved runs of `trf`, `lm` and `lbfgs` with a margin of digits also run in the default `pytest` run (about 10 s); the other runs are marked slow.
 
 The bundle adjustment benchmark (`tests/test_bal_benchmark.py`, `tests/bal_baseline.json`, `uv run python scripts/bal_baseline.py`) runs `lm`, `gn` and `dogleg` with the Schur solver on the `bal.*` problems, scored against the best known cost of each problem, as there is no certified optimum. It has two tiers: a subset of five problems is marked `slow` (about six minutes), and the larger problems are marked `very_slow` (about 45 minutes), which `-m slow` leaves out: run them with `uv run pytest -m very_slow tests/test_bal_benchmark.py`, and regenerate their baseline with `scripts/bal_baseline.py --large`. The runs are on the CPU in float64; to run them on a GPU in float32, pass `--bal-device mps` (or `cuda`) and `--bal-dtype float32` to pytest, and `--bal-placement device` to solve the normal equations there too. Each such configuration has its own baseline, `tests/bal_baseline.<config>.json`, made with the same options of the script (`scripts/bal_baseline.py --device mps --dtype float32`).
 
@@ -29,6 +29,25 @@ uv run sphinx-build -W --keep-going docs docs/_build/html
 ## Supported versions
 
 piazzi requires Python 3.11 or later and PyTorch 2.15 or later; the optional extras need SciPy 1.11 (`piazzi[scipy]`; the `least_squares` callbacks need SciPy 1.16) and torchsparsegradutils 0.2.7 (`piazzi[sparse]`). CI tests the oldest and newest Pythons that PyTorch supports (3.11 and 3.15) with the latest dependencies, plus Python 3.11 with the lowest version of every direct dependency that `pyproject.toml` allows (`uv pip install --resolution lowest-direct`). Raise a floor in `pyproject.toml` when code needs a newer version, and the lowest-versions job then tests it.
+
+## The @claude bot
+
+Maintainers can mention `@claude` in an issue, a PR comment or a review, and Claude Code works on it in GitHub Actions (`.github/workflows/claude.yml`), following `AGENTS.md`. From an issue it pushes a `claude/...` branch and opens a draft PR; on a PR it commits to the PR's branch. Only the maintainers listed in the workflow can start it (aymuos15, tvercaut and theo-barfoot), and PRs from forks are skipped (the bot says so in a comment and the run fails, instead of ending green).
+
+A repository admin installs the [Claude GitHub App](https://github.com/apps/claude) once. Each maintainer who
+wants to use the bot runs `claude setup-token` signed in to their own Claude account and stores the token
+as a repository Actions secret (with an admin's help if needed):
+
+| GitHub account | Actions secret |
+|---|---|
+| `aymuos15` | `CLAUDE_CODE_OAUTH_TOKEN_54958228` |
+| `tvercaut` | `CLAUDE_CODE_OAUTH_TOKEN_1614505` |
+| `theo-barfoot` | `CLAUDE_CODE_OAUTH_TOKEN_44871137` |
+
+Claude usage counts against the requester's subscription. Without a configured token the workflow stops
+before Claude starts. Only the requester can re-run their job. To request work on an existing issue, write
+a new `@claude` comment. Rotate your secret when the token expires; to opt out, remove the secret and revoke
+the token. Only opt in if you are comfortable entrusting your token to this repository's Actions workflows.
 
 ## Releases and versioning
 

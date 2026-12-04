@@ -81,9 +81,11 @@ def test_inconsistent_shape():
 
 def test_bounds_need_trf_and_no_manifold():
     """SciPy: test_bounds_not_supported (method='lm')."""
-    for method in ("lm", "gn", "dogleg"):
+    for method in ("lm", "gn"):
         with pytest.raises(ValueError, match="trf"):
             piazzi.least_squares(fun_trivial, t(2.0), method=method, bounds=(-3.0, 3.0))
+    with pytest.raises(ValueError, match="region='box'"):
+        piazzi.least_squares(fun_trivial, t(2.0), method="dogleg", bounds=(-3.0, 3.0))
     with pytest.raises(ValueError, match="manifold"):
         run(fun_trivial, t(2.0), (-3.0, 3.0), manifold=piazzi.Euclidean())
     with pytest.raises(ValueError, match="tr_solver"):

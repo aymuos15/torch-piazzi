@@ -141,9 +141,12 @@ def test_x_of_any_shape():
 
 
 @needs_torchmin
-def test_manifold_is_rejected():
-    with pytest.raises(ValueError, match="manifold"):
-        pzt.minimize(rosen, torch.zeros(3, dtype=torch.float64), manifold=piazzi.Euclidean())
+def test_direct_wrapper_supports_fixed_anchor_manifold():
+    x0 = torch.zeros(3, dtype=torch.float64)
+    result = pzt.minimize(rosen, x0, "trust-exact", manifold=piazzi.Euclidean())
+    reference = pzt.minimize(rosen, x0, "trust-exact")
+    assert result.converged and reference.converged
+    torch.testing.assert_close(result.x, reference.x)
 
 
 @needs_torchmin
@@ -174,8 +177,10 @@ def test_registered_in_minimize_methods():
     ref = pzt.minimize(rosen, x0, "trust-exact", options={"gtol": 1e-8})
     assert torch.equal(res.x, ref.x) and res.n_fun_grad == ref.n_fun_grad
     assert {f"torchmin-{m}" for m in pzt.METHODS} <= set(piazzi.MINIMIZE_METHODS)
-    with pytest.raises(ValueError, match="manifold"):
-        piazzi.minimize(rosen, x0, method="torchmin-bfgs", manifold=piazzi.Euclidean())
+    chart = piazzi.minimize(
+        rosen, x0, method="torchmin-trust-exact", manifold=piazzi.Euclidean(), options={"gtol": 1e-8}
+    )
+    torch.testing.assert_close(chart.x, ref.x)
 
 
 @needs_torchmin

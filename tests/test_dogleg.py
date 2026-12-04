@@ -7,6 +7,7 @@ import torch
 from problems import fun_rosenbrock
 
 import piazzi
+from piazzi._dogleg import _box_step
 
 
 def exp_problem(dtype):
@@ -35,6 +36,215 @@ def test_counts_match_the_callback():
     res = piazzi.least_squares(fun, x0, method="dogleg", callback=infos.append, initial_radius=0.1)
     assert res.converged, res.message
     assert infos[-1].n_system == res.n_system and infos[-1].n_fun == res.n_fun
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_box_dogleg_hits_the_rosenbrock_bound(dtype):
+    scipy = pytest.importorskip("scipy.optimize")
+    x0 = torch.tensor([-1.2, 1.0], dtype=dtype)
+    ub = torch.tensor([0.8, math.inf], dtype=dtype)
+    seen = []
+
+    def residual(x):
+        assert bool((x <= ub).all())
+        seen.append(x.clone())
+        return fun_rosenbrock(x)
+
+    res = piazzi.least_squares(residual, x0, method="dogleg", region="box", bounds=(-math.inf, ub))
+    ref = scipy.least_squares(
+        lambda x: fun_rosenbrock(torch.from_numpy(x)).numpy(),
+        x0.cpu().double().numpy(),
+        bounds=(-math.inf, ub.cpu().double().numpy()),
+        method="dogbox",
+    )
+    assert res.converged, res.message
+    assert res.x[0] == ub[0]
+    torch.testing.assert_close(res.x, x0.new_tensor(ref.x), atol=2e-5, rtol=0)
+    assert len(seen) == res.n_system + res.n_fun
+
+
+@pytest.mark.parametrize("first_trial", ["system", "value"])
+def test_box_dogleg_float32_converges_when_the_full_prediction_is_below_noise(first_trial):
+    generator = torch.Generator().manual_seed(1)
+    matrix = torch.randn(12, 4, generator=generator)
+    observations = torch.randn(12, generator=generator)
+    x0 = torch.zeros(4)
+    infos = []
+    res = piazzi.least_squares(
+        lambda x: matrix @ x.exp() - observations,
+        x0,
+        method="dogleg",
+        region="box",
+        bounds=(-2.0, 1.0),
+        first_trial=first_trial,
+        callback=infos.append,
+    )
+    assert res.converged, res.message
+    assert res.n_system == infos[-1].n_system and res.n_fun == infos[-1].n_fun
+    if first_trial == "value":
+        assert res.n_system == 1 + sum(info.accepted for info in infos)
+
+
+def test_box_step_uses_finite_segment_when_the_cauchy_ray_has_no_end():
+    g = torch.tensor([1.0, 0.0])
+    lower, upper = g.new_tensor([-math.inf, -math.inf]), g.new_tensor([math.inf, 1.0])
+    step = _box_step(g, g.new_tensor([-0.5, 3.0]), math.inf, lower, upper)
+    torch.testing.assert_close(step, g.new_tensor([-1.0 / 6.0, 1.0]))
+
+
+def test_box_dogleg_stops_on_an_accepted_short_feasible_step_without_an_extra_trial():
+    x0 = torch.zeros(1, dtype=torch.float64)
+    res = piazzi.least_squares(
+        lambda x: x - 5e-6,
+        x0,
+        method="dogleg",
+        region="box",
+        bounds=(-1.0, 1.0),
+        first_trial="system",
+    )
+    assert res.converged and res.message == "step below step_tol"
+    assert res.n_system == 2 and res.n_fun == 0
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"region": "unknown"}, "region must be"),
+        ({"bounds": (-1.0, 1.0)}, "bounds require"),
+        ({"region": "box", "bounds": (1.0, 2.0)}, "outside bounds"),
+        ({"region": "box", "dogleg_type": "subspace"}, "requires traditional"),
+        ({"region": "box", "damping": "marquardt"}, "requires traditional"),
+        ({"region": "box", "manifold": piazzi.Subset(2, [0])}, "requires traditional"),
+    ],
+)
+def test_box_dogleg_rejects_incompatible_options(options, message):
+    with pytest.raises(ValueError, match=message):
+        piazzi.dogleg(lambda x: pytest.fail("invalid options evaluated the system"), torch.zeros(2), **options)
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "dense",
+        "coo",
+        pytest.param(
+            "csr", marks=pytest.mark.filterwarnings("ignore:Sparse CSR tensor support is in beta:UserWarning")
+        ),
+    ],
+)
+def test_box_dogleg_pins_fixed_and_active_coordinates(layout):
+    """x[0] is fixed (lb == ub) and x[1] ends on its upper bound: the solver sees them pinned, at full size.
+
+    Their rows and columns of H are zero but for the diagonal, and their entries of g are zero, so the step leaves them
+    where they are; the size and the layout of H are those of the problem, as a structured solver needs.
+    """
+    dtype = torch.float64
+    x0 = torch.tensor([0.0, 1.0, 0.0, 0.0], dtype=dtype)
+    lower = x0.new_tensor([0.0, -math.inf, -math.inf, -math.inf])
+    upper = x0.new_tensor([0.0, 4.0, math.inf, math.inf])
+    j = x0.new_tensor([[1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 1.0]])
+    H = j.T @ j
+    H = {"dense": lambda: H, "coo": H.to_sparse_coo, "csr": H.to_sparse_csr}[layout]()
+    calls = []
+
+    def system(x):
+        calls.append(x.clone())
+        r = j @ x - x.new_tensor([5.0, 2.0])
+        return 0.5 * (r @ r), j.T @ r, H
+
+    seen = []
+
+    def solve(model, damping):
+        assert model.H.layout == (torch.strided if layout == "dense" else torch.sparse_coo)
+        assert model.g.numel() == x0.numel()
+        dense_h = model.H.to_dense()
+        pinned = (dense_h - torch.diag(dense_h.diagonal())).abs().sum(dim=1) == 0
+        pinned &= model.g == 0
+        assert bool(pinned[0])  # the fixed coordinate
+        seen.append(int(pinned.sum()))
+        dense = (
+            model
+            if layout == "dense"
+            else piazzi.LocalQuadraticModel.from_normal(model.loss, model.g, model.H.to_dense())
+        )
+        return piazzi.dense_solver(dense, damping)
+
+    res = piazzi.dogleg(system, x0, region="box", bounds=(lower, upper), linear_solver=solve)
+    assert res.converged, res.message
+    assert res.x[0] == lower[0] and res.x[1] == upper[1]
+    torch.testing.assert_close(res.x[2:].sum(), x0.new_tensor(2.0))
+    assert seen and len(calls) == res.n_system
+    assert len({tuple(point.tolist()) for point in calls}) == len(calls)
+
+
+@pytest.mark.parametrize("gap", [1e-15, 1e-7, 1e-6, 3e-6])
+def test_box_dogleg_does_not_stop_at_a_bound_just_ahead(gap):
+    """The dog-leg path stops at the first bound it meets: its length is no distance to the minimiser.
+
+    From ``gap`` above the bound ``x[0] >= 0``, with the minimiser at ``[0, 5]``, the path ends after ``gap`` along
+    ``x[0]``: judged on it, the run stopped as converged near ``[0, 5 * gap]``.
+    """
+    dtype = torch.float64
+    target = torch.tensor([-1.0, 5.0], dtype=dtype)
+    bounds = (torch.tensor([0.0, -math.inf], dtype=dtype), math.inf)
+    x0 = torch.tensor([gap, 0.0], dtype=dtype)
+    res = piazzi.least_squares(lambda x: x - target, x0, method="dogleg", region="box", bounds=bounds)
+    assert res.converged, res.message
+    torch.testing.assert_close(res.x, torch.tensor([0.0, 5.0], dtype=dtype), atol=1e-6, rtol=0)
+    assert res.x[0] == 0.0
+
+
+def test_box_dogleg_keeps_a_system_evaluation_within_rounding_of_value_fun():
+    """A decrease that ``value_fun`` measures and the system, on another code path, rounds away is accepted.
+
+    The loss is ``0.5 * (1 + (1e-5 * (x - 1))^2)``: the step from ``x = 1.001`` changes it by ``5e-17``, below the
+    rounding of ``0.5``, so the system gives the same loss at both points, while ``value_fun`` (which rounds the
+    other way) gives a decrease. Rejecting the trial then threw away the evaluation of the system (CI on Linux:
+    ``n_system`` one more than the accepted steps plus one).
+    """
+    dtype = torch.float64
+    slope = 1e-5
+
+    def residuals(x):
+        return torch.stack([torch.ones_like(x[0]), slope * (x[0] - 1.0)])
+
+    def system(x):
+        r = residuals(x)
+        jac = torch.stack([torch.zeros_like(x), slope * torch.ones_like(x)])
+        return 0.5 * (r @ r), jac.T @ r, jac.T @ jac
+
+    def value_fun(x):
+        r = residuals(x)
+        return 0.5 * (r @ r) * (1.0 - 1e-15)
+
+    infos = []
+    res = piazzi.dogleg(
+        system,
+        torch.tensor([1.001], dtype=dtype),
+        region="box",
+        bounds=(-10.0, 10.0),
+        value_fun=value_fun,
+        first_trial="value",
+        callback=infos.append,
+    )
+    assert res.converged, res.message
+    assert res.n_system == 1 + sum(info.accepted for info in infos)
+    assert res.fun.item() <= 0.5 * (1 + 8 * torch.finfo(dtype).eps)
+
+
+@pytest.mark.parametrize("entry", ["least_squares", "least_squares_system"])
+def test_box_dogleg_refuses_x_scale(entry):
+    x0 = torch.zeros(2, dtype=torch.float64)
+    fun = lambda x: x - 1.0  # noqa: E731
+    run = {
+        "least_squares": lambda: piazzi.least_squares(fun, x0, x_scale=2.0, **options),
+        "least_squares_system": lambda: piazzi.least_squares_system(
+            piazzi.residual_model(fun), x0, x_scale=2.0, **options
+        ),
+    }[entry]
+    options = {"method": "dogleg", "region": "box", "bounds": (-1.0, 2.0)}
+    with pytest.raises(ValueError, match="x_scale is not supported by method='dogleg' with region='box'"):
+        run()
 
 
 def run_counts(first_trial):
@@ -208,3 +418,49 @@ def test_ridge_cures_a_negative_diagonal_entry_of_an_indefinite_h():
     assert res.converged, res.message
     torch.testing.assert_close(res.x, torch.tensor([0.0, 2.0], dtype=torch.float64), atol=1e-6, rtol=0)
     assert res.n_system <= 12
+
+
+def test_box_dogleg_keeps_the_layout_for_a_schur_solver():
+    """A fixed point coordinate in a bundle-adjustment-like problem, solved with schur_solver.
+
+    Box mode used to drop the coordinates that do not move from H, so the eliminated part was no longer block diagonal
+    with blocks of 3 and schur_solver raised. It now pins them in place, and agrees with a dense solve.
+    """
+    dtype = torch.float64
+    generator = torch.Generator().manual_seed(0)
+    n_cam, n_pt = 3, 5
+    cam_idx = torch.arange(n_cam).repeat_interleave(n_pt)
+    pt_idx = torch.arange(n_pt).repeat(n_cam)
+    observations = torch.randn(len(cam_idx), 2, generator=generator, dtype=dtype)
+
+    def residual(camera, point, observation):  # a scale and a 2-d offset per camera, a 3-d point per point
+        return camera[0] * point[:2] / (1.0 + point[2] ** 2) + camera[1:] - observation
+
+    blocks = piazzi.ResidualBlocks(
+        residual,
+        groups=[(piazzi.Euclidean(3), n_cam), (piazzi.Euclidean(3), n_pt)],
+        index=[cam_idx, pt_idx],
+        data=(observations,),
+    )
+    cameras = torch.tensor([1.0, 0.0, 0.0], dtype=dtype).repeat(n_cam)
+    x0 = torch.cat([cameras, 0.1 * torch.randn(3 * n_pt, generator=generator, dtype=dtype)])
+    lower, upper = torch.full_like(x0, -math.inf), torch.full_like(x0, math.inf)
+    fixed = 3 * n_cam + 2  # the third coordinate of the first point, inside the eliminated part
+    lower[fixed] = upper[fixed] = x0[fixed]
+    options = {"method": "dogleg", "region": "box", "bounds": (lower, upper)}
+    schur = piazzi.schur_solver(n_eliminate=3 * n_pt, block_size=3)
+    # One iteration: the same step as a dense solve. Over more, rounding sends the two paths apart on this
+    # ill-conditioned problem, without bounds too.
+    res = piazzi.least_squares_system(blocks.system, x0, linear_solver=schur, max_iter=1, **options)
+    dense = piazzi.least_squares_system(blocks.system, x0, linear_solver="dense", max_iter=1, **options)
+    torch.testing.assert_close(res.x, dense.x)
+    res = piazzi.least_squares_system(blocks.system, x0, linear_solver=schur, max_iter=5, **options)
+    assert res.x[fixed] == x0[fixed]
+    assert res.fun < blocks.system(x0).loss
+
+
+def test_box_dogleg_reports_a_non_finite_start_as_the_ellipsoid_does():
+    """A NaN in x0 is neither inside nor outside the bounds: it used to be reported as outside them."""
+    x0 = torch.tensor([math.nan, 0.0], dtype=torch.float64)
+    res = piazzi.least_squares(lambda x: x - 1.0, x0, method="dogleg", region="box", bounds=(-1.0, 2.0))
+    assert not res.converged and res.message == "objective is not finite at x0"

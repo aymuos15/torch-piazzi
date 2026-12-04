@@ -122,6 +122,24 @@ def test_tolerances(device, dtype, placement, method, kwargs, message):
 
 @device_dtype
 @placement
+def test_box_dogleg_keeps_active_bounds_exact(device, dtype, placement):
+    x0 = tensor([0.0, 0.0], device, dtype)
+    target = tensor([2.0, 1.0], device, dtype)
+    result = piazzi.least_squares(
+        lambda x: x - target,
+        x0,
+        method="dogleg",
+        region="box",
+        bounds=(-2.0, 1.0),
+        **solve_options(placement, device, dtype),
+    )
+    assert result.converged, result.message
+    assert result.x[0].item() == 1.0
+    assert_result(result, device, dtype, torch.ones(2))
+
+
+@device_dtype
+@placement
 @pytest.mark.parametrize("damping", ["identity", "marquardt"])
 def test_dogleg_subspace(device, dtype, placement, damping):
     """A small initial radius keeps the Gauss-Newton step outside it, so the 2-D boundary problem runs."""

@@ -4,7 +4,7 @@
 
 $$F(x) = \tfrac12 \sum_i C^2 \rho\!\left(r_i(x)^2 / C^2\right),$$
 
-where $C$ is `f_scale`, the soft margin between inlier and outlier residuals. It uses Levenberg-Marquardt (or Gauss-Newton with `method="gn"`, a dog-leg trust region with `method="dogleg"`, or Trust Region Reflective with `method="trf"`, which also takes `bounds`) on a system built by {func}`piazzi.residual_model` (solve one that you assemble yourself with {func}`piazzi.least_squares_system`). The Jacobian of the residuals comes from forward-mode autodiff (`torch.func.jacfwd`), so `fun` only has to return the residuals; pass `jac=` to give your own, as in SciPy.
+where $C$ is `f_scale`, the soft margin between inlier and outlier residuals. It uses Levenberg-Marquardt (or Gauss-Newton with `method="gn"`, a dog-leg trust region with `method="dogleg"`, or Trust Region Reflective with `method="trf"`) on a system built by {func}`piazzi.residual_model` (solve one that you assemble yourself with {func}`piazzi.least_squares_system`). TRF and dogleg with `region="box"` take `bounds`. The Jacobian of the residuals comes from forward-mode autodiff (`torch.func.jacfwd`), so `fun` only has to return the residuals; pass `jac=` to give your own, as in SciPy.
 
 ## Robust losses
 

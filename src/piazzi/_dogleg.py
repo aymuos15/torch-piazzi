@@ -24,11 +24,12 @@ from ._common import (
     transfer,
     unmoved,
 )
+from ._lbfgsb import parse_bounds, projected_gradient_norm
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold
 from ._progress import with_progress
-from ._sparse import all_finite, diagonal, matvec
+from ._sparse import all_finite, diagonal, entries, is_sparse, matvec
 
 __all__ = ["dogleg"]
 
@@ -38,6 +39,57 @@ MAX_MU = 1.0
 MU_FACTOR = 10.0
 # Above this ridge the Gauss-Newton step no longer estimates the distance to the minimiser.
 MAX_DISTANCE_MU = 1e-3
+# Expand a rectangular region only if the step used nearly all of its radius.
+BOX_RADIUS_HIT = 0.9
+
+
+def _pin(H: torch.Tensor, g: torch.Tensor, free: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``H`` and ``g`` with the coordinates that are not free pinned: a zero step along them, at full size.
+
+    Their rows and columns of ``H`` are zero but for a diagonal entry, and their entries of ``g`` are zero, so every
+    step leaves them where they are. Removing them instead would change the layout that a structured linear solver
+    relies on (the eliminated blocks of :func:`piazzi.schur_solver`). The diagonal entry is the largest free one, so
+    that the floors and means relative to ``diag(H)`` are those of the free coordinates. A sparse ``H`` stays sparse.
+    """
+    pinned = ~free
+    free_diag = diagonal(H)[free].abs()
+    pin = free_diag.max().item() if free_diag.numel() else 1.0
+    pin = pin if pin > 0 else 1.0
+    g = torch.where(pinned, torch.zeros_like(g), g)
+    if not is_sparse(H):
+        keep = (free[:, None] & free[None, :]).to(H.dtype)
+        return H * keep + torch.diag(pinned.to(H.dtype) * pin), g
+    rows, cols, values = entries(H)
+    keep = free[rows] & free[cols]
+    where = pinned.nonzero().reshape(-1)
+    indices = torch.cat((torch.stack((rows[keep], cols[keep])), torch.stack((where, where))), dim=1)
+    values = torch.cat((values[keep], values.new_full((where.numel(),), pin)))
+    return torch.sparse_coo_tensor(indices, values, H.shape, check_invariants=False).coalesce(), g
+
+
+def _bound_stride(start, direction, lower, upper):
+    """The first nonnegative stride along a ray, and the faces that it reaches."""
+    limit = torch.where(direction > 0, upper, lower)
+    strides = torch.where(direction != 0, (limit - start) / direction, math.inf)
+    stride = max(0.0, strides.min().item())
+    return stride, strides == stride, limit
+
+
+def _box_step(g, gn, alpha, lower, upper):
+    """Intersect the Cauchy and Gauss-Newton segments with the feasible step box."""
+    if gn is not None and bool(((lower <= gn) & (gn <= upper)).all()):
+        return gn
+    origin = torch.zeros_like(g)
+    first_hit, faces, limits = _bound_stride(origin, -g, lower, upper)
+    stride = min(alpha, first_hit)
+    cauchy = (-stride * g).clamp(lower, upper) if math.isfinite(stride) else origin
+    if math.isfinite(first_hit) and first_hit <= alpha:
+        return torch.where(faces, limits, cauchy)
+    if gn is None:
+        return cauchy
+    direction = gn - cauchy
+    stride, faces, limits = _bound_stride(cauchy, direction, lower, upper)
+    return torch.where(faces, limits, cauchy + stride * direction).clamp(lower, upper)
 
 
 def _traditional_step(gs, gns, alpha, radius):
@@ -147,6 +199,8 @@ def dogleg(
     x0: torch.Tensor,
     *,
     dogleg_type: str = "traditional",
+    region: str = "ellipsoid",
+    bounds: tuple | torch.Tensor | None = None,
     has_aux: bool = False,
     manifold: Manifold | None = None,
     value_fun: Callable | None = None,
@@ -212,16 +266,36 @@ def dogleg(
     roots of a quartic, and predicts a larger decrease than the traditional step at the same
     radius.
 
+    With ``region="box"``, traditional dogleg uses ``max(abs(s)) <= radius`` intersected
+    with ``bounds - x``. Fixed coordinates, and coordinates on a bound whose gradient
+    points out of the box, are pinned: their rows of ``H`` and entries of ``g`` are zeroed
+    (with a diagonal entry), so the linear solver sees ``H`` at full size and layout.
+    Trial points can land exactly on a bound. This
+    mode accepts a trial only if its loss strictly decreases; when that loss came from
+    ``value_fun``, the system evaluated at the accepted point may give a loss up to the
+    rounding noise, ``8 * eps * |loss|``, above the previous one (another code path), the
+    allowance that a small step of the ellipsoid also has. It
+    expands the radius only for a successful step that reaches at least 90% of it, and
+    checks the projected gradient for stationarity. Its estimate of the distance to the
+    minimiser is the Gauss-Newton step on the free coordinates projected onto the bounds
+    (not the dog-leg path, which stops at the first bound that it meets). After a
+    rejection, it reports ``feasible dogleg step below working precision`` when that
+    projected step leaves the point unmoved, or the model predicts a change below the
+    rounding noise for it and the rejected value has not measurably increased. The rule for a
+    collapsed trust region below (``predicted decrease below rounding noise``) applies only to
+    a trial step that reaches at least 90% of the radius, not to one cut short by a bound.
+
     ``gtol``, ``ftol`` and ``xtol`` (all off by default) add the stopping rules of the same names, with the
     messages ``gradient below gtol``, ``function change below ftol`` and, as for ``step_tol``,
-    ``step below step_tol``; ``xtol`` is judged on the Gauss-Newton step.
+    ``step below step_tol``. Both step tolerances use the Gauss-Newton step or, in the
+    rectangular region, the Gauss-Newton step projected onto the bounds.
 
-    The run stops, as converged, once the Gauss-Newton step from the current point is below
-    ``step_tol`` (max-norm) and a step is accepted; when the gradient is exactly zero; or when
+    In the ellipsoid, the run stops as converged when the Gauss-Newton step from the current
+    point is below ``step_tol`` (max-norm) and a step is accepted; when the gradient is exactly zero; or when
     a trial fails and either the Gauss-Newton step leaves ``x`` unmoved (every entry within 64
     units in the last place of its scale) or the model predicts less than the rounding noise,
     ``8 * eps * |loss|``, for it. These are the rules of :func:`piazzi.gauss_newton`, with the
-    Gauss-Newton step, always available here, as the estimate of the distance to the minimiser;
+    Gauss-Newton step as the estimate of the distance to the minimiser;
     they end a float32 run at its minimiser. A Gauss-Newton step with a ridge above ``1e-3`` is
     no such estimate and ends no run. Where the Gauss-Newton step is no distance estimate at
     all (a singular ``H`` at the minimiser, for example ``r = x^2 + 5``), the trust region
@@ -246,6 +320,12 @@ def dogleg(
         dogleg_type (str, optional): ``"traditional"`` (the path through the Cauchy and
             Gauss-Newton points) or ``"subspace"`` (the minimiser of the model in their span).
             Default: ``"traditional"``
+        region (str, optional): ``"ellipsoid"`` or ``"box"``. A box requires traditional
+            dogleg, identity damping and Euclidean coordinates. Default: ``"ellipsoid"``
+        bounds (tuple or Tensor, optional): for ``region="box"``, a ``(lb, ub)`` pair of
+            scalars or tensors of the shape of ``x0``, or ``(n, 2)`` tensor of pairs. Use
+            ``-inf`` and ``inf`` for missing sides. ``x0`` must be feasible; equal endpoints
+            fix a coordinate. Default: ``None``
         has_aux (bool, optional): whether ``system`` also returns an auxiliary output (any
             tree of tensors), returned detached in ``result.aux`` and ``info.aux``.
             Default: ``False``
@@ -259,15 +339,15 @@ def dogleg(
             again.
         max_iter (int, optional): maximum number of iterations, accepted or rejected.
             Default: ``100``
-        step_tol (float, optional): the Gauss-Newton step's max-norm below which an accepted
-            step ends the run as converged. Default: ``1e-5``
+        step_tol (float, optional): max-norm of the Gauss-Newton step (in box mode, projected onto
+            the bounds) below which an accepted step ends the run as converged. Default: ``1e-5``
         ftol (float, optional): stop, as converged, after an accepted step that changes the loss by
             at most ``ftol * max(|f_old|, |f_new|)`` (Ceres's ``function_tolerance``).
             Default: ``0.0``, which is off.
         gtol (float, optional): stop, as converged, once the max-norm of the gradient (in tangent
             coordinates on a manifold) is at most ``gtol``, checked at every point including ``x0``.
             A gradient that is exactly zero always stops the run. Default: ``0.0``
-        xtol (float, optional): like ``step_tol`` but relative: the Gauss-Newton step also counts as
+        xtol (float, optional): like ``step_tol`` but relative: the same distance estimate also counts as
             below tolerance when the 2-norm of the change of ``x`` along it is at most
             ``xtol * (xtol + |x|)``. The norms are those of the stored point: on a manifold, of the
             change of its entries, not of the tangent step. Default: ``0.0``
@@ -314,6 +394,13 @@ def dogleg(
         >>> res.converged, torch.allclose(res.x, torch.tensor([2.0, 3.0], dtype=torch.float64))
         (True, True)
     """
+    if region not in ("ellipsoid", "box"):
+        raise ValueError(f"region must be 'ellipsoid' or 'box', got {region!r}")
+    box = region == "box"
+    if bounds is not None and not box:
+        raise ValueError("bounds require region='box'")
+    if box and (dogleg_type != "traditional" or damping != "identity" or manifold is not None):
+        raise ValueError("region='box' requires traditional dogleg, identity damping and Euclidean coordinates")
     if dogleg_type not in ("traditional", "subspace"):
         raise ValueError(f"dogleg_type must be 'traditional' or 'subspace', got {dogleg_type!r}")
     if damping not in ("identity", "marquardt"):
@@ -326,6 +413,10 @@ def dogleg(
     callback = with_progress(callback, verbose)
     linear_solver = resolve_linear_solver(linear_solver)
     x, shape = check_x0(x0, manifold)
+    limits = parse_bounds((None, None) if bounds is None else bounds, x, shape) if box else None
+    # Outside, not "not inside": a NaN in x0 is neither, and reaches the check that the objective is finite at x0.
+    if limits is not None and bool(((x < limits[0]) | (x > limits[1])).any()):
+        raise ValueError("x0 is outside bounds")
     counts = {"sys": 0, "f": 0, "linear": 0}
 
     def count_linear(iterations):
@@ -333,7 +424,8 @@ def dogleg(
 
     def eval_sys(xv):
         with torch.no_grad():
-            out = system(xv.reshape(shape))
+            point = xv.reshape(shape)
+            out = system(point.clone() if box else point)
         counts["sys"] += 1
         # _from_system_output copies: a system may write into the same output buffers at every call, and
         # the solver keeps g and H of the current point while it evaluates trial points.
@@ -355,11 +447,16 @@ def dogleg(
         if value_fun is None:
             return eval_sys(xv)
         with torch.no_grad():
-            loss = value_fun(xv.reshape(shape))
+            point = xv.reshape(shape)
+            loss = value_fun(point.clone() if box else point)
         if isinstance(loss, tuple):  # a value_fun that also returns aux
             loss = loss[0]
         counts["f"] += 1
         return loss.detach(), None, None
+
+    def host(t):
+        """``t`` on the solve device in the solve dtype, where the box-mode step and its bounds are computed."""
+        return transfer(t, solve_device, solve_dtype)
 
     def noise(f_val):
         return 8 * torch.finfo(f.dtype).eps * abs(f_val)
@@ -407,9 +504,12 @@ def dogleg(
     class Model:
         """What one linearisation gives, reused by every trial of the iteration."""
 
-        def __init__(self, mc):
+        def __init__(self, mc, free=None):
             Hc, gc = mc.H, mc.g
             self.H = Hc
+            if free is not None:  # box mode: the active and fixed coordinates do not move
+                Hc, gc = _pin(Hc, gc, free)
+                mc = LocalQuadraticModel(mc.loss, gc, Hc, mc.aux)
             diag = diagonal(Hc)
             magnitude = diag.abs()
             floor = max(1e-12 * magnitude.max().item(), torch.finfo(gc.dtype).tiny)
@@ -434,6 +534,8 @@ def dogleg(
             self.mu_used = math.inf
             while mu_state[0] < MAX_MU:
                 d = solve(mc, mu_state[0] * ridge_unit)
+                if free is not None:  # exactly zero, as an iterative solver may leave rounding there
+                    d = torch.where(free, d, torch.zeros_like(d))
                 if all_finite(d) and torch.dot(gc, d).item() < 0:
                     self.gn, self.mu_used = d, mu_state[0]
                     self.gns = d * self.scale
@@ -442,9 +544,26 @@ def dogleg(
                 mu_state[0] *= MU_FACTOR
             self.subspace = None
 
+        def box_step(self, radius, lower, upper):
+            """The dog-leg step in the rectangular trust region intersected with the bounds."""
+            step = _box_step(self.gs, self.gns, self.alpha, lower.clamp_min(-radius), upper.clamp_max(radius))
+            return step, step.abs().max().item()
+
         def distance_step(self):
             """The Gauss-Newton step if its ridge is light enough to estimate the distance to the minimiser."""
             return self.gn if self.mu_used <= MAX_DISTANCE_MU else None
+
+        def box_distance_step(self, state):
+            """The Gauss-Newton step projected onto the bounds: the distance estimate of the rectangular region.
+
+            Not the dog-leg path: it stops at the first face that it meets, so from just inside a bound it is as short
+            as the gap to that bound, however far the minimiser is along the other coordinates.
+            """
+            d = self.distance_step()
+            if d is None:
+                return None
+            _, lower, upper = state
+            return torch.minimum(torch.maximum(d, lower), upper)
 
         def hess_scaled(self, v):
             return matvec(self.H, v / self.scale) / self.scale
@@ -468,10 +587,13 @@ def dogleg(
         return result(0, False, "objective is not finite at x0")
     if mc.g.numel() == 0:
         return result(0, True, "no free parameters")
+    if limits is not None and torch.equal(*limits):
+        return result(0, True, "no free parameters")
     gc, Hc = mc.g, mc.H
     radius = min(initial_radius, max_radius)
     new_model, rejections = True, 0
     model: Model | None = None
+    box_state: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
     gn_unmoved: bool | None = None
     # Whether the first trial from a linearisation evaluates the full system: a bet that it is accepted.
     full_first = first_trial != "value"
@@ -483,16 +605,37 @@ def dogleg(
             # Checks the H read into Hc above (mc caches it), not J: J^T J can overflow where J is finite.
             if not mc._is_finite():
                 return result(it, False, "gradient or curvature is not finite")
-            g_max = gc.abs().max().item()
+            free = None
+            if limits is None:
+                g_max = gc.abs().max().item()
+            else:
+                lb, ub = limits
+                point, lower, upper = host(x), host(lb), host(ub)
+                box_state = point, lower - point, upper - point
+                g_max = projected_gradient_norm(point, gc, lower, upper)
+                active = (lower == upper) | ((point == lower) & (gc > 0)) | ((point == upper) & (gc < 0))
+                if bool(active.any()):
+                    free = ~active
             if g_max == 0:
-                return result(it, True, "gradient is zero")
+                return result(it, True, "projected gradient is zero" if box else "gradient is zero")
             if gradient_small(gtol, g_max):
                 return result(it, True, "gradient below gtol")
-            model, gn_unmoved, new_model = Model(mc), None, False
+            model, gn_unmoved, new_model = Model(mc, free), None, False
         assert model is not None
-        s, step_norm = model.step(radius)
+        if limits is None:
+            s, step_norm = model.step(radius)
+            x_new = retract(manifold, x, transfer(s, x.device, x.dtype))
+        else:
+            assert box_state is not None  # terms are built with the accepted model
+            lb, ub = limits
+            point, lower_step, upper_step = box_state
+            s, step_norm = model.box_step(radius, lower_step, upper_step)
+            x_new = (x + transfer(s, x.device, x.dtype)).clamp(lb, ub)
+            # Subtracting and adding back can round off the endpoint; retain exact active bounds.
+            x_new = torch.where((s == lower_step).to(x.device), lb, x_new)
+            x_new = torch.where((s == upper_step).to(x.device), ub, x_new)
+            s = host(x_new) - point
         pred = predicted_decrease(Hc, gc, s)
-        x_new = retract(manifold, x, transfer(s, x.device, x.dtype))
         moved = not torch.equal(x_new, x)
         if not moved:  # nothing to evaluate: a step that does not change x is never accepted
             f_new, mc_new = f, None  # nothing is evaluated: the model is not known
@@ -509,9 +652,20 @@ def dogleg(
         small = s.abs().max().item() < step_tol and fn <= f_val + noise(f_val)
         # No measurable decrease from a trial step below step_tol: no step at that scale can improve
         # the loss. This ends runs whose Gauss-Newton step is no distance estimate (a singular H at the
-        # minimiser), where the trust region collapses instead.
-        stalled = small and math.isfinite(fn) and pred <= noise(f_val)
+        # minimiser), where the trust region collapses instead. In the box, only a step that the radius limits shows the
+        # collapse: a step cut short by a bound just ahead is small whatever the distance to the minimiser.
+        stalled = (
+            (not box or step_norm >= BOX_RADIUS_HIT * radius) and small and math.isfinite(fn) and pred <= noise(f_val)
+        )
         accept = moved and math.isfinite(fn) and (rho > min_gain or (pred <= 0 and fn <= f_val) or small)
+        if box and accept:
+            accept = fn < f_val  # a strict decrease of the trial's loss
+            if accept and mc_new is None:
+                f_new, aux_new, mc_new = eval_sys(x_new)
+                fn = f_new.item()
+                # The system computes the loss on another code path than value_fun: within the rounding noise it is
+                # the same decrease, and rejecting it would throw away the evaluation of the system.
+                accept = math.isfinite(fn) and fn <= f_val + noise(f_val)
         if first_trial == "auto" and rejections == 0:
             full_first = accept  # bet on the full system after a first trial that was accepted, else value-only
         if accept:
@@ -519,15 +673,18 @@ def dogleg(
                 f_new, aux_new, mc_new = eval_sys(x_new)
             if rho < 0.25:
                 radius *= 0.5
-            elif rho > 0.75:
+            elif rho > 0.75 and (not box or step_norm >= BOX_RADIUS_HIT * radius):
                 radius = max(radius, 3.0 * step_norm)
             radius = min(radius, max_radius)
             mu_state[0] = max(MIN_MU, 2.0 * mu_state[0] / MU_FACTOR)
-            # The Gauss-Newton step from the old point estimates the distance to the minimiser.
-            d_gn = model.distance_step()
-            converged = d_gn is not None and (
-                d_gn.abs().max().item() < step_tol
-                or (xtol > 0 and relative_step_small(xtol, x, retract(manifold, x, transfer(d_gn, x.device, x.dtype))))
+            # A radius-limited step cannot establish proximity to the minimiser.
+            distance = model.distance_step() if box_state is None else model.box_distance_step(box_state)
+            converged = distance is not None and (
+                distance.abs().max().item() < step_tol
+                or (
+                    xtol > 0
+                    and relative_step_small(xtol, x, retract(manifold, x, transfer(distance, x.device, x.dtype)))
+                )
             )
             ftol_hit = function_change_small(ftol, f_val, fn)
             x, f, aux = x_new, f_new, aux_new
@@ -552,7 +709,14 @@ def dogleg(
             stop = notify(it, f_start, False)
             if stalled:
                 return result(it + 1, True, "predicted decrease below rounding noise")
-            d_gn = model.distance_step()
+            d_gn = None if box else model.distance_step()
+            if limits is not None and box_state is not None and math.isfinite(fn):
+                full_step = model.box_distance_step(box_state)
+                if full_step is not None:
+                    full_point = (x + transfer(full_step, x.device, x.dtype)).clamp(*limits)
+                    full_pred = predicted_decrease(Hc, gc, full_step)
+                    if unmoved(manifold, x, full_point) or below_noise(abs(full_pred), fn, f_val):
+                        return result(it + 1, True, "feasible dogleg step below working precision")
             if d_gn is not None and math.isfinite(fn):
                 if gn_unmoved is None:
                     gn_x = retract(manifold, x, transfer(d_gn, x.device, x.dtype))

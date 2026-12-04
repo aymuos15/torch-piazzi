@@ -76,6 +76,39 @@ def bounds_to_scipy(bounds):
     return bounds
 
 
+def bounds_limits(bounds, n: int, *, pairs: bool):
+    """``bounds`` as ``(lb, ub, keep_feasible)`` arrays of length ``n``, or ``None`` when all are infinite.
+
+    ``bounds`` is a :class:`scipy.optimize.Bounds` (tensors in it are converted), an ``(n, 2)`` tensor or
+    array of ``(min, max)`` rows, or a sequence, read as SciPy reads it: one ``(min, max)`` pair per
+    variable for :func:`scipy.optimize.minimize` (``pairs=True``, ``None`` meaning no bound), and an
+    ``(lb, ub)`` pair for :func:`scipy.optimize.least_squares`. ``lb`` and ``ub`` are float64.
+    """
+    import scipy.optimize
+
+    if bounds is None:
+        return None
+    keep: Any = False
+    if pairs and not isinstance(bounds, (scipy.optimize.Bounds, torch.Tensor, np.ndarray)):
+        rows = np.array(
+            [[-np.inf if lo is None else lo, np.inf if hi is None else hi] for lo, hi in bounds], dtype=float
+        )
+        lower, upper = rows[:, 0], rows[:, 1]
+    else:
+        limits = bounds_to_scipy(tuple(bounds) if isinstance(bounds, list) else bounds)
+        if isinstance(limits, scipy.optimize.Bounds):
+            lower, upper, keep = limits.lb, limits.ub, limits.keep_feasible
+        elif isinstance(limits, np.ndarray):
+            lower, upper = limits[:, 0], limits[:, 1]
+        else:
+            lower, upper = limits
+    lower = np.broadcast_to(np.asarray(lower, dtype=np.float64), (n,)).copy()
+    upper = np.broadcast_to(np.asarray(upper, dtype=np.float64), (n,)).copy()
+    if np.isneginf(lower).all() and np.isposinf(upper).all():
+        return None
+    return lower, upper, np.broadcast_to(np.asarray(keep, dtype=bool), (n,)).copy()
+
+
 def iteration_callback(callback, like, shape, last, counts, cost_of):
     """Adapt a piazzi ``callback(info)`` to SciPy's ``callback(intermediate_result)``.
 

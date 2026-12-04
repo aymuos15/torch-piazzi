@@ -10,3 +10,7 @@ Requires the ``piazzi[pypose]`` extra; ``import piazzi`` does not load it. See t
 :doc:`backends guide <../guide/backends>`.
 
 .. autofunction:: least_squares
+
+.. autoclass:: SE3
+
+.. autoclass:: SO3
