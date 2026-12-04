@@ -50,29 +50,32 @@ before Claude starts. Only the requester can re-run their job. To request work o
 a new `@claude` comment. Rotate your secret when the token expires; to opt out, remove the secret and revoke
 the token. Only opt in if you are comfortable entrusting your token to this repository's Actions workflows.
 
-Put `haiku`, `sonnet` or `opus` right after the mention to choose Claude Haiku 5.5, Sonnet 5.5 or Opus 5.5 for that
-task, for example `@claude opus review the Schur solver change`. Without a keyword the bot uses Sonnet 5.5. The text is
-only matched against these three words, and anything else gives the default (`claude.yml`, the step "Choose the
-model"). A larger model uses more of your own subscription. The run log shows the model that was used (`"model"` in
-the SDK options).
+Put `haiku`, `sonnet` or `opus` right after the first mention to choose Claude Haiku 5.5, Sonnet 5.5 or Opus 5.5
+for that task, for example `@claude opus review the Schur solver change`. Without a keyword the bot uses Sonnet 5.5.
+Quoted lines (starting with `>`) and fenced code blocks are ignored, and a word that is not one of the three gives
+the default (`claude.yml`, the step "Choose the model"). A larger model uses more of your own subscription, and a
+model that your account cannot use makes the run fail within seconds, with an error and no reason: write the
+mention without a keyword to get the default. The run log shows the model that was used (`"model"` in the SDK
+options).
 
 The bot runs on a single-use GitHub Actions VM (CPU only) and may use `uv run` (tests, linters and one-off scripts),
-`uv pip` (a package), read-only `git`, and `gh` to open, read and comment on PRs and to read issues, but not to merge,
-close or approve one, and may edit files in `src/`, `tests/`, `docs/`, `notebooks/` and `scripts/`, `README.md`,
-`pyproject.toml` and `conftest.py`, but not in `.github/` or `AGENTS.md` (the `--allowedTools` of `claude.yml`). A
-command that needs approval is denied, because nobody can approve it in CI (Claude Code's auto mode was not available in the run that we checked, so `--permission-mode` is
-`acceptEdits`, which also lets file commands such as `mkdir` or `rm` run in the checkout). `uv sync` is not allowed:
-the job has the CPU build of torch, and a sync would replace it with the CUDA wheels. `uv run` and `uv pip` can still
-run any code, including any package from PyPI, so the sandbox and the protected `main` are what limit it. The commands run in a sandbox with the tokens removed from
-their environment (best effort), and they can reach only PyPI, download.pytorch.org, GitHub, the NIST and BAL data hosts and the
-documentation hosts below (the `settings` of `claude.yml`; Claude Code adds the `WebFetch` hosts to the sandbox's).
-`WebFetch` runs outside that sandbox: it reads the documentation of the project's tools (python.org, pytorch.org,
-scipy.org, numpy.org, pytest.org, astral.sh for uv and ruff, sphinx-doc.org, ceres-solver.org, with their
-subdomains, and pyright's, MyST's, piazzi's own and GitHub's documentation hosts). A fetch of any other host is
-denied, and `WebSearch` is disabled.
-The token git pushes with stays readable in `.git/config` until the job ends, when the
-action revokes it, and it cannot push to `main`, which needs a reviewed PR. The bot reads everything in the thread
-it is started on: do not start it on a thread with text from outsiders that you have not read.
+`uv pip` and `uv lock` (a package and the lock file), read-only `git`, and `gh` to open, read and comment on PRs and
+to read issues, but not to merge, close or approve one. Its edit tool may change files in `src/`, `tests/`, `docs/`,
+`notebooks/` and `scripts/`, `README.md`, `pyproject.toml`, `uv.lock`, `conftest.py` and `data/README.md` (the
+`--allowedTools` of `claude.yml`). That list is not a limit: `uv run` can run any code, including any package from
+PyPI, and Claude Code's `acceptEdits` mode, which is used because auto mode was not available in the run that we
+checked, also lets file commands such as `mkdir`, `rm` or `sed` run in the checkout. The sandbox, the protected `main`,
+the code-owner review of `.github/` and `AGENTS.md`, and the fact that the GitHub App cannot push workflow files are
+what limit it. A command that needs approval is denied, because nobody can approve it in CI. `uv sync` is not allowed:
+the job has the CPU build of torch, and a sync would replace it with the CUDA wheels. The commands run in a sandbox
+with the tokens removed from their environment (best effort), and they can reach only PyPI, download.pytorch.org,
+GitHub, the NIST and BAL data hosts and the documentation hosts below (the `settings` of `claude.yml`; Claude Code
+adds the `WebFetch` hosts to the sandbox's). `WebFetch` runs outside that sandbox: it reads the documentation of the
+project's tools (python.org, pytorch.org, scipy.org, numpy.org, pytest.org, astral.sh for uv and ruff, sphinx-doc.org,
+ceres-solver.org, with their subdomains, and pyright's, MyST's, piazzi's own and GitHub's documentation hosts). A fetch
+of any other host is denied, and `WebSearch` is disabled.
+The token git pushes with stays readable in `.git/config` until the job ends, when the action revokes it, and it
+cannot push to `main`, which needs a reviewed PR. The bot reads everything in the thread it is started on: do not start it on a thread with text from outsiders that you have not read.
 
 ## Releases and versioning
 
