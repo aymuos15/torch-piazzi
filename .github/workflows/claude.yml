@@ -95,9 +95,11 @@ jobs:
           claude_code_oauth_token: ${{ secrets[env.CLAUDE_TOKEN_SECRET_NAME] }}
           additional_permissions: |
             actions: read
-          # Commands reach only the hosts of `sandbox.network`: package indexes, GitHub, and the benchmark data (NIST,
-          # BAL). WebFetch runs outside that sandbox, so the `permissions.allow` rules list the documentation hosts it may
-          # fetch without a review. Any other host is not blocked, but goes through auto mode's safety review. WebSearch
+          # Commands reach the hosts of `sandbox.network` (package indexes, GitHub, the benchmark data: NIST and BAL) and,
+          # because Claude Code adds them, the hosts of the `WebFetch` rules below. WebFetch runs outside the sandbox, so
+          # these rules list the documentation hosts it may fetch without a review: a `*.` rule covers the subdomains
+          # but not the domain itself, hence both, and only domains that are all the project's own get one (not github.io
+          # or readthedocs.io). Any other host is not blocked, but goes through auto mode's safety review. WebSearch
           # cannot be limited by host and is disabled below. Add a host here and in docs/contributing.md when a task
           # needs it.
           settings: |
@@ -107,17 +109,25 @@ jobs:
               "www.itl.nist.gov", "grail.cs.washington.edu"
             ]}},
             "permissions": {"allow": [
-                "WebFetch(domain:docs.python.org)",
-                "WebFetch(domain:docs.pytorch.org)",
-                "WebFetch(domain:docs.scipy.org)",
+                "WebFetch(domain:python.org)",
+                "WebFetch(domain:*.python.org)",
+                "WebFetch(domain:pytorch.org)",
+                "WebFetch(domain:*.pytorch.org)",
+                "WebFetch(domain:scipy.org)",
+                "WebFetch(domain:*.scipy.org)",
                 "WebFetch(domain:numpy.org)",
-                "WebFetch(domain:docs.pytest.org)",
-                "WebFetch(domain:docs.astral.sh)",
-                "WebFetch(domain:microsoft.github.io)",
-                "WebFetch(domain:www.sphinx-doc.org)",
-                "WebFetch(domain:myst-parser.readthedocs.io)",
-                "WebFetch(domain:cai4cai.github.io)",
+                "WebFetch(domain:*.numpy.org)",
+                "WebFetch(domain:pytest.org)",
+                "WebFetch(domain:*.pytest.org)",
+                "WebFetch(domain:astral.sh)",
+                "WebFetch(domain:*.astral.sh)",
+                "WebFetch(domain:sphinx-doc.org)",
+                "WebFetch(domain:*.sphinx-doc.org)",
                 "WebFetch(domain:ceres-solver.org)",
+                "WebFetch(domain:*.ceres-solver.org)",
+                "WebFetch(domain:microsoft.github.io)",
+                "WebFetch(domain:cai4cai.github.io)",
+                "WebFetch(domain:myst-parser.readthedocs.io)",
                 "WebFetch(domain:docs.github.com)"
             ]}}
           # Auto mode (the action's default): Claude may run any command, but one that no allow rule covers runs only
