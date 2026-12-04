@@ -61,7 +61,7 @@ options).
 The bot runs on a single-use GitHub Actions VM (CPU only) and may use `uv run` (tests, linters and one-off scripts),
 `uv pip` and `uv lock` (a package and the lock file), read-only `git` (with `fetch`, `ls-remote` and
 `branch`), and `gh` to open, read and comment on PRs and to read issues, but not to merge, close or approve one. Its edit tool may change files in `src/`, `tests/`, `docs/`,
-`notebooks/` and `scripts/`, `README.md`, `pyproject.toml`, `uv.lock`, `conftest.py` and `data/README.md` (the
+`notebooks/` and `scripts/`, `README.md`, `pyproject.toml`, `uv.lock`, `conftest.py`, `data/README.md` and the git-ignored `local_sandbox/` for scratch scripts (the
 `--allowedTools` of `claude.yml`). That list is not a limit: `uv run` can run any code, including any package from
 PyPI, and Claude Code's `acceptEdits` mode, which is used because auto mode was not available in the run that we
 checked, also lets file commands such as `mkdir`, `rm` or `sed` run in the checkout. The sandbox, the protected `main`,
