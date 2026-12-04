@@ -101,10 +101,18 @@ class BenchmarkReports(SphinxDirective):
         return [nodes.raw("", html, format="html")]
 
 
+def _benchmark_assets(app, pagename, templatename, context, doctree):
+    """Load the report's script and stylesheet (shared with the standalone report) on the Benchmarks page only."""
+    if pagename == "benchmark-reports":
+        app.add_css_file("report.css")
+        app.add_js_file("report.js", loading_method="defer")
+        app.add_js_file("benchmark-reports.js", loading_method="defer")
+
+
 def setup(app):
     """Register the benchmark report renderer."""
     app.add_directive("benchmark-reports", BenchmarkReports)
-    app.add_js_file("benchmark-reports.js", loading_method="defer")
+    app.connect("html-page-context", _benchmark_assets)
 
 
 # -- API reference --------------------------------------------------------------------
@@ -158,7 +166,7 @@ _GITHUB_MARK = (
 
 html_theme = "furo"
 html_title = f"piazzi {release}"
-html_static_path = ["_static"]
+html_static_path = ["_static", "../src/piazzi/benchmark/_assets"]  # report.js and report.css
 html_css_files = ["tables.css"]  # alternating rows in tables, including notebook outputs
 # api.html redirects old links (the API reference moved to api/).
 html_extra_path = ["_extra"]

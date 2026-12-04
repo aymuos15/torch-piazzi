@@ -1,10 +1,10 @@
 # Benchmarks
 
-Compare archived solver runs by piazzi version and runner. The performance
-profiles show fractions solved relative to the cheapest solver for each case;
-the data profiles divide each evaluation budget by the number of parameters
-plus one. See the {doc}`benchmark guide <guide/benchmark>` for how to reproduce
-or archive a run.
+Compare archived solver runs by piazzi version and runner: which solver solves
+which problem, at what cost, and how the solvers compare in performance and data
+profiles. [Reading a report](guide/benchmark.md#reading-a-report) explains each
+view; the {doc}`benchmark guide <guide/benchmark>` also says how to reproduce or
+archive a run.
 
 ```{benchmark-reports}
 ```
