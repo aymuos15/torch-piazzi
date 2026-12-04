@@ -26,6 +26,7 @@ Deterministic PyTorch solvers for nonlinear fitting problems (pose or camera reg
 uv sync --group dev --group notebooks
 uv run ruff check .
 uv run ruff format --check .   # also formats notebooks and README code blocks
+npx --yes @biomejs/biome@2.6.10 check .   # when JavaScript or CSS changed (needs node; the files are listed in biome.json)
 uv run pyright                 # type-checks src/ (standard mode)
 uv run pytest -q               # tests and docstring examples; warnings are errors (filterwarnings = ["error"])
 uv run python scripts/execute_notebooks.py   # when the library or a notebook changed: ask first, see below

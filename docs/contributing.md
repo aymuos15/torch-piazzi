@@ -6,6 +6,7 @@ Development uses [uv](https://docs.astral.sh/uv/):
 uv sync --group dev --group notebooks
 uv run ruff check .
 uv run ruff format --check .
+npx --yes @biomejs/biome@2.6.10 check .   # when JavaScript or CSS changed (needs node; the files are listed in biome.json)
 uv run pyright
 uv run pytest -q
 uv run python scripts/execute_notebooks.py   # when the library or a notebook changed
