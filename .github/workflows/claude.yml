@@ -77,6 +77,17 @@ jobs:
           python-version: "3.12"
       - run: uv venv && uv pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: uv pip install -e . --group dev --group notebooks
+      # CLAUDE_CODE_SUBPROCESS_ENV_SCRUB turns on Claude Code's command sandbox (bubblewrap, with socat for its network
+      # proxy). The action installs its dependencies only when allowed_non_write_users is set, so install them here
+      # with the commands of its own step (action.yml, "Install subprocess isolation dependencies").
+      - name: Install the command sandbox dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap socat
+          # Ubuntu 24.04 restricts the user namespaces bubblewrap needs; the runner VM is discarded after the job.
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       # Pinned to a commit (the v1.0.293 release): this step holds the secret, and a tag can be moved.
       # Dependabot bumps it.
       - uses: anthropics/claude-code-action@79726e053e92242dd7646f03bbe761ca2a2a6aa6  # v1.0.293
