@@ -95,13 +95,13 @@ jobs:
           claude_code_oauth_token: ${{ secrets[env.CLAUDE_TOKEN_SECRET_NAME] }}
           additional_permissions: |
             actions: read
-          # Commands reach the hosts of `sandbox.network` (package indexes, GitHub, the benchmark data: NIST and BAL) and,
-          # because Claude Code adds them, the hosts of the `WebFetch` rules below. WebFetch runs outside the sandbox, so
-          # these rules list the documentation hosts it may fetch without a review: a `*.` rule covers the subdomains
-          # but not the domain itself, hence both, and only domains that are all the project's own get one (not github.io
-          # or readthedocs.io). Any other host is not blocked, but goes through auto mode's safety review. WebSearch
-          # cannot be limited by host and is disabled below. Add a host here and in docs/contributing.md when a task
-          # needs it.
+          # Commands reach the hosts of `sandbox.network` (package indexes, GitHub, the benchmark data: NIST and BAL)
+          # and, because Claude Code adds them, the hosts of the `WebFetch` rules below. WebFetch runs outside the
+          # sandbox, so these rules list the documentation hosts it may fetch without a review: a `*.` rule covers the
+          # subdomains but not the domain itself, hence both, and only domains that are all the project's own get one
+          # (not github.io or readthedocs.io). Any other host is not blocked, but goes through auto mode's safety
+          # review. WebSearch cannot be limited by host and is disabled below. Add a host here and in
+          # docs/contributing.md when a task needs it.
           settings: |
             {"sandbox": {"network": {"allowedDomains": [
               "pypi.org", "files.pythonhosted.org", "download.pytorch.org",
