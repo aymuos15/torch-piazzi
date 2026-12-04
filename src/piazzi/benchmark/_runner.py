@@ -114,6 +114,33 @@ MGH_BOUNDED_SOLVERS = {
     "lbfgs": MGH_SOLVERS["lbfgs"],  # L-BFGS-B: the projected L-BFGS of piazzi.lbfgs with bounds
 }
 
+# The solver settings of the BAL regression benchmark (tests/bal_benchmark.py): the methods of least_squares_system
+# with piazzi.schur_solver, 100 iterations, lm and gn with the step capped as in the bundle adjustment notebook.
+BAL_BUDGET = 100
+BAL_SOLVERS = {
+    "lm": (Solver("lm", "schur", options={"damping": "marquardt", "max_step": 1e3}), BAL_BUDGET),
+    "gn": (Solver("gn", "schur", options={"max_step": 1e3}), BAL_BUDGET),
+    "dogleg": (Solver("dogleg", "schur"), BAL_BUDGET),
+    "trf": (Solver("trf", "schur"), BAL_BUDGET),
+}
+# The BAL problems of the slow regression test and of --bal-settings: each run under a minute. The other BAL problems
+# take up to ten minutes per run (schur_solver makes V^-1 W^T dense, of points times cameras).
+BAL_PROBLEMS = ("bal.ladybug_49", "bal.ladybug_73", "bal.trafalgar_21", "bal.trafalgar_50", "bal.dubrovnik_16")
+MAX_COST_DIGITS = 12.0  # a cost at or below the best known one has this many digits
+
+
+def best_known_digits(problem: BenchmarkProblem, cost: float) -> float:
+    """The correct digits of ``cost`` against ``problem.metadata["best_known_cost"]``, as Ceres Solver counts them.
+
+    A problem without a certified optimum (BAL) is scored against the lowest cost known. A cost at or below it has
+    ``MAX_COST_DIGITS``: a better local minimum, not a wrong answer.
+    """
+    best = problem.metadata["best_known_cost"]
+    if not math.isfinite(cost):
+        return 0.0
+    excess = (cost - best) / best
+    return MAX_COST_DIGITS if excess <= 0 else min(max(-math.log10(excess), 0.0), MAX_COST_DIGITS)
+
 
 def nist_solvers(smoke: bool = False) -> tuple[dict[str, tuple[Solver, int]], dict[str, tuple[Solver, int]]]:
     """The residual and scalar solver settings shared by the NIST notebook and CLI."""
@@ -340,6 +367,8 @@ def run_case(
         digits, threshold = problem.parameter_digits(result.x), NIST_SOLVED_DIGITS
     elif finite and problem.optimal_cost is not None:
         digits = problem.log_relative_error(loss)
+    elif finite and problem.metadata.get("best_known_cost") is not None:
+        digits = best_known_digits(problem, loss)
     if digits is not None and not math.isfinite(digits):
         digits = None
     if not finite:
@@ -357,7 +386,7 @@ def run_case(
         objective=loss if finite else None,
         elapsed_time=elapsed,
         digits=digits,
-        solved=finite and digits is not None and digits >= threshold,  # no optimum: scored by the CLI
+        solved=finite and digits is not None and digits >= threshold,  # neither optimum nor best known: by the CLI
         converged=bool(result.converged),
         iter=result.n_iter,
         n_fun_grad=result.n_fun_grad,

@@ -24,6 +24,8 @@ from ._mgh import SPECS
 from ._registry import get_problem, list_problems
 from ._report import render_html
 from ._runner import (
+    BAL_PROBLEMS,
+    BAL_SOLVERS,
     COST_SOLVED_DIGITS,
     MGH_BOUNDED_SOLVERS,
     MGH_SOLVERS,
@@ -56,6 +58,11 @@ def _parser() -> argparse.ArgumentParser:
         settings = command.add_mutually_exclusive_group()
         settings.add_argument("--nist-settings", action="store_true", help="select the NIST notebook's solver preset")
         settings.add_argument("--mgh-settings", action="store_true", help="select the MGH regression solver preset")
+        settings.add_argument(
+            "--bal-settings",
+            action="store_true",
+            help="select the BAL regression solver preset (on its five problems, unless --problem or --suite)",
+        )
     run.add_argument("--start", type=int, action="append", help="zero-based starting point index")
     run.add_argument("--max-iter", type=int, help="per-case budget (max_nfev for SciPy least squares)")
     run.add_argument("--device", default="cpu")
@@ -75,6 +82,10 @@ def _problem_names(args: argparse.Namespace) -> list[str]:
         suites = ["mgh", "scipy"] if args.smoke else ["mgh", "nist", "bal"]
         if args.mgh_settings:
             suites = ["mgh"]
+        if args.bal_settings:
+            if args.smoke:
+                raise ValueError("--smoke cannot construct problems that need downloaded data (--bal-settings)")
+            return list(BAL_PROBLEMS)
     names = list(args.problem)
     for suite in suites:
         if args.smoke:
@@ -146,6 +157,8 @@ def _system_info() -> dict[str, Any]:
 def _solver_settings(args: argparse.Namespace) -> dict[str, tuple[Solver, int]]:
     if args.mgh_settings:
         return MGH_SOLVERS | MGH_BOUNDED_SOLVERS  # the same trf in both
+    if args.bal_settings:
+        return BAL_SOLVERS
     if args.nist_settings:
         residual, scalar = nist_solvers()
         return residual | scalar
@@ -194,6 +207,7 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
         "smoke": args.smoke,
         "nist_settings": args.nist_settings,
         "mgh_settings": args.mgh_settings,
+        "bal_settings": args.bal_settings,
     }
     if device.type == "cuda":
         props = torch.cuda.get_device_properties(device)
@@ -245,6 +259,7 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
                 "has_bounds": problem.bounds is not None,
                 "objtype": "least_squares" if problem.is_least_squares else "scalar",
                 "optimal_cost": problem.optimal_cost,
+                "best_known_cost": problem.metadata.get("best_known_cost"),
             }
         )
         case_start = len(rows)
@@ -261,7 +276,7 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
                         ncon=0,
                     )
                 )
-        if problem.optimal_cost is None:
+        if problem.optimal_cost is None and problem.metadata.get("best_known_cost") is None:
             problems[-1]["best_observed_cost"] = _score_against_best(rows[case_start:])
         _write(args.out, json.dumps(report, allow_nan=False, indent=2) + "\n")  # keep what has run if a later one dies
     return failures

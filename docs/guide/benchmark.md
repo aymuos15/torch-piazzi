@@ -123,6 +123,13 @@ uses 1,000 iterations for the residual solvers, 5,000 for the scalar
 minimisers and strong Wolfe line search for L-BFGS. List these solvers with
 `list-solvers --mgh-settings`.
 
+`run --bal-settings --out bal.json` runs the BAL regression benchmark: `lm`,
+`gn`, `dogleg` and `trf` of `least_squares_system` with `schur_solver`, 100
+iterations, and `lm` and `gn` with their step capped at 1,000, on the five
+problems of its slow tier (Ladybug 49 and 73, Trafalgar 21 and 50, Dubrovnik
+16; a few minutes in all). `--problem` runs others, such as the large ones of the
+very slow tier (up to ten minutes per run).
+
 The JSON report has a schema version, run metadata, a problem table and
 one row per solver and starting point. The three evaluation counts come
 directly from the solver. On least-squares problems all adapters use the
@@ -154,12 +161,13 @@ command used for that run. The counts of a run can differ on another platform,
 since rounding differs between CPUs, libraries and PyTorch builds.
 
 The CLI uses the same eight BAL problems as the benchmark registry and regression tests.
-A problem without a known optimum (BAL, `scipy.bvp`, the scalar-only problems) is scored
-against the best cost that any run of that problem reached in the sweep: the report records
-it as `best_observed_cost`, and the `digits` and `solved` of its rows are relative to it. For BAL,
-this is separate from the registry's `best_known_cost` used by the regression tests. The CLI reference
-does not certify a global optimum. It makes the best run solved by construction; the solver's own
-`converged` flag stays a separate column.
+A BAL problem has no certified optimum: its runs are scored against the lowest cost known
+(`metadata["best_known_cost"]`, recorded in the report as `best_known_cost`), as the
+regression test scores them, and a run at or below it has the most digits. A problem with
+neither (`scipy.bvp`, the scalar-only problems) is scored against the best cost that any run
+of it reached in the sweep, recorded as `best_observed_cost`: an empirical reference that
+makes the best run solved by construction. The solver's own `converged` flag stays a
+separate column.
 
 The default starts are the first three of each problem (`--start` selects others). The report
 is rewritten after each problem, so an interrupted run leaves what has run. A problem that
@@ -180,9 +188,9 @@ the **problems** (a family such as `mgh` or `nist`, Gay's bounded variants
 A *case* is a problem from one starting point. A run *solves* its case when it
 reaches the known optimum to the number of digits of its benchmark: 4 correct
 digits of the cost for MGH and the SciPy problems, as Ceres Solver counts them,
-5 correct digits of every parameter for NIST StRD, and 4 digits of the best cost
-that any run of the report reached for a problem without a known optimum, such
-as BAL. Whether the solver *reported* convergence is a separate thing: a run can
+5 correct digits of every parameter for NIST StRD, 4 digits of the lowest cost
+known for BAL, and 4 digits of the best cost that any run of the report reached
+for a problem with neither. Whether the solver *reported* convergence is a separate thing: a run can
 stop with `converged=True` without solving its case (at another stationary
 point, or on a stopping test that triggered too early, as in
 [issue 151](https://github.com/cai4cai/torch-piazzi/issues/151)).

@@ -35,16 +35,17 @@ import torch
 
 import piazzi
 import piazzi.benchmark
+from piazzi.benchmark._runner import BAL_BUDGET, BAL_PROBLEMS, MAX_COST_DIGITS, best_known_digits
 
 BASELINE = Path(__file__).with_name("bal_baseline.json")
 # The subset of the slow test: a few thousand to twenty thousand points, each run under a minute.
-PROBLEMS = ["bal.ladybug_49", "bal.ladybug_73", "bal.trafalgar_21", "bal.trafalgar_50", "bal.dubrovnik_16"]
+PROBLEMS = list(BAL_PROBLEMS)
 # The very slow tier: the other BAL problems of piazzi.benchmark.
 LARGE_PROBLEMS = [p for p in piazzi.benchmark.list_problems("bal") if p not in PROBLEMS]
 STARTS = (0,)
 SOLVED = 4.0  # correct digits of the cost at which a run counts as solved, as for the MGH benchmark
-MAX_DIGITS = 12.0  # a run at or below the best known cost has this many digits
-MAX_ITER = 100
+MAX_DIGITS = MAX_COST_DIGITS  # a run at or below the best known cost has this many digits
+MAX_ITER = BAL_BUDGET
 
 
 @dataclass(frozen=True)
@@ -130,8 +131,7 @@ def cost_digits(problem: piazzi.benchmark.BenchmarkProblem, cost: float) -> floa
             f"{problem.name} has no best known cost: add one to BEST_KNOWN_COSTS in src/piazzi/benchmark/_bal.py "
             "(the lowest cost of a long run, see the comment there) before benchmarking it"
         )
-    excess = (cost - best) / best
-    return MAX_DIGITS if excess <= 0 else min(max(-math.log10(excess), 0.0), MAX_DIGITS)
+    return best_known_digits(problem, cost)
 
 
 def _system(

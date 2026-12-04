@@ -1,6 +1,7 @@
 """Command-line benchmark runs use the registry and report actual solver counts."""
 
 import json
+import math
 
 import pytest
 import torch
@@ -341,3 +342,40 @@ def test_system_cost_weighs_a_system_by_how_the_solver_builds_it():
     assert _runner.system_cost(mgh4, _runner.SOLVERS["lm"]) == 1 + 2
     assert _runner.system_cost(mgh4, _runner.SOLVERS["lbfgs"]) == 2
     assert _runner.run_case(mgh4, 0, "lm", 3)["system_cost"] == 3
+
+
+def test_the_bal_preset_takes_the_regression_test_problems_and_solvers():
+    args = _cli._parser().parse_args(["run", "--bal-settings", "--out", "unused.json"])
+    assert _cli._problem_names(args) == list(_runner.BAL_PROBLEMS)
+    assert list(_cli._solver_settings(args)) == ["lm", "gn", "dogleg", "trf"]
+    args = _cli._parser().parse_args(["run", "--bal-settings", "--problem", "bal.venice_52", "--out", "unused.json"])
+    assert _cli._problem_names(args) == ["bal.venice_52"]
+
+
+def test_the_bal_preset_has_no_smoke_run(tmp_path, capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["run", "--bal-settings", "--smoke", "--out", str(tmp_path / "r.json")])
+    assert exc.value.code == 2
+    assert "downloaded data" in capsys.readouterr().err
+
+
+@pytest.mark.slow
+def test_the_bal_preset_matches_the_regression_test(tmp_path):
+    bal_benchmark = pytest.importorskip("bal_benchmark")
+    try:
+        bal_benchmark.load_data("bal.ladybug_49")
+    except (OSError, ValueError) as err:
+        pytest.skip(f"BAL data unavailable: {err}")
+    output = tmp_path / "bal.json"
+    args = ["run", "--bal-settings", "--problem", "bal.ladybug_49", "--solver", "lm", "--out", str(output)]
+    assert main(args) == 0
+    report = json.loads(output.read_text())
+    (row,) = report["runs"]
+    expected = bal_benchmark.run("lm", "bal.ladybug_49", 0)
+    assert row["n_fun_grad"] + row["n_fun"] + row["n_system"] == expected["evals"]
+    assert row["converged"] == expected["converged"]
+    assert row["objective"] == pytest.approx(expected["cost"], rel=1e-12)
+    # Scored against the best known cost, as the regression test scores it, not against the best run of the sweep.
+    assert math.floor(row["digits"] * 10) / 10 == expected["lre"]
+    assert "best_observed_cost" not in report["problems"][0]
+    assert report["problems"][0]["best_known_cost"] is not None

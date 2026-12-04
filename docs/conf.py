@@ -95,8 +95,11 @@ class BenchmarkReports(SphinxDirective):
                 reports.append(("Smoke sample", json.loads(sample.read_text(encoding="utf-8"))))
 
         panels = []
+        presets = {"mgh_settings": "MGH", "bal_settings": "BAL", "nist_settings": "NIST"}
         for version_label, report in reports:
-            runner = escape(report["run"]["runner"])
+            # One machine can archive several presets: name each report by its runner and its preset.
+            preset = next((name for key, name in presets.items() if report["run"].get(key)), None)
+            runner = escape(report["run"]["runner"] + (f" · {preset}" if preset else ""))
             version_label = escape(version_label)
             panels.append(
                 f'<section data-version="{version_label}" data-runner="{runner}">'
@@ -105,7 +108,9 @@ class BenchmarkReports(SphinxDirective):
         html = (
             "<div data-benchmark-reports><div data-benchmark-selectors hidden>"
             "<label>piazzi version <select data-benchmark-version></select></label> "
-            "<label>Runner <select data-benchmark-runner></select></label></div>" + "\n".join(panels) + "</div>"
+            "<label>Runner and problems <select data-benchmark-runner></select></label></div>"
+            + "\n".join(panels)
+            + "</div>"
         )
         return [nodes.raw("", html, format="html")]
 
