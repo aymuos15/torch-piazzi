@@ -73,6 +73,9 @@ class _InvalidPreconditioner(RuntimeError):
 
 
 def _checked_preconditioner(action):
+    # TODO(torchsparsegradutils#128): once https://github.com/cai4cai/torchsparsegradutils/pull/128 is released, raise
+    # the `sparse` pin to that version and let `ModelPreconditioner.prepare` return its
+    # `torchsparsegradutils.utils.Preconditioner`, whose `is_positive_definite` flag states what this check tests.
     def apply(v):
         z = action(v)
         if z.shape != v.shape:
@@ -99,6 +102,10 @@ def _diagonal_blocks(H: torch.Tensor, size: int) -> torch.Tensor:
 
 
 def _factor_blocks(blocks: torch.Tensor, damping: torch.Tensor):
+    # TODO(torchsparsegradutils#128): https://github.com/cai4cai/torchsparsegradutils/pull/128 adds a `Preconditioner`
+    # base class and `JacobiPreconditioner`, and lists block Jacobi as a follow-up. When it lands, return the actions
+    # here and in `_diagonal_preconditioner` as symmetric positive definite `Preconditioner`s (Jacobi needs
+    # `diag(H) + damping`, which upstream does not take), and use an upstream block Jacobi once it exists.
     damped = blocks.clone()
     damped.diagonal(dim1=-2, dim2=-1).add_(damping.reshape(damped.shape[:2]))
     factor, info = torch.linalg.cholesky_ex(damped)
