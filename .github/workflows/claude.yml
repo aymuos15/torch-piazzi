@@ -169,7 +169,7 @@ jobs:
             --model ${{ steps.model.outputs.model }}
             --max-turns 60
             --permission-mode acceptEdits
-            --allowedTools "Bash(uv run *),Bash(uv pip *),Bash(uv lock *),Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git show *),Bash(git fetch *),Bash(git ls-remote *),Bash(git branch *),Bash(git switch *),Bash(git checkout *),Bash(gh pr create *),Bash(gh pr list *),Bash(gh pr view *),Bash(gh pr diff *),Bash(gh pr checks *),Bash(gh pr comment *),Bash(gh issue view *),Bash(gh issue list *),Edit(src/**),Edit(tests/**),Edit(docs/**),Edit(notebooks/**),Edit(scripts/**),Edit(README.md),Edit(pyproject.toml),Edit(uv.lock),Edit(conftest.py),Edit(data/README.md)"
+            --allowedTools "Bash(uv run *),Bash(uv pip *),Bash(uv lock *),Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git show *),Bash(git fetch *),Bash(git ls-remote *),Bash(git branch *),Bash(git switch *),Bash(git checkout *),Bash(gh pr create *),Bash(gh pr list *),Bash(gh pr view *),Bash(gh pr diff *),Bash(gh pr checks *),Bash(gh pr comment *),Bash(gh issue view *),Bash(gh issue list *),Edit(src/**),Edit(tests/**),Edit(docs/**),Edit(notebooks/**),Edit(scripts/**),Edit(README.md),Edit(pyproject.toml),Edit(uv.lock),Edit(conftest.py),Edit(data/README.md),Edit(local_sandbox/**)"
             --disallowedTools "WebSearch"
       # Commands that no allow rule matches are denied silently, and the run log does not say which. List them, so that
       # a rule or a hint in AGENTS.md can be fixed. Only the tool name and the start of the input are printed.
