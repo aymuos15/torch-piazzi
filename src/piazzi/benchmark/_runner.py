@@ -50,8 +50,9 @@ class Solver:
             and not (self.backend == "native" and self.method in ("lbfgs", "hzcg"))
         ):
             return "problem requires sparse equations or a limited-memory scalar solver"
-        if problem.manifold is not None and self.backend == "native" and self.method == "trf":
-            return "TRF does not support manifolds"  # the wrappers solve in a fixed chart about x0, any method
+        native_trf = self.backend == "native" and self.method == "trf"
+        if native_trf and problem.manifold is not None and problem.bounds is not None:
+            return "TRF does not support bounds with a manifold"  # it keeps x on a manifold, or within bounds
         return None
 
 

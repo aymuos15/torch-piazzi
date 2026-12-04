@@ -143,6 +143,7 @@ napoleon_type_aliases = {
     "BenchmarkProblem": ":class:`piazzi.benchmark.BenchmarkProblem`",
     "OptimizeResult": ":class:`piazzi.OptimizeResult`",
     "LinearSolver": ":data:`piazzi.LinearSolver`",
+    "ModelPreconditioner": ":class:`piazzi.ModelPreconditioner`",
     "torch.dtype": ":class:`torch.dtype`",
     "torch.device": ":class:`torch.device`",
     "array_like": ":term:`numpy:array_like`",

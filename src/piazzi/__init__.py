@@ -13,6 +13,7 @@ from ._lbfgs import bfgs, lbfgs
 from ._least_squares import least_squares, least_squares_system, residual_model
 from ._linear_solvers import (
     LinearSolver,
+    ModelPreconditioner,
     cg_solver,
     dense_solver,
     iterative_schur_solver,
@@ -49,6 +50,7 @@ __all__ = [
     "LinearSolver",
     "LocalQuadraticModel",
     "Manifold",
+    "ModelPreconditioner",
     "OptimizeResult",
     "Product",
     "ResidualBlocks",

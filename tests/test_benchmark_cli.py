@@ -265,9 +265,10 @@ def test_backends_run_problems_on_a_manifold():
         optimal_cost=0.0,
         manifold=manifold,
     )
-    row = _runner.run_case(problem, 0, "scipy-ls-trf", 100)
-    assert row["status"] == "converged", row["message"]
-    assert row["solved"]
+    for solver in ("scipy-ls-trf", "trf"):  # piazzi's trf keeps x on a manifold since #127
+        row = _runner.run_case(problem, 0, solver, 100)
+        assert row["status"] == "converged", (solver, row["message"])
+        assert row["solved"]
 
 
 def test_report_data_names_the_variants_and_keeps_the_counts():

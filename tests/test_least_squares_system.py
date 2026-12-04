@@ -113,8 +113,8 @@ def test_options_that_do_not_fit_the_method_are_refused():
         piazzi.least_squares_system(system, x0, method="lm", bounds=(0.0, 5.0))
     with pytest.raises(ValueError, match="x_scale is not supported by method='trf'"):
         piazzi.least_squares_system(system, x0, method="trf", x_scale=2.0)
-    with pytest.raises(ValueError, match="does not support a manifold"):
-        piazzi.least_squares_system(system, x0, method="trf", manifold=piazzi.Euclidean())
+    with pytest.raises(ValueError, match="bounds with a manifold"):
+        piazzi.least_squares_system(system, x0, method="trf", manifold=piazzi.Euclidean(), bounds=(0.0, 5.0))
 
 
 def test_trf_with_bounds_on_a_system():
