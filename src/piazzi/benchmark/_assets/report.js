@@ -52,11 +52,6 @@
     });
   }
 
-  /** The cases on which every one of the solvers ran: the problem set of a profile. */
-  function comparableCases(cases, solvers) {
-    return cases.filter((c) => solvers.every((s) => ran(c, s)));
-  }
-
   /**
    * The solvers that count the measure: a solver that never counts a kind of evaluation (a least-squares solver has no
    * n_fun_grad) has nothing to compare on it, and would show as solving nothing.
@@ -142,22 +137,23 @@
   }
 
   /**
-   * The default selection: the solvers that share the most cases. Each case has the set of solvers that ran on it;
-   * the set with the most cases wins (ties: the larger set).
+   * The groups of a profile: the cases split by which of the solvers ran them. A profile needs the same cases for
+   * every curve, and solvers that take bounds run problems that the others do not run: each group is one set of
+   * solvers with every case that exactly those ran, largest first. Groups of one solver are dropped when any group
+   * has more, since a profile of one solver compares nothing.
    */
-  function defaultSolvers(cases, count) {
-    const sets = new Map();
+  function profileGroups(cases, solvers) {
+    const groups = new Map();
     for (const c of cases) {
-      const set = Array.from({ length: count }, (_, s) => s).filter((s) => ran(c, s));
+      const set = solvers.filter((s) => ran(c, s));
       if (!set.length) continue;
       const key = set.join(",");
-      sets.set(key, { set, n: (sets.get(key)?.n || 0) + 1 });
+      if (!groups.has(key)) groups.set(key, { solvers: set, cases: [] });
+      groups.get(key).cases.push(c);
     }
-    let best = null;
-    for (const entry of sets.values()) {
-      if (!best || entry.n > best.n || (entry.n === best.n && entry.set.length > best.set.length)) best = entry;
-    }
-    return best ? best.set : [];
+    let list = Array.from(groups.values());
+    if (list.some((g) => g.solvers.length > 1)) list = list.filter((g) => g.solvers.length > 1);
+    return list.sort((a, b) => b.cases.length - a.cases.length || b.solvers.length - a.solvers.length);
   }
 
   /** Summary of each solver on the comparable cases: solved, fastest, within 2x and 4x, and false convergence. */
@@ -251,6 +247,7 @@
     const data = JSON.parse(source.textContent);
     const heading = root.dataset.heading || "h2";
     const sub = heading === "h2" ? "h3" : "h4";
+    const deeper = sub === "h3" ? "h4" : "h5";
     const cases = indexCases(data);
     const groups = Array.from(new Set(data.problems.map((p) => p.group)));
     const state = {
@@ -258,15 +255,10 @@
       group: "",
       text: "",
       exact: false,
-      solvers: new Set(defaultSolvers(cases, data.solvers.length)),
+      solvers: new Set(data.solvers.map((_, s) => s)), // all: the profiles group them by the cases they share
       status: "",
       sort: { key: "problem", ascending: true },
     };
-    if (!state.solvers.size) {
-      data.solvers.forEach((_, s) => {
-        state.solvers.add(s);
-      });
-    }
 
     const tooltip = el("div", { class: "pz-tooltip", role: "status", hidden: true });
     const showTip = (event, lines) => {
@@ -299,19 +291,7 @@
     );
     const group = el(
       "select",
-      {
-        onchange: (e) => {
-          // Another family has other solvers (the bounded problems are run by those that take bounds): tick the ones
-          // that share the most of its cases, as on loading.
-          state.group = e.target.value;
-          const picked = defaultSolvers(filterCases(cases, data, state), data.solvers.length);
-          state.solvers = new Set(picked.length ? picked : data.solvers.map((_, s) => s));
-          chips.forEach((chip, s) => {
-            chip.querySelector("input").checked = state.solvers.has(s);
-          });
-          render();
-        },
-      },
+      { onchange: (e) => update({ group: e.target.value }) },
       el("option", { value: "", text: "All problems" }),
       groups.map((g) => el("option", { value: g, text: g })),
     );
@@ -371,20 +351,17 @@
       hideTip();
       const selected = Array.from(state.solvers).sort((a, b) => a - b);
       const shown = filterCases(cases, data, state);
-      const comparable = comparableCases(shown, selected);
       const m = state.measure;
-      const counting = MEASURES[m].counts ? countingSolvers(comparable, selected, m) : selected;
-      // Which solvers count the measure is only known from cases that they all ran.
-      const silent = comparable.length ? selected.filter((s) => !counting.includes(s)).map((s) => data.solvers[s]) : [];
+      const groups = profileGroups(shown, selected);
       note.textContent =
-        `${selected.length} solvers selected; ${shown.length} cases match the filters, and ${comparable.length} of ` +
-        `them were run by every selected solver: the profiles and the summary use those.` +
-        (silent.length
-          ? ` ${silent.join(", ")} count no ${MEASURES[m].short}, so ${MEASURES[m].short} cannot rank them.`
-          : "");
+        `${selected.length} solvers selected and ${shown.length} cases match the filters. ` +
+        (groups.length === 1
+          ? `The profiles and the summary use the ${groups[0].cases.length} cases that every selected solver ran.`
+          : `The selected solvers did not all run the same cases, so the profiles and the summaries come in ` +
+            `${groups.length} groups, each on the cases that its solvers all ran.`);
       renderMatrix(shown, selected, m);
-      renderProfiles(comparable, counting, m);
-      renderTables(shown, comparable, counting, selected, m);
+      renderProfiles(groups, m);
+      renderTables(shown, selected);
     }
 
     // -- matrix --------------------------------------------------------------------------------------------------
@@ -520,52 +497,77 @@
     }
 
     // -- profiles ------------------------------------------------------------------------------------------------
-    function renderProfiles(comparable, counting, m) {
-      const children = [el(sub, { text: "Performance profile" })];
-      if (!comparable.length || !counting.length) {
-        children.push(el("p", { text: "No case was run by every selected solver: select fewer solvers or problems." }));
-        profiles.replaceChildren(...children);
-        return;
-      }
-      const ratios = columns(performanceRatios(comparable, counting, m), counting.length);
+    function renderProfiles(groups, m) {
       const what = m === "time" ? "time" : MEASURES[m].short;
-      children.push(
+      const children = [
+        el(sub, { text: "Profiles" }),
         el("p", {
           text:
-            `For each solver, the fraction of the ${comparable.length} cases that it solved within a factor τ of the ` +
-            `cheapest ${what} of any selected solver on that case (Dolan and Moré, 2002). At τ = 1 it is the fraction ` +
-            "of cases where the solver was the cheapest (ties count for each); at the right it is the fraction it " +
-            "solved at all. Higher is better.",
+            "The performance profile of a solver (Dolan and Moré, 2002) is the fraction of the cases that it solved " +
+            `within a factor τ of the cheapest ${what} of any solver of its group on that case: at τ = 1, the fraction ` +
+            "where it was the cheapest (ties count for each); at the right, the fraction it solved at all. Higher is " +
+            "better, and the curves depend on which solvers are compared." +
+            (MEASURES[m].counts
+              ? ` The data profile (Moré and Wild, 2009) is the fraction solved within α × (n + 1) ${what}, with n the ` +
+                "number of variables: α counts simplex gradients, the cost of a forward-difference gradient, and the " +
+                "curve of a solver does not depend on the others."
+              : ""),
         }),
-        plot({
-          series: counting.map((s, j) => ({ s, values: ratios[j] })),
-          from: 0,
-          xLabel: `τ: ${what} relative to the cheapest solver (log scale)`,
-          yLabel: "cases solved within τ",
-          xFormat: (v) => formatNumber(v, "ratio"),
-          title: "Performance profile",
-        }),
-      );
-      if (MEASURES[m].counts) {
-        const budgets = columns(dataBudgets(comparable, counting, m, data), counting.length);
+      ];
+      if (!groups.length) children.push(el("p", { text: "No selected solver ran any of these cases." }));
+      for (const g of groups) {
+        const counting = MEASURES[m].counts ? countingSolvers(g.cases, g.solvers, m) : g.solvers;
+        const silent = g.solvers.filter((s) => !counting.includes(s)).map((s) => data.solvers[s]);
         children.push(
-          el(sub, { text: "Data profile" }),
+          el(deeper, { text: `${g.solvers.map((s) => data.solvers[s]).join(", ")}: ${g.cases.length} cases` }),
           el("p", {
+            class: "pz-note",
             text:
-              `The fraction of the cases that each solver solved within a budget of α × (n + 1) ${what}, with n the ` +
-              "number of variables of the problem (Moré and Wild, 2009): α counts simplex gradients, the cost of a " +
-              "forward-difference gradient. Unlike the performance profile, it does not depend on the other solvers.",
+              groupDescription(g) +
+              (silent.length ? ` ${silent.join(", ")} count no ${what}, so ${what} cannot rank them.` : ""),
           }),
+        );
+        if (!counting.length) continue;
+        const ratios = columns(performanceRatios(g.cases, counting, m), counting.length);
+        children.push(
           plot({
-            series: counting.map((s, j) => ({ s, values: budgets[j] })),
-            xLabel: `α: ${what} / (n + 1) (log scale)`,
-            yLabel: "cases solved within α",
-            xFormat: (v) => Number(v.toPrecision(3)).toLocaleString("en"),
-            title: "Data profile",
+            series: counting.map((s, j) => ({ s, values: ratios[j] })),
+            from: 0,
+            xLabel: `τ: ${what} relative to the cheapest solver (log scale)`,
+            yLabel: "cases solved within τ",
+            xFormat: (v) => formatNumber(v, "ratio"),
+            title: "Performance profile",
           }),
+        );
+        if (MEASURES[m].counts) {
+          const budgets = columns(dataBudgets(g.cases, counting, m, data), counting.length);
+          children.push(
+            plot({
+              series: counting.map((s, j) => ({ s, values: budgets[j] })),
+              xLabel: `α: ${what} / (n + 1) (log scale)`,
+              yLabel: "cases solved within α",
+              // Whole numbers from 1,000 on (a tick is a power of two: 4,096, not 4,100).
+              xFormat: (v) => (v >= 1000 ? Math.round(v) : Number(v.toPrecision(3))).toLocaleString("en"),
+              title: "Data profile",
+            }),
+          );
+        }
+        const rows = summary(g.cases, counting, m);
+        children.push(
+          simpleTable(
+            ["Solver", "Solved", "Cheapest", "Within 2×", "Within 4×", "Reported converged, not solved"],
+            rows.map((r) => [data.solvers[r.solver], r.solved, r.fastest, r.within2, r.within4, r.falseConvergence]),
+            g.cases.length,
+          ),
         );
       }
       profiles.replaceChildren(...children);
+    }
+
+    /** Which problems a group's cases come from: their families, as in the problem filter. */
+    function groupDescription(g) {
+      const families = Array.from(new Set(g.cases.map((c) => data.problems[c.p].group)));
+      return `The ${g.cases.length} cases (${families.join(", ")}) that ${g.solvers.length === 1 ? "this solver" : "these solvers all"} ran.`;
     }
 
     /** A step plot of the profiles of the series, on a log2 x axis, with a crosshair and a tooltip. */
@@ -689,31 +691,12 @@
         cross.setAttribute("visibility", "hidden");
         hideTip();
       });
-      return el("figure", { class: "pz-figure" }, svg);
+      return el("figure", { class: "pz-figure" }, el("figcaption", { text: title }), svg);
     }
 
     // -- tables --------------------------------------------------------------------------------------------------
-    function renderTables(shown, comparable, counting, selected, m) {
-      const children = [el(sub, { text: "Summary" })];
-      if (comparable.length && counting.length) {
-        const rows = summary(comparable, counting, m);
-        children.push(
-          el("p", {
-            text:
-              `On the ${comparable.length} cases run by every selected solver that counts ${MEASURES[m].short}. ` +
-              "“Reported converged, not solved” counts the runs whose solver reported convergence away from the optimum.",
-          }),
-          simpleTable(
-            ["Solver", "Solved", "Cheapest", "Within 2×", "Within 4×", "Reported converged, not solved"],
-            rows.map((r) => [data.solvers[r.solver], r.solved, r.fastest, r.within2, r.within4, r.falseConvergence]),
-            comparable.length,
-          ),
-        );
-      } else {
-        children.push(el("p", { text: "No case was run by every selected solver." }));
-      }
-      children.push(el(sub, { text: "All runs" }), runsTable(shown, selected));
-      table.replaceChildren(...children);
+    function renderTables(shown, selected) {
+      table.replaceChildren(el(sub, { text: "All runs" }), runsTable(shown, selected));
     }
 
     function simpleTable(headers, rows, n) {
@@ -851,7 +834,6 @@
     MEASURES,
     indexCases,
     filterCases,
-    comparableCases,
     countingSolvers,
     performanceRatios,
     dataBudgets,
@@ -859,7 +841,7 @@
     columns,
     cell,
     bestCost,
-    defaultSolvers,
+    profileGroups,
     summary,
     sortRows,
     formatNumber,

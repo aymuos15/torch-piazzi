@@ -282,6 +282,12 @@ body[data-theme="dark"] .pz-report {
   max-width: 720px;
 }
 
+.pz-figure figcaption {
+  color: var(--pz-ink-2);
+  font-size: 0.9em;
+  margin-bottom: 0.25rem;
+}
+
 .pz-plot {
   width: 100%;
   height: auto;

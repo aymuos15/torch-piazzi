@@ -240,8 +240,14 @@ it from both ends:
 
 Hover over the plot to read every solver's $\rho_s(\tau)$ at a given $\tau$.
 
-The profiles use only the cases that every selected solver ran, so that each
-curve is over the same set. A per-kind measure (`n_fun_grad`, `n_fun`,
+Every curve of a profile must be over the same cases, and the solvers do not
+all run the same problems: the solvers that take bounds also run Gay's bounded
+problems, which the others cannot. All solvers are selected at first, and the
+report splits the cases by which of the selected solvers ran them, with a
+performance profile, a data profile and a summary for each group. For the MGH
+archive, that is the seven solvers of the unbounded problems on their 105 cases,
+and `trf`, `lbfgs` and `dogleg-box` on the 30 bounded ones. Untick solvers or
+filter the problems to compare others. A per-kind measure (`n_fun_grad`, `n_fun`,
 `n_system`) compares only the solvers that count that kind: the least-squares
 solvers count `n_fun` and `n_system`, the minimisers `n_fun_grad` and `n_fun`.
 Evaluations of different kinds do not cost the same (a system evaluation forms
@@ -274,7 +280,7 @@ for time.
 
 ### Summary and runs
 
-The summary table gives, on the cases of the profiles, how many each solver
+The summary table of each group gives, on its cases, how many each solver
 solved, on how many it was the cheapest, within 2 and 4 times the cheapest, and
 how many it reported as converged without solving them. The runs table lists
 every run that matches the filters; click a column heading to sort it, and

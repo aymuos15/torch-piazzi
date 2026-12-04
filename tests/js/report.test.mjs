@@ -49,11 +49,6 @@ test("the problem filter takes a group, a text, and a whole label when exact", (
   assert.equal(B.filterCases(cases, data, { text: "mgh.pb1", exact: true }).length, 1);
 });
 
-test("comparable cases are those that every selected solver ran", () => {
-  assert.equal(B.comparableCases(cases, [0, 1, 2]).length, 2);
-  assert.equal(B.comparableCases(cases, [2]).length, 3);
-});
-
 test("a solver that never counts the measure is left out of its profile", () => {
   assert.deepEqual(B.countingSolvers(cases, [0, 1, 2], "n_fun_grad"), [2]);
   assert.deepEqual(B.countingSolvers(cases, [0, 1, 2], "n_system"), [0, 1]);
@@ -61,7 +56,7 @@ test("a solver that never counts the measure is left out of its profile", () => 
 });
 
 test("performance ratios follow Dolan and Moré: cost over the best cost, Infinity for a failure", () => {
-  const ratios = B.performanceRatios(B.comparableCases(cases, [0, 1, 2]), [0, 1, 2], "evals");
+  const ratios = B.performanceRatios(B.profileGroups(cases, [0, 1, 2])[0].cases, [0, 1, 2], "evals");
   assert.deepEqual(ratios, [
     [1, 2, 7.5],
     [1, Infinity, Infinity], // gn reported converged without solving: a failure, as is lbfgs on its budget
@@ -74,7 +69,7 @@ test("a case that no solver solved keeps every ratio infinite", () => {
 });
 
 test("data profile budgets are in simplex gradients, cost / (n + 1)", () => {
-  const budgets = B.dataBudgets(B.comparableCases(cases, [0, 1, 2]), [0, 1, 2], "evals", data);
+  const budgets = B.dataBudgets(B.profileGroups(cases, [0, 1, 2])[0].cases, [0, 1, 2], "evals", data);
   assert.deepEqual(budgets[0], [4 / 3, 8 / 3, 10]);
   assert.deepEqual(budgets[1], [10 / 4, Infinity, Infinity]);
 });
@@ -113,17 +108,36 @@ test("the matrix shades a solved run by its ratio to the cheapest and marks ever
   assert.deepEqual(B.cell(first.runs.get(0), 30, "n_fun_grad"), { kind: "solved", bin: null, ratio: null });
 });
 
-test("the default selection is the solver set that shares the most cases", () => {
-  assert.deepEqual(B.defaultSolvers(cases, 3), [0, 1, 2]);
-  const bounded = B.indexCases({
-    ...data,
-    runs: [...data.runs, run(2, 2, 1, { fg: 9 }), run(2, 2, 2, { fg: 9 })],
-  });
-  assert.deepEqual(B.defaultSolvers(bounded, 3), [2]); // three bounded cases for lbfgs alone against two for all
+test("profile groups split the cases by the solvers that ran them, largest first", () => {
+  // lm and gn do not take bounds: the bounded problem is lbfgs's alone, so it leaves the profiles.
+  assert.deepEqual(
+    B.profileGroups(cases, [0, 1, 2]).map((g) => [g.solvers, g.cases.map((c) => c.p)]),
+    [
+      [
+        [0, 1, 2],
+        [0, 1],
+      ],
+    ],
+  );
+  // With a second bounded solver, the bounded problem makes a group of its own.
+  const withBounds = B.indexCases({ ...data, solvers: [...data.solvers, "trf"], runs: [...data.runs, run(2, 3, 0)] });
+  assert.deepEqual(
+    B.profileGroups(withBounds, [0, 1, 2, 3]).map((g) => [g.solvers, g.cases.length]),
+    [
+      [[0, 1, 2], 2],
+      [[2, 3], 1],
+    ],
+  );
+  // One solver alone: its cases are a group of one, as nothing else is selected.
+  assert.deepEqual(
+    B.profileGroups(cases, [2]).map((g) => [g.solvers, g.cases.length]),
+    [[[2], 3]],
+  );
+  assert.deepEqual(B.profileGroups(cases, []), []);
 });
 
 test("the summary counts solved, cheapest, within 2x and 4x, and false convergence", () => {
-  const rows = B.summary(B.comparableCases(cases, [0, 1, 2]), [0, 1, 2], "evals");
+  const rows = B.summary(B.profileGroups(cases, [0, 1, 2])[0].cases, [0, 1, 2], "evals");
   assert.deepEqual(
     rows.map((r) => [r.solver, r.solved, r.fastest, r.within2, r.within4, r.falseConvergence]),
     [
