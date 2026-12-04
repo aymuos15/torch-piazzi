@@ -65,7 +65,7 @@ BEST_KNOWN_COSTS = {
     "dubrovnik_16": 18033.90348,
     "dubrovnik_88": 288345.8975,  # after 300 iterations, not converged
     "ladybug_138": 59386.90873,  # dogleg of tests/bal_benchmark.py (100 iterations, not converged), below LM after 300
-    "venice_52": 253546.3149,  # after 300 iterations, not converged
+    "venice_52": 247060.1309,  # trf of tests/bal_benchmark.py (100 iterations, not converged), below LM after 300
 }
 
 

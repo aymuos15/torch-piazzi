@@ -6,6 +6,8 @@ $$F(x) = \tfrac12 \sum_i C^2 \rho\!\left(r_i(x)^2 / C^2\right),$$
 
 where $C$ is `f_scale`, the soft margin between inlier and outlier residuals. It uses Levenberg-Marquardt (or Gauss-Newton with `method="gn"`, a dog-leg trust region with `method="dogleg"`, or Trust Region Reflective with `method="trf"`) on a system built by {func}`piazzi.residual_model` (solve one that you assemble yourself with {func}`piazzi.least_squares_system`). TRF and dogleg with `region="box"` take `bounds`. The Jacobian of the residuals comes from forward-mode autodiff (`torch.func.jacfwd`), so `fun` only has to return the residuals; pass `jac=` to give your own, as in SciPy.
 
+With `method="trf"` and no bounds, pass `manifold=` to solve each trust-region subproblem in tangent coordinates. For example, `least_squares(residuals, T0, method="trf", manifold=piazzi.SE3())` keeps the poses on SE(3). For a pre-assembled system, `least_squares_system` takes the same `manifold=` argument and expects the gradient and curvature in tangent coordinates.
+
 ## Robust losses
 
 As in SciPy, `loss` is `"linear"` (the default), `"huber"`, `"soft_l1"`, `"cauchy"`, `"arctan"`, or any elementwise PyTorch function `rho(z)`, whose derivatives come from autograd. {data}`piazzi.LOSSES` maps the names to their functions. {func}`piazzi.robust_cost` evaluates the cost differentiably, for use with {func}`piazzi.lbfgs`.
