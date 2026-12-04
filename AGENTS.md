@@ -97,6 +97,7 @@ Maintainers can mention `@claude` in an issue or a PR to have Claude work on it 
 - From an issue, once your branch is pushed and the checks pass, open a draft PR yourself with `gh pr create --draft --base main` (check `gh pr list --head <branch>` first): a title and body in the style of the merged PRs, `Closes #<issue>`, and which checks you ran. A maintainer marks it ready.
 - Run the slow benchmarks when a change could alter solver behaviour: they fit in the job.
 - `tests/test_devices.py` only covers the CPU there. Say so in the PR when device or dtype handling changed.
+- Commands are allowed by pattern, and a command that no rule matches is denied (nobody can approve it). Write each command so that it matches: run Python and every tool as `uv run ...` (never bare `python` or `python3`), with no environment-variable prefix (`FOO=1 cmd`), no `uv --directory`, no `cd` out of the checkout, and avoid heredocs and `$(...)`; write a script to a file under `local_sandbox/` with the editor tool instead. Chain commands only when each part is allowed. When a command is denied, say which one in your reply rather than skipping the check silently.
 
 ## Git and pull requests
 
