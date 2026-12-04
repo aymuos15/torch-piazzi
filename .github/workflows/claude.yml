@@ -134,12 +134,14 @@ jobs:
           # available ... Using acceptEdits instead"), so a command that no allow rule covers is denied: nobody can
           # approve it in CI. The rules below allow what the tasks need: `uv run` (tests, linters, one-off scripts),
           # `uv pip` (a package), read-only git, and gh to open, read and comment on PRs and to read issues, but not to
-          # merge, close or approve one. No `uv sync`: it would replace the job's CPU torch with the CUDA wheels. The
-          # repository is protected by the trigger list, the env scrub and sandbox above, and the protect-main
-          # ruleset (PRs with code-owner review, no force-push).
+          # merge, close or approve one. An `Edit` rule for each directory it may change (the run on #80 was refused
+          # every file write, though acceptEdits should allow them in the checkout): none for `.github/` or
+          # `AGENTS.md`, so it cannot change its own workflow or instructions. No `uv sync`: it would replace the job's
+          # CPU torch with the CUDA wheels. The repository is protected by the trigger list, the env scrub and sandbox
+          # above, and the protect-main ruleset (PRs with code-owner review, no force-push).
           claude_args: |
             --model claude-sonnet-5-5
             --max-turns 60
             --permission-mode acceptEdits
-            --allowedTools "Bash(uv run *),Bash(uv pip *),Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git show *),Bash(git switch *),Bash(git checkout *),Bash(gh pr create *),Bash(gh pr list *),Bash(gh pr view *),Bash(gh pr diff *),Bash(gh pr checks *),Bash(gh pr comment *),Bash(gh issue view *),Bash(gh issue list *)"
+            --allowedTools "Bash(uv run *),Bash(uv pip *),Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git show *),Bash(git switch *),Bash(git checkout *),Bash(gh pr create *),Bash(gh pr list *),Bash(gh pr view *),Bash(gh pr diff *),Bash(gh pr checks *),Bash(gh pr comment *),Bash(gh issue view *),Bash(gh issue list *),Edit(src/**),Edit(tests/**),Edit(docs/**),Edit(notebooks/**),Edit(scripts/**),Edit(README.md),Edit(pyproject.toml),Edit(conftest.py)"
             --disallowedTools "WebSearch"

@@ -52,12 +52,13 @@ the token. Only opt in if you are comfortable entrusting your token to this repo
 
 The bot runs on a single-use GitHub Actions VM (CPU only) and may use `uv run` (tests, linters and one-off scripts),
 `uv pip` (a package), read-only `git`, and `gh` to open, read and comment on PRs and to read issues, but not to merge,
-close or approve one (the `--allowedTools` of `claude.yml`). A command that needs approval is denied, because nobody
-can approve it in CI (Claude Code's auto mode was not available in the run that we checked, so `--permission-mode` is
+close or approve one, and may edit files in `src/`, `tests/`, `docs/`, `notebooks/` and `scripts/`, `README.md`,
+`pyproject.toml` and `conftest.py`, but not in `.github/` or `AGENTS.md` (the `--allowedTools` of `claude.yml`). A
+command that needs approval is denied, because nobody can approve it in CI (Claude Code's auto mode was not available in the run that we checked, so `--permission-mode` is
 `acceptEdits`, which also lets file commands such as `mkdir` or `rm` run in the checkout). `uv sync` is not allowed:
 the job has the CPU build of torch, and a sync would replace it with the CUDA wheels. `uv run` and `uv pip` can still
-run any code, including any package from PyPI, so the sandbox and the protected `main` are what limit it. The commands run in a sandbox with the tokens removed from their environment (best
-effort), and they can reach only PyPI, download.pytorch.org, GitHub, the NIST and BAL data hosts and the
+run any code, including any package from PyPI, so the sandbox and the protected `main` are what limit it. The commands run in a sandbox with the tokens removed from
+their environment (best effort), and they can reach only PyPI, download.pytorch.org, GitHub, the NIST and BAL data hosts and the
 documentation hosts below (the `settings` of `claude.yml`; Claude Code adds the `WebFetch` hosts to the sandbox's).
 `WebFetch` runs outside that sandbox: it reads the documentation of the project's tools (python.org, pytorch.org,
 scipy.org, numpy.org, pytest.org, astral.sh for uv and ruff, sphinx-doc.org, ceres-solver.org, with their
