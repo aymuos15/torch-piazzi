@@ -127,7 +127,7 @@ minimisers and strong Wolfe line search for L-BFGS. List these solvers with
 `gn`, `dogleg` and `trf` of `least_squares_system` with `schur_solver`, 100
 iterations, and `lm` and `gn` with their step capped at 1,000, on the five
 problems of its slow tier (Ladybug 49 and 73, Trafalgar 21 and 50, Dubrovnik
-16; a few minutes in all). `--problem` runs others, such as the large ones of the
+16; about five minutes in all). `--problem` runs others, such as the large ones of the
 very slow tier (up to ten minutes per run).
 
 The JSON report has a schema version, run metadata, a problem table and
