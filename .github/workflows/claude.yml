@@ -4,7 +4,7 @@ name: claude
 # `if` can start it, and the action also checks that they have write access. From an issue it pushes a claude/* branch
 # and opens a draft PR; on a PR it commits to the PR's branch. PRs from forks are skipped.
 on:
-  issue_comment:
+  issue_comment:  # zizmor: ignore[dangerous-triggers] the job checks the actor against a fixed list, see its `if`
     types: [created]
   pull_request_review_comment:
     types: [created]
@@ -88,16 +88,18 @@ jobs:
           echo "restrict=$restrict" >> "$GITHUB_OUTPUT"
       - name: Check requester Claude credential
         env:
-          REQUESTER_TOKEN: ${{ secrets[env.CLAUDE_TOKEN_SECRET_NAME] }}
+          REQUESTER_TOKEN: ${{ secrets[env.CLAUDE_TOKEN_SECRET_NAME] }}  # zizmor: ignore[overprovisioned-secrets]
         run: |
           if [ -z "$REQUESTER_TOKEN" ]; then
             echo "::error::Configure $CLAUDE_TOKEN_SECRET_NAME as described in docs/contributing.md."
             exit 1
           fi
-      - uses: actions/checkout@v4
+      # The action replaces checkout's credentials with its own token (it must push), so persist-credentials changes
+      # nothing here.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
-          fetch-depth: 0
-      - uses: astral-sh/setup-uv@v7
+          fetch-depth: 0  # zizmor: ignore[artipacked] see the comment above
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7
         with:
           python-version: "3.12"
       - run: uv venv && uv pip install torch --index-url https://download.pytorch.org/whl/cpu
@@ -140,7 +142,7 @@ jobs:
         id: claude
         uses: anthropics/claude-code-action@79726e053e92242dd7646f03bbe761ca2a2a6aa6  # v1.0.293
         with:
-          claude_code_oauth_token: ${{ secrets[env.CLAUDE_TOKEN_SECRET_NAME] }}
+          claude_code_oauth_token: ${{ secrets[env.CLAUDE_TOKEN_SECRET_NAME] }}  # zizmor: ignore[overprovisioned-secrets]
           restrict_untrusted_prs: ${{ steps.pr.outputs.restrict }}
           additional_permissions: |
             actions: read
