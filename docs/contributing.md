@@ -50,6 +50,12 @@ before Claude starts. Only the requester can re-run their job. To request work o
 a new `@claude` comment. Rotate your secret when the token expires; to opt out, remove the secret and revoke
 the token. Only opt in if you are comfortable entrusting your token to this repository's Actions workflows.
 
+Put `haiku`, `sonnet` or `opus` right after the mention to choose Claude Haiku 5.5, Sonnet 5.5 or Opus 5.5 for that
+task, for example `@claude opus review the Schur solver change`. Without a keyword the bot uses Sonnet 5.5. The text is
+only matched against these three words, and anything else gives the default (`claude.yml`, the step "Choose the
+model"). A larger model uses more of your own subscription. The run log shows the model that was used (`"model"` in
+the SDK options).
+
 The bot runs on a single-use GitHub Actions VM (CPU only) and may use `uv run` (tests, linters and one-off scripts),
 `uv pip` (a package), read-only `git`, and `gh` to open, read and comment on PRs and to read issues, but not to merge,
 close or approve one, and may edit files in `src/`, `tests/`, `docs/`, `notebooks/` and `scripts/`, `README.md`,
