@@ -295,7 +295,19 @@
     );
     const group = el(
       "select",
-      { onchange: (e) => update({ group: e.target.value }) },
+      {
+        onchange: (e) => {
+          // Another family has other solvers (the bounded problems are run by those that take bounds): tick the ones
+          // that share the most of its cases, as on loading.
+          state.group = e.target.value;
+          const picked = defaultSolvers(filterCases(cases, data, state), data.solvers.length);
+          state.solvers = new Set(picked.length ? picked : data.solvers.map((_, s) => s));
+          chips.forEach((chip, s) => {
+            chip.querySelector("input").checked = state.solvers.has(s);
+          });
+          render();
+        },
+      },
       el("option", { value: "", text: "All problems" }),
       groups.map((g) => el("option", { value: g, text: g })),
     );
@@ -350,7 +362,8 @@
       const comparable = comparableCases(shown, selected);
       const m = state.measure;
       const counting = MEASURES[m].counts ? countingSolvers(comparable, selected, m) : selected;
-      const silent = selected.filter((s) => !counting.includes(s)).map((s) => data.solvers[s]);
+      // Which solvers count the measure is only known from cases that they all ran.
+      const silent = comparable.length ? selected.filter((s) => !counting.includes(s)).map((s) => data.solvers[s]) : [];
       note.textContent =
         `${selected.length} solvers selected; ${shown.length} cases match the filters, and ${comparable.length} of ` +
         `them were run by every selected solver: the profiles and the summary use those.` +
