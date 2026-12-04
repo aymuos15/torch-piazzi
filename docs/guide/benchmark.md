@@ -115,8 +115,10 @@ Pass `--nist-settings` to use the same tolerances, solver variants and
 budgets as the NIST notebook and its slow regression test. List those
 solver names with `list-solvers --nist-settings`.
 
-Use `run --mgh-settings --out mgh.json` to run the seven solvers of the MGH
-regression benchmark on all 35 problems from their three starts. This preset
+Use `run --mgh-settings --out mgh.json` to run the MGH regression benchmark:
+its seven solvers on all 35 problems from their three starts, and `trf` and
+`dogleg-box` (dogleg with `region="box"`) on the ten problems with Gay's
+bounds, named `mgh.pb4:bounded` and so on in the report. This preset
 uses 1,000 iterations for the residual solvers, 5,000 for the scalar
 minimisers and strong Wolfe line search for L-BFGS. List these solvers with
 `list-solvers --mgh-settings`.
@@ -127,10 +129,14 @@ directly from the solver. On least-squares problems all adapters use the
 same half-squared residual norm, including the scalar minimisers. Failures
 and unsupported solver/problem combinations are recorded as rows so an
 individual solver failure does not stop the sweep. `solved` uses known
-optima where available, separately from the solver's convergence flag.
+optima where available, separately from the solver's convergence flag: the
+`converged` status is what the solver reported, which the report does not check
+(see [issue 151](https://github.com/cai4cai/torch-piazzi/issues/151)). The run
+metadata records the command line, so that a report can be repeated.
 
 The standalone report lists all runs and tabulates performance and data
-profiles for each evaluation count separately, on comparable cases.
+profiles for each evaluation count separately, on comparable cases, each
+comparing the solvers that count that kind of evaluation.
 The {doc}`published reports <../benchmark-reports>` let you select an archived
 version and runner and see profile curves alongside the tables. Commit the JSON
 at `docs/benchmarks/<version>/<runner>.json` to include it in the Sphinx build:
@@ -140,9 +146,12 @@ uv run python -m piazzi.benchmark run --mgh-settings --runner linux-x86-cpu \
   --out docs/benchmarks/<version>/linux-x86-cpu.json
 ```
 
-Replace `<version>` with the piazzi version and choose a runner label that
-identifies the machine and device. The report records the Python and PyTorch
-versions, device, dtype and solver settings used for that run.
+Replace `<version>` with the piazzi version without its local part (the
+`+g...` suffix of a development build: the commit is recorded in the report)
+and choose a runner label that identifies the machine and device. The report
+records the Python and PyTorch versions, device, dtype, solver settings and
+command used for that run. The counts of a run can differ on another platform,
+since rounding differs between CPUs, libraries and PyTorch builds.
 
 The CLI uses the same eight BAL problems as the benchmark registry and regression tests.
 A problem without a known optimum (BAL, `scipy.bvp`, the scalar-only problems) is scored

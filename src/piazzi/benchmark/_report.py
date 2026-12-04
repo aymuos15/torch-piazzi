@@ -13,12 +13,54 @@ from ._runner import SCHEMA_VERSION
 EVAL_FIELDS = ("n_fun_grad", "n_fun", "n_system")
 
 
+HEADERS = {"elapsed_time": "elapsed (s)"}
+NUMERIC = ("start", "objective", "digits", *EVAL_FIELDS, "elapsed_time")
+MAX_SHOWN_DIGITS = 12.0  # an optimum of zero reached exactly scores 300 digits: 1e-30 and 1e-25 are the same here
+FORMATS = ("objective", "digits", "elapsed_time")
+
+
+def _format(column, value):
+    """Shorten a number of the runs table; the JSON keeps the full value."""
+    if value is None:
+        return None
+    if column == "digits":
+        return f"≥{MAX_SHOWN_DIGITS:.0f}" if value >= MAX_SHOWN_DIGITS else f"{value:.1f}"
+    return format(value, ".4g" if column == "objective" else ".3g")
+
+
+def _case_key(row):
+    return row["problem"], json.dumps(row["parameters"], sort_keys=True), row["start"]
+
+
+def _problem_labels(rows):
+    """Name each problem variant: the problem, plus the parameters that differ between its variants in the report.
+
+    Gay's bounded variant of an MGH problem is ``mgh.pb4:bounded``, as the regression test names it.
+    """
+    variants = defaultdict(dict)
+    for row in rows:
+        variants[row["problem"]][_case_key(row)[1]] = row["parameters"]
+    labels = {}
+    for name, by_key in variants.items():
+        differ = [
+            k for k in {k for p in by_key.values() for k in p} if len({repr(p.get(k)) for p in by_key.values()}) > 1
+        ]
+        for key, parameters in by_key.items():
+            label = name
+            for k in sorted(differ):
+                if k == "bounded":
+                    label += ":bounded" if parameters.get(k) else ""
+                else:
+                    label += f" {k}={parameters.get(k)}"
+            labels[name, key] = label
+    return labels
+
+
 def _comparable_groups(rows):
     """Group cases by the solvers that support them."""
     cases = defaultdict(dict)
     for row in rows:
-        key = (row["problem"], json.dumps(row["parameters"], sort_keys=True), row["start"])
-        cases[key][row["solver"]] = row
+        cases[_case_key(row)][row["solver"]] = row
     groups = defaultdict(list)
     for case in cases.values():
         supported = tuple(sorted(solver for solver, row in case.items() if row["status"] != "unsupported"))
@@ -48,15 +90,21 @@ def _profiles(cases, solvers, field):
     return comparable, ratios, costs
 
 
-def _table(headers, rows, *, details=False):
-    heading = "".join(f"<th>{escape(str(value))}</th>" for value in headers)
+def _table(headers, rows, *, details=False, numeric=frozenset()):
+    """An HTML table; the columns whose index is in ``numeric`` are right-aligned."""
+    right = ' style="text-align:right"'
+
+    def align(index):
+        return right if index in numeric else ""
+
+    heading = "".join(f"<th{align(i)}>{escape(str(value))}</th>" for i, value in enumerate(headers))
     body = []
     for row in rows:
         cells = [escape(str(value)) if value is not None else "—" for value in row]
         if details:
             message = cells.pop()
             cells[3] = f'<span title="{message}">{cells[3]}</span>'
-        body.append("<tr>" + "".join(f"<td>{cell}</td>" for cell in cells) + "</tr>")
+        body.append("<tr>" + "".join(f"<td{align(i)}>{cell}</td>" for i, cell in enumerate(cells)) + "</tr>")
     return f"<table><thead><tr>{heading}</tr></thead><tbody>{''.join(body)}</tbody></table>"
 
 
@@ -73,6 +121,7 @@ def _profile_table(series, n):
             [f"{budget:.4g}", *(f"{sum(value <= budget for value in values) / n:.1%}" for values in series.values())]
             for budget in thresholds
         ),
+        numeric=frozenset(range(len(series) + 1)),
     )
 
 
@@ -108,6 +157,27 @@ def _profile_plot(series, n):
     )
 
 
+def _run_summary(run: dict) -> str:
+    """Say where and how the runs were made: the counts depend on the platform's rounding."""
+    system, software = run.get("system") or {}, run.get("software") or {}
+    piazzi = run.get("piazzi") or {}
+    facts = [
+        f"piazzi {piazzi['version']}" if piazzi.get("version") else None,
+        f"PyTorch {software['torch']}" if software.get("torch") else None,
+        system.get("cpu"),
+        system.get("os"),
+        " ".join(str(run[k]) for k in ("device", "dtype") if run.get(k)) or None,
+    ]
+    text = "Run with " + ", ".join(escape(str(fact)) for fact in facts if fact) + "." if any(facts) else ""
+    if run.get("command"):
+        text += f" Command: <code>{escape(run['command'])}</code>."
+    text += (
+        " Another platform can stop some runs at another point or after another number of evaluations: rounding"
+        " differs from one CPU, library or PyTorch build to another."
+    )
+    return f"<p>{text.strip()}</p>"
+
+
 def render_report(report: Any, *, themed: bool = False) -> str:
     """Render the content of a schema-version-1 report."""
     if not isinstance(report, dict) or report.get("schema_version") != SCHEMA_VERSION:
@@ -119,32 +189,45 @@ def render_report(report: Any, *, themed: bool = False) -> str:
     if any(not isinstance(row, dict) or not required.issubset(row) for row in rows):
         raise ValueError("malformed benchmark report: incomplete run row")
     columns = ["problem", "solver", "start", "status", "objective", "digits", *EVAL_FIELDS, "elapsed_time", "message"]
-    if themed:
-        rows = [
-            {
-                **row,
-                **{
-                    column: format(row[column], spec)
-                    for column, spec in (("objective", ".4g"), ("digits", ".1f"))
-                    if row.get(column) is not None
-                },
-            }
-            for row in rows
-        ]
+    headers = [HEADERS.get(column, column) for column in columns]
+    numeric = frozenset(columns.index(column) for column in NUMERIC)
+    labels = _problem_labels(rows)
+    shown = [
+        {
+            **row,
+            "problem": labels[_case_key(row)[:2]],
+            **{column: _format(column, row.get(column)) for column in FORMATS},
+        }
+        for row in rows
+    ]
     table = _table(
-        columns[:-1] if themed else columns, ([row.get(column) for column in columns] for row in rows), details=themed
+        headers[:-1] if themed else headers,
+        ([row.get(column) for column in columns] for row in shown),
+        details=themed,
+        numeric=numeric,
     )
     heading = "h3" if themed else "h2"
     sections = [
-        f'<div class="table-wrapper">{table}</div>' if themed else table,
+        _run_summary(run),
+        # A full sweep has hundreds of rows: on the site they fold away under the profiles' heading.
+        f'<details><summary>All runs ({len(rows)})</summary><div class="table-wrapper">{table}</div></details>'
+        if themed
+        else table,
         f"<{heading}>Evaluation profiles</{heading}><p>"
         "Each column shows the fraction of comparable cases solved under the budget. "
-        "Cases are grouped by their supported solvers. Ratios use the best positive count for each case; "
+        "Cases are grouped by their supported solvers, and each evaluation kind compares the solvers that use it. "
+        "Ratios use the best positive count for each case; "
         "data budgets use the count divided by n + 1.</p>",
     ]
     groups = _comparable_groups(rows)
     for field in EVAL_FIELDS:
-        profiles = [(solvers, *_profiles(groups[solvers], solvers, field)) for solvers in sorted(groups)]
+        profiles = []
+        for solvers in sorted(groups):
+            # A solver that never counts this kind (a residual solver has no n_fun_grad) has no curve in its profile:
+            # it would show as solving nothing.
+            users = tuple(s for s in solvers if any(case[s][field] > 0 for case in groups[solvers]))
+            if users:
+                profiles.append((users, *_profiles(groups[solvers], users, field)))
         sections.append(f"<details><summary>{field} ({sum(n for _, n, _, _ in profiles)} cases)</summary>")
         if not any(n for _, n, _, _ in profiles):
             sections.append("<p>No comparable cases used this evaluation kind.</p>")

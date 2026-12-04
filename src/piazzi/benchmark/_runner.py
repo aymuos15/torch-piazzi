@@ -50,10 +50,8 @@ class Solver:
             and not (self.backend == "native" and self.method in ("lbfgs", "hzcg"))
         ):
             return "problem requires sparse equations or a limited-memory scalar solver"
-        if problem.manifold is not None and self.backend != "native":
-            return "backend does not support piazzi manifolds"
-        if problem.manifold is not None and self.method == "trf":
-            return "TRF does not support manifolds"
+        if problem.manifold is not None and self.backend == "native" and self.method == "trf":
+            return "TRF does not support manifolds"  # the wrappers solve in a fixed chart about x0, any method
         return None
 
 
@@ -100,13 +98,18 @@ SOLVERS = {
 }
 SOLVERS["hzcg"] = Solver("hzcg", "scalar")
 
-# The solver settings of the MGH regression benchmark, kept separate from CLI defaults.
+# The solver settings of the MGH regression benchmark, kept separate from CLI defaults: MGH_SOLVERS on the 35
+# problems, MGH_BOUNDED_SOLVERS on the ten with Gay's bounds.
 MGH_RESIDUAL_BUDGET = 1000
 MGH_SCALAR_BUDGET = 5000
 MGH_SOLVERS = {
     **{name: (SOLVERS[name], MGH_RESIDUAL_BUDGET) for name in ("trf", "lm", "gn", "dogleg")},
     "lbfgs": (Solver("lbfgs", "scalar", bounded=True, options={"line_search": "strong_wolfe"}), MGH_SCALAR_BUDGET),
     **{name: (SOLVERS[name], MGH_SCALAR_BUDGET) for name in ("bfgs", "hzcg")},
+}
+MGH_BOUNDED_SOLVERS = {
+    "trf": (SOLVERS["trf"], MGH_RESIDUAL_BUDGET),
+    "dogleg-box": (Solver("dogleg", "residual", bounded=True, options={"region": "box"}), MGH_RESIDUAL_BUDGET),
 }
 
 
@@ -218,17 +221,28 @@ def solve(problem: BenchmarkProblem, x0: torch.Tensor, name: str, solver: Solver
         if solver.backend == "scipy":
             bounds = None if problem.bounds is None else torch.stack(problem.bounds, dim=-1)
             return backend.minimize(
-                _objective(problem), x0, method=solver.method, bounds=bounds, options={"maxiter": limit}
+                _objective(problem),
+                x0,
+                method=solver.method,
+                bounds=bounds,
+                manifold=problem.manifold,
+                options={"maxiter": limit},
             )
         return backend.minimize(
-            _objective(problem), x0, method=solver.method, options={"max_iter": limit, **solver.options}
+            _objective(problem),
+            x0,
+            method=solver.method,
+            manifold=problem.manifold,
+            options={"max_iter": limit, **solver.options},
         )
     if solver.backend == "scipy":
         options = {"method": solver.method, "max_nfev": limit, **solver.options}
         if problem.bounds is not None:
             options["bounds"] = problem.bounds
-        return backend.least_squares(problem.fun, x0, **options)
-    return backend.least_squares(problem.fun, x0, method=solver.method, max_iter=limit, **solver.options)
+        return backend.least_squares(problem.fun, x0, manifold=problem.manifold, **options)
+    return backend.least_squares(
+        problem.fun, x0, method=solver.method, manifold=problem.manifold, max_iter=limit, **solver.options
+    )
 
 
 def solve_nist(problem: BenchmarkProblem, start: int, name: str, solver: Solver, limit: int):
@@ -309,7 +323,7 @@ def run_case(
     if not finite:
         status = "non_finite"
     elif result.converged:
-        status = "first_order"
+        status = "converged"  # what the solver reports: not checked here (issue 151)
     elif _budget_exhausted(result, limit):
         status = "max_iter"
     else:

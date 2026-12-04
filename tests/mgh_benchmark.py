@@ -24,7 +24,7 @@ from pathlib import Path
 import torch
 
 from piazzi.benchmark import get_problem
-from piazzi.benchmark._runner import COST_SOLVED_DIGITS, MGH_RESIDUAL_BUDGET, MGH_SOLVERS, Solver, solve
+from piazzi.benchmark._runner import COST_SOLVED_DIGITS, MGH_BOUNDED_SOLVERS, MGH_SOLVERS, solve
 
 BASELINE = Path(__file__).with_name("mgh_baseline.json")
 PROBLEMS = [f"mgh.pb{k}" for k in range(1, 36)]
@@ -36,11 +36,7 @@ MARGIN = 5.0  # a run is in the default test only if it has this many digits, so
 MAX_DIGITS = 12.0  # the digits of a run that reaches an optimum of zero are capped here: 1e-30 and 1e-25 are the same
 
 
-# The solvers of the bounded problems (Gay's bounds), with the settings of MGH_SOLVERS' residual solvers.
-BOUNDED_SOLVERS = {
-    "trf": (Solver("trf", "residual", bounded=True), MGH_RESIDUAL_BUDGET),
-    "dogleg-box": (Solver("dogleg", "residual", bounded=True, options={"region": "box"}), MGH_RESIDUAL_BUDGET),
-}
+BOUNDED_SOLVERS = MGH_BOUNDED_SOLVERS
 BOUNDED_PROBLEMS = [f"mgh.pb{k}:bounded" for k in (3, 4, 5, 7, 9, 11, 12, 14, 16, 18)]  # the problems Gay bounds
 DEFAULT_SOLVERS = ("trf", "lm", "lbfgs")  # the solvers whose solved runs are in the fast test
 

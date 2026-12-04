@@ -3,6 +3,7 @@
 import json
 
 import pytest
+import torch
 from mgh_benchmark import run as run_mgh
 
 import piazzi
@@ -113,6 +114,7 @@ def test_cli_uses_mgh_regression_settings(tmp_path, solver, budget, line_search)
     assert row["settings"].get("line_search") == line_search
     expected = run_mgh(solver, "mgh.pb1", 0)
     assert row["solved"] and expected["lre"] >= 4
+    assert row["status"] == "converged" and expected["converged"]  # the solver's own flag, named as such
     assert row["converged"] == expected["converged"]
     assert row["n_fun_grad"] + row["n_fun"] + row["n_system"] == expected["evals"]
 
@@ -152,12 +154,12 @@ def test_profiles_keep_cases_with_different_solver_capabilities():
         "schema_version": 1,
         "run": {"runner": "test"},
         "runs": [
-            row("mgh.first", "lm", "first_order", True, 2),
+            row("mgh.first", "lm", "converged", True, 2),
             row("mgh.first", "schur", "unsupported"),
             row("mgh.second", "lm", "max_iter", False, 3),
             row("mgh.second", "schur", "unsupported"),
             row("bal.first", "lm", "unsupported"),
-            row("bal.first", "schur", "first_order", True, 4),
+            row("bal.first", "schur", "converged", True, 4),
         ],
     }
     html = render_html(report)
@@ -258,7 +260,7 @@ def test_profile_tables_use_a_grid_and_not_one_row_per_value():
             "solver": solver,
             "parameters": {},
             "start": 0,
-            "status": "first_order",
+            "status": "converged",
             "solved": True,
             "nvar": 2,
             "n_fun_grad": 0,
@@ -277,3 +279,92 @@ def test_profile_tables_use_a_grid_and_not_one_row_per_value():
 def test_schur_variants_are_told_apart_by_their_field_and_not_by_their_name():
     assert _runner.SOLVERS["lm-schur"].schur == "direct"
     assert _runner.SOLVERS["lm-iterative-schur"].schur == "iterative"
+
+
+def _profile_row(problem, solver, solved, n_fun_grad=0, n_system=0, parameters=None):
+    return {
+        "problem": problem,
+        "solver": solver,
+        "parameters": parameters or {},
+        "start": 0,
+        "status": "converged" if solved else "max_iter",
+        "solved": solved,
+        "nvar": 2,
+        "n_fun_grad": n_fun_grad,
+        "n_fun": 0,
+        "n_system": n_system,
+    }
+
+
+def test_a_profile_of_an_evaluation_kind_leaves_out_the_solvers_that_do_not_count_it():
+    # lm counts no n_fun_grad and lbfgs no n_system: neither must appear as a solver that solves nothing.
+    rows = [
+        _profile_row("p", "lm", True, n_system=5),
+        _profile_row("p", "lbfgs", True, n_fun_grad=20),
+    ]
+    html = render_html({"schema_version": 1, "run": {"runner": "t"}, "runs": rows})
+    grad = html[html.index("n_fun_grad (") : html.index("n_fun (")]
+    system = html[html.index("n_system (") :]
+    assert "<h3>lbfgs (1 cases)</h3>" in grad and "lm" not in grad
+    assert "<h3>lm (1 cases)</h3>" in system and "lbfgs" not in system
+
+
+def test_the_runs_table_tells_the_bounded_variant_apart():
+    rows = [
+        _profile_row("mgh.pb4", "trf", True, n_system=3, parameters={"bounded": False}),
+        _profile_row("mgh.pb4", "trf", True, n_system=4, parameters={"bounded": True}),
+        _profile_row("mgh.pb1", "trf", True, n_system=4, parameters={"bounded": False}),
+    ]
+    html = render_html({"schema_version": 1, "run": {"runner": "t"}, "runs": rows})
+    assert "<td>mgh.pb4</td>" in html and "<td>mgh.pb4:bounded</td>" in html
+    assert "<td>mgh.pb1</td>" in html  # a problem without variants keeps its name
+
+
+def test_the_runs_table_shows_short_numbers_with_units():
+    row = dict(_profile_row("p", "lm", True, n_system=5), objective=0.0, digits=300.0, elapsed_time=0.0397988479962)
+    html = render_report({"schema_version": 1, "run": {"runner": "t"}, "runs": [row]}, themed=True)
+    assert "elapsed (s)</th>" in html and ">0.0398</td>" in html and ">≥12</td>" in html
+    assert '<td style="text-align:right">5</td>' in html
+
+
+def test_the_report_records_and_shows_the_command(tmp_path):
+    output = tmp_path / "r.json"
+    args = ["run", "--smoke", "--problem", "mgh.pb1", "--solver", "lm", "--out", str(output)]
+    assert main(args) == 0
+    report = json.loads(output.read_text())
+    assert report["run"]["command"].startswith("python -m piazzi.benchmark run --smoke --problem mgh.pb1")
+    assert "<code>python -m piazzi.benchmark run --smoke" in render_report(report)
+
+
+@pytest.mark.parametrize("solver", ["trf", "dogleg-box"])
+def test_the_mgh_preset_runs_the_bounded_solvers_of_the_regression_test(tmp_path, solver):
+    output = tmp_path / "mgh.json"
+    assert main(["run", "--mgh-settings", "--problem", "mgh.pb4", "--start", "1", "--out", str(output)]) == 0
+    runs = json.loads(output.read_text())["runs"]
+    bounded = {row["solver"]: row for row in runs if row["parameters"]["bounded"]}
+    assert sorted(bounded) == ["dogleg-box", "trf"]  # no lbfgs on the bounded variant, as in the regression test
+    assert {row["solver"] for row in runs if not row["parameters"]["bounded"]} == set(_runner.MGH_SOLVERS)
+    expected = run_mgh(solver, "mgh.pb4:bounded", 1)
+    row = bounded[solver]
+    assert row["converged"] == expected["converged"]
+    assert row["n_fun_grad"] + row["n_fun"] + row["n_system"] == expected["evals"]
+
+
+def test_backends_run_problems_on_a_manifold():
+    pytest.importorskip("scipy")
+    from piazzi.benchmark import BenchmarkProblem
+
+    manifold = piazzi.SE3()
+    x0 = torch.eye(4, dtype=torch.float64)
+    target = manifold.plus(x0, torch.tensor([0.3, -0.2, 0.1, 0.1, 0.05, -0.15], dtype=torch.float64))
+    problem = BenchmarkProblem(
+        name="test.se3",
+        title="SE(3) fit",
+        fun=lambda T: (T - target).reshape(-1),
+        starts=(x0,),
+        optimal_cost=0.0,
+        manifold=manifold,
+    )
+    row = _runner.run_case(problem, 0, "scipy-ls-trf", 100)
+    assert row["status"] == "converged", row["message"]
+    assert row["solved"]

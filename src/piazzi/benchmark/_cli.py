@@ -9,6 +9,7 @@ import json
 import math
 import os
 import platform
+import shlex
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -22,7 +23,16 @@ import piazzi
 from ._mgh import SPECS
 from ._registry import get_problem, list_problems
 from ._report import render_html
-from ._runner import COST_SOLVED_DIGITS, MGH_SOLVERS, SCHEMA_VERSION, SOLVERS, Solver, nist_solvers, run_case
+from ._runner import (
+    COST_SOLVED_DIGITS,
+    MGH_BOUNDED_SOLVERS,
+    MGH_SOLVERS,
+    SCHEMA_VERSION,
+    SOLVERS,
+    Solver,
+    nist_solvers,
+    run_case,
+)
 
 SUITES = ("mgh", "nist", "bal", "scipy")
 SMOKE_PROBLEMS = {"mgh": ("mgh.pb1", "mgh.pb4"), "scipy": ("scipy.rosen", "scipy.square")}
@@ -36,7 +46,11 @@ def _parser() -> argparse.ArgumentParser:
     run = commands.add_parser("run", help="run a set of benchmark problems and write a JSON report")
     run.add_argument("--suite", choices=SUITES, action="append", default=[])
     run.add_argument("--problem", action="append", default=[], help="canonical problem name or alias")
-    run.add_argument("--bounded", action="store_true", help="also run Gay's bounded variants of selected MGH problems")
+    run.add_argument(
+        "--bounded",
+        action="store_true",
+        help="also run Gay's bounded variants of selected MGH problems (always on with --mgh-settings)",
+    )
     run.add_argument("--solver", action="append", help="solver name from list-solvers (repeatable)")
     for command in (listing, run):
         settings = command.add_mutually_exclusive_group()
@@ -131,7 +145,7 @@ def _system_info() -> dict[str, Any]:
 
 def _solver_settings(args: argparse.Namespace) -> dict[str, tuple[Solver, int]]:
     if args.mgh_settings:
-        return MGH_SOLVERS
+        return MGH_SOLVERS | MGH_BOUNDED_SOLVERS  # the same trf in both
     if args.nist_settings:
         residual, scalar = nist_solvers()
         return residual | scalar
@@ -151,11 +165,17 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
     solvers = args.solver or (
         ["lm", "lbfgs armijo" if args.nist_settings else "lbfgs"] if args.smoke else list(registry)
     )
+    # The MGH preset runs the regression test's solvers on each kind of problem: MGH_SOLVERS on the problems as
+    # published, MGH_BOUNDED_SOLVERS on Gay's bounded variants.
+    bounded_solvers = list(MGH_BOUNDED_SOLVERS) if args.mgh_settings and not args.solver else solvers
+    if args.mgh_settings and not args.solver and not args.smoke:
+        solvers = list(MGH_SOLVERS)
     if unknown := set(solvers) - registry.keys():
         raise ValueError(f"unknown solver(s): {', '.join(sorted(unknown))}")
     commit, dirty = _git_info()
     metadata: dict[str, Any] = {
         "runner": args.runner,
+        "command": "python -m piazzi.benchmark " + shlex.join(args.argv),  # to repeat the run
         "date": datetime.now(UTC).isoformat(),
         "piazzi": {"version": piazzi.__version__, "commit": commit, "dirty": dirty},
         "software": {
@@ -187,7 +207,7 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
         "failures": failures,
     }
     variants = [(name, {}) for name in names]
-    if args.bounded:
+    if args.bounded or args.mgh_settings:
         variants.extend((name, {"bounded": True}) for name in names if name in BOUNDED_MGH)
     for name, settings in variants:
         try:  # a problem that cannot be built (a download that failed) must not lose the report of the others
@@ -226,7 +246,7 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
         )
         case_start = len(rows)
         for start in starts:
-            for solver in solvers:
+            for solver in bounded_solvers if settings.get("bounded") else solvers:
                 adapter, default_budget = registry[solver]
                 budget = args.max_iter if args.max_iter is not None else default_budget
                 rows.append(
@@ -271,6 +291,7 @@ def main(argv: list[str] | None = None) -> int:
     """Run the benchmark command and return its exit status."""
     parser = _parser()
     args = parser.parse_args(argv)
+    args.argv = sys.argv[1:] if argv is None else list(argv)
     try:
         if args.command == "list-solvers":
             for name, (solver, _) in _solver_settings(args).items():
