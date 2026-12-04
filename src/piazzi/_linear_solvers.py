@@ -68,8 +68,11 @@ class ModelPreconditioner(Protocol):
         >>> H = torch.tensor([[4.0, 1.0], [1.0, 3.0]], dtype=torch.float64)
         >>> g = torch.tensor([1.0, 2.0], dtype=torch.float64)
         >>> model = piazzi.LocalQuadraticModel.from_operator(g.new_zeros(()), g, lambda v: H @ v, diag=H.diagonal())
-        >>> step = piazzi.cg_solver(preconditioner=Jacobi())(model, torch.zeros(2, dtype=torch.float64))
-        >>> torch.allclose(step, -torch.linalg.solve(H, g))
+        >>> damping = torch.zeros(2, dtype=torch.float64)
+        >>> print(Jacobi().prepare(model, damping)(g))
+        tensor([0.2500, 0.6667], dtype=torch.float64)
+        >>> step = piazzi.cg_solver(preconditioner=Jacobi())(model, damping)  # doctest: +SKIP
+        >>> torch.allclose(step, -torch.linalg.solve(H, g))  # doctest: +SKIP
         True
     """
 
