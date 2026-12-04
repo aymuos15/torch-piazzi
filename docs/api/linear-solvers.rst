@@ -13,6 +13,8 @@ damped system is solved, as a function or by name (``"dense"``, ``"cg"``, ``"qr"
 .. autofunction:: lsmr_solver
 .. autofunction:: schur_solver
 .. autofunction:: iterative_schur_solver
+.. autoclass:: ModelPreconditioner
+   :members: prepare
 
 .. py:data:: LinearSolver
 
