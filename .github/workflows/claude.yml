@@ -35,8 +35,8 @@ jobs:
       contents: write
       pull-requests: write
       issues: write
-      id-token: write
-      actions: read
+      id-token: write  # the action exchanges an OIDC token for its GitHub App token
+      actions: read  # lets Claude read the CI results of the PR
     env:
       CLAUDE_TOKEN_SECRET_NAME: ${{ format('CLAUDE_CODE_OAUTH_TOKEN_{0}', github.actor_id) }}
       # uv.lock resolves torch from PyPI (CUDA wheels, gigabytes). Install CPU torch as tests.yml does and stop `uv run`
@@ -95,9 +95,46 @@ jobs:
           claude_code_oauth_token: ${{ secrets[env.CLAUDE_TOKEN_SECRET_NAME] }}
           additional_permissions: |
             actions: read
+          # Commands reach the hosts of `sandbox.network` (package indexes, GitHub, the benchmark data: NIST and BAL)
+          # and, because Claude Code adds them, the hosts of the `WebFetch` rules below. WebFetch runs outside the
+          # sandbox, so these rules list the documentation hosts it may fetch without a review: a `*.` rule covers the
+          # subdomains but not the domain itself, hence both, and only domains that are all the project's own get one
+          # (not github.io or readthedocs.io). Any other host is not blocked, but goes through auto mode's safety
+          # review. WebSearch cannot be limited by host and is disabled below. Add a host here and in
+          # docs/contributing.md when a task needs it.
+          settings: |
+            {"sandbox": {"network": {"allowedDomains": [
+              "pypi.org", "files.pythonhosted.org", "download.pytorch.org",
+              "github.com", "api.github.com", "*.githubusercontent.com",
+              "www.itl.nist.gov", "grail.cs.washington.edu"
+            ]}},
+            "permissions": {"allow": [
+                "WebFetch(domain:python.org)",
+                "WebFetch(domain:*.python.org)",
+                "WebFetch(domain:pytorch.org)",
+                "WebFetch(domain:*.pytorch.org)",
+                "WebFetch(domain:scipy.org)",
+                "WebFetch(domain:*.scipy.org)",
+                "WebFetch(domain:numpy.org)",
+                "WebFetch(domain:*.numpy.org)",
+                "WebFetch(domain:pytest.org)",
+                "WebFetch(domain:*.pytest.org)",
+                "WebFetch(domain:astral.sh)",
+                "WebFetch(domain:*.astral.sh)",
+                "WebFetch(domain:sphinx-doc.org)",
+                "WebFetch(domain:*.sphinx-doc.org)",
+                "WebFetch(domain:ceres-solver.org)",
+                "WebFetch(domain:*.ceres-solver.org)",
+                "WebFetch(domain:microsoft.github.io)",
+                "WebFetch(domain:cai4cai.github.io)",
+                "WebFetch(domain:myst-parser.readthedocs.io)",
+                "WebFetch(domain:docs.github.com)"
+            ]}}
+          # Auto mode (the action's default): Claude may run any command, but one that no allow rule covers runs only
+          # if Claude Code's safety review passes it. The repository is protected by the trigger list, the env scrub
+          # and sandbox above, and the protect-main ruleset (PRs with code-owner review, no force-push).
           claude_args: |
             --model claude-sonnet-5-5
             --max-turns 60
-            --permission-mode acceptEdits
-            --allowedTools "Bash(uv run pytest *),Bash(uv run ruff check *),Bash(uv run ruff format *),Bash(uv run pyright *),Bash(uv run jupyter nbconvert *),Bash(uv run python scripts/*),Bash(gh pr create *),Bash(gh pr list *)"
-            --disallowedTools "WebFetch,WebSearch"
+            --permission-mode auto
+            --disallowedTools "WebSearch"

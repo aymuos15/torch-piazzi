@@ -50,6 +50,19 @@ before Claude starts. Only the requester can re-run their job. To request work o
 a new `@claude` comment. Rotate your secret when the token expires; to opt out, remove the secret and revoke
 the token. Only opt in if you are comfortable entrusting your token to this repository's Actions workflows.
 
+The bot can run any command on its runner (a single-use GitHub Actions VM, CPU only): install packages, run
+scripts and tests. Claude Code's safety review checks each command that no allow rule covers
+(`--permission-mode auto`). The commands run in a sandbox with the tokens removed from their environment (best
+effort), and they can reach only PyPI, download.pytorch.org, GitHub, the NIST and BAL data hosts and the
+documentation hosts below (the `settings` of `claude.yml`; Claude Code adds the `WebFetch` hosts to the sandbox's).
+`WebFetch` runs outside that sandbox: it reads the documentation of the project's tools (python.org, pytorch.org,
+scipy.org, numpy.org, pytest.org, astral.sh for uv and ruff, sphinx-doc.org, ceres-solver.org, with their
+subdomains, and pyright's, MyST's, piazzi's own and GitHub's documentation hosts) without a review. A fetch of any
+other host is not blocked but goes through the safety review. `WebSearch` is disabled.
+The token git pushes with stays readable in `.git/config` until the job ends, when the
+action revokes it, and it cannot push to `main`, which needs a reviewed PR. The bot reads everything in the thread
+it is started on: do not start it on a thread with text from outsiders that you have not read.
+
 ## Releases and versioning
 
 Versions follow PEP 440 and are derived from `v*` git tags by `hatch-vcs` (`src/piazzi/_version.py` is generated at build time and gitignored). Between tags, builds get a `.devN+g<hash>` suffix (plus a `.dYYYYMMDD` date suffix when the working tree has local changes). While the API is settling, releases use `0.x` versions, starting with `0.1.0a1` alpha pre-releases.
