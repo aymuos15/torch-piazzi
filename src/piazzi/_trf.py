@@ -232,10 +232,15 @@ def trf(
     ``alpha`` that puts the step on the trust-region boundary (More's algorithm, as in MINPACK), which
     needs no tuning of a damping parameter.
 
-    Without bounds, ``manifold`` can retract the tangent step onto the manifold. The system and
+    Without bounds, ``manifold`` keeps ``x`` on a manifold: ``x0`` is first moved onto it with
+    ``manifold.project``, and each tangent step is retracted with ``manifold.plus``. The system and
     value function see ambient points, while the trust region, ``g`` and ``H`` use tangent coordinates.
     The initial radius is measured from the local origin (so it defaults to 1), and the resolution test
-    uses the manifold's entry scales. A value-only trial must also pass the loss check with the full model.
+    uses the manifold's entry scales. A value-only trial that would be accepted is then checked with the
+    full system (counted in ``n_system``, and its model kept for the next iteration): it is accepted if the
+    system's loss is finite and at most ``f + 8 * eps * |f|`` (the rounding noise of the current loss ``f``),
+    since the two compute the loss on different code paths. Points on the manifold that were just rejected
+    are not evaluated again.
 
     Two ways to solve the trust-region subproblem, ``tr_solver``:
 
@@ -305,9 +310,8 @@ def trf(
         initial_radius (float, optional): initial trust-region radius in the scaled variables.
             Default: ``None``, which is the norm of ``x0`` in the scaled variables, ``|x0 * scale_inv / sqrt(v)|``
             (``1`` if that is zero or a manifold is supplied), as in SciPy, with ``scale_inv`` the column
-            norms ``sqrt(diag(H))`` for
-            ``damping="marquardt"`` and 1 otherwise. An ``x0`` on a bound gives a tiny radius, which doubles
-            with every good step.
+            norms ``sqrt(diag(H))`` for ``damping="marquardt"`` and 1 otherwise. An ``x0`` on a bound gives a tiny
+            radius, which doubles with every good step.
         max_rejections (int, optional): stop after this many rejected trials in a row. Default: ``20``
         first_trial (str, optional): ``"system"``, ``"value"`` or ``"auto"``, as for :func:`piazzi.dogleg`.
             Default: ``"auto"``
@@ -353,7 +357,7 @@ def trf(
     check_tolerances(ftol, gtol, xtol)
     callback = with_progress(callback, verbose)
     linear_solver = resolve_linear_solver(linear_solver)
-    x, shape = check_x0(x0)
+    x, shape = check_x0(x0, manifold)
     if bounds is None:
         lb = torch.full_like(x, -math.inf)
         ub = torch.full_like(x, math.inf)
@@ -380,8 +384,8 @@ def trf(
         counts["linear"] += iterations
 
     def point(xv):
-        ambient = xv.reshape(shape)
-        return ambient if manifold is None else ambient.clone()
+        # User functions get their own copy: one that writes into its argument must not change the solver's point.
+        return xv.reshape(shape).clone()
 
     def eval_sys(xv):
         with torch.no_grad():
@@ -443,7 +447,7 @@ def trf(
             return False
         info = IterationInfo(
             it,
-            x.reshape(shape),
+            x.reshape(shape).clone(),
             f,
             f_start,
             aux,
@@ -645,11 +649,20 @@ def trf(
         fn = f_new.item()
         finite = math.isfinite(fn)
         short = step.abs().max().item() < step_tol
-        promising = fn < f_val or (fn == f_val and (short or pred <= 0))
-        if manifold is not None and moved and not repeated and mc_new is None and finite and promising:
+        accept = (
+            moved
+            and not repeated
+            and finite
+            and (fn < f_val or (pred <= 0 and fn <= f_val) or (short and fn <= f_val + noise(f_val)))
+        )
+        if manifold is not None and accept and mc_new is None:
+            # A value-only trial on a manifold is checked against the system's loss before it is accepted. The system
+            # computes the loss on another code path than value_fun: within the rounding noise it is the same decrease,
+            # and rejecting it would throw away the evaluation of the system.
             f_new, aux_new, mc_new = eval_sys(x_new)
             fn = f_new.item()
             finite = math.isfinite(fn)
+            accept = finite and fn <= f_val + noise(f_val)
         actual = f_val - fn
         ratio = actual / pred if pred > 0 else (1.0 if pred == actual == 0 else 0.0)
         radius_before = radius
@@ -659,9 +672,6 @@ def trf(
         # Only a radius that has shrunk below its initial value counts as collapsed: an x0 on a bound starts
         # with a radius of about 1e-10, whose tiny first steps say nothing about the minimiser.
         stalled = small and finite and pred <= noise(f_val) and radius_before < radius0
-        accept = moved and not repeated and finite and (actual > 0 or (pred <= 0 and fn <= f_val) or small)
-        if manifold is not None:
-            accept = accept and fn <= f_val
         if first_trial == "auto" and rejections == 0:
             full_first = accept
         # SciPy's radius rule, on every trial.

@@ -156,12 +156,13 @@ def _system(
 
 
 # The solvers of the benchmark: name -> run(problem, x0) with the settings used for every problem. The generic
-# minimisers are left out: they take a flat vector, not a manifold, and would leave SE(3); so is trf, which has no
-# manifold. lm and gn cap the step as in the notebook; dogleg has its own trust region.
+# minimisers are left out: they take a flat vector, not a manifold, and would leave SE(3). lm and gn cap the step as in
+# the notebook; dogleg and trf have their own trust region (trf solves its subproblem in a subspace, as H is sparse).
 SOLVERS = {
     "lm": _system("lm", damping="marquardt", max_step=1e3),
     "gn": _system("gn", max_step=1e3),
     "dogleg": _system("dogleg"),
+    "trf": _system("trf"),
 }
 
 

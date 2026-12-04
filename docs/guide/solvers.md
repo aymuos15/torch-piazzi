@@ -89,7 +89,7 @@ For **bounds**, use `least_squares(fun, x0, method="trf", bounds=(lb, ub))`, wit
 
 Use `method="dogleg", region="box", bounds=(lb, ub)` to allow iterates to land exactly on an active bound, as in SciPy's `dogbox`. The rectangular trust region intersects the remaining feasible range on each axis. Coordinates with equal bounds are fixed, and the starting point must be feasible. Box dogleg requires traditional dogleg in unscaled Euclidean coordinates. Neither bounded method supports `manifold=`.
 
-**TRF on manifolds.** With no bounds, `trf` accepts `manifold=`. The trust region and `step_tol` use tangent coordinates, and `xtol` compares ambient points after retraction. The default `initial_radius` is 1 in the scaled tangent coordinates. The objective and callback see ambient points, as for `dogleg`.
+**TRF on manifolds.** With no bounds, `trf` accepts `manifold=`. The trust region and `step_tol` use tangent coordinates, and `xtol` compares ambient points after retraction. The default `initial_radius` is 1 in the scaled tangent coordinates. The objective and callback see ambient points, as for `dogleg`, and `x0` is moved onto the manifold first. A value-only trial that would be accepted is checked with the full system, and accepted if its loss is within the rounding noise of the current loss.
 
 ## Damping and step limits
 
