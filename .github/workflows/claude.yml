@@ -95,14 +95,31 @@ jobs:
           claude_code_oauth_token: ${{ secrets[env.CLAUDE_TOKEN_SECRET_NAME] }}
           additional_permissions: |
             actions: read
-          # Commands reach only these hosts: package indexes, GitHub, and the benchmark data (NIST, BAL). Add a host
-          # here and in docs/contributing.md when a task needs it.
+          # Commands reach only the hosts of `sandbox.network`: package indexes, GitHub, and the benchmark data (NIST,
+          # BAL). WebFetch runs outside that sandbox, so the `permissions.allow` rules list the documentation hosts it may
+          # fetch without a review. Any other host is not blocked, but goes through auto mode's safety review. WebSearch
+          # cannot be limited by host and is disabled below. Add a host here and in docs/contributing.md when a task
+          # needs it.
           settings: |
             {"sandbox": {"network": {"allowedDomains": [
               "pypi.org", "files.pythonhosted.org", "download.pytorch.org",
               "github.com", "api.github.com", "*.githubusercontent.com",
               "www.itl.nist.gov", "grail.cs.washington.edu"
-            ]}}}
+            ]}},
+            "permissions": {"allow": [
+                "WebFetch(domain:docs.python.org)",
+                "WebFetch(domain:docs.pytorch.org)",
+                "WebFetch(domain:docs.scipy.org)",
+                "WebFetch(domain:numpy.org)",
+                "WebFetch(domain:docs.pytest.org)",
+                "WebFetch(domain:docs.astral.sh)",
+                "WebFetch(domain:microsoft.github.io)",
+                "WebFetch(domain:www.sphinx-doc.org)",
+                "WebFetch(domain:myst-parser.readthedocs.io)",
+                "WebFetch(domain:cai4cai.github.io)",
+                "WebFetch(domain:ceres-solver.org)",
+                "WebFetch(domain:docs.github.com)"
+            ]}}
           # Auto mode (the action's default): Claude may run any command, but one that no allow rule covers runs only
           # if Claude Code's safety review passes it. The repository is protected by the trigger list, the env scrub
           # and sandbox above, and the protect-main ruleset (PRs with code-owner review, no force-push).
@@ -110,3 +127,4 @@ jobs:
             --model claude-sonnet-5-5
             --max-turns 60
             --permission-mode auto
+            --disallowedTools "WebSearch"
