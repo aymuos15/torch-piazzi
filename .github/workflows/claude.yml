@@ -111,7 +111,9 @@ jobs:
           echo "model=$model" >> "$GITHUB_OUTPUT"
       # Pinned to a commit (the v1.0.293 release): this step holds the secret, and a tag can be moved.
       # Dependabot bumps it.
-      - uses: anthropics/claude-code-action@79726e053e92242dd7646f03bbe761ca2a2a6aa6  # v1.0.293
+      - name: Run Claude
+        id: claude
+        uses: anthropics/claude-code-action@79726e053e92242dd7646f03bbe761ca2a2a6aa6  # v1.0.293
         with:
           claude_code_oauth_token: ${{ secrets[env.CLAUDE_TOKEN_SECRET_NAME] }}
           additional_permissions: |
@@ -168,3 +170,14 @@ jobs:
             --permission-mode acceptEdits
             --allowedTools "Bash(uv run *),Bash(uv pip *),Bash(uv lock *),Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git show *),Bash(git switch *),Bash(git checkout *),Bash(gh pr create *),Bash(gh pr list *),Bash(gh pr view *),Bash(gh pr diff *),Bash(gh pr checks *),Bash(gh pr comment *),Bash(gh issue view *),Bash(gh issue list *),Edit(src/**),Edit(tests/**),Edit(docs/**),Edit(notebooks/**),Edit(scripts/**),Edit(README.md),Edit(pyproject.toml),Edit(uv.lock),Edit(conftest.py),Edit(data/README.md)"
             --disallowedTools "WebSearch"
+      # Commands that no allow rule matches are denied silently, and the run log does not say which. List them, so that
+      # a rule or a hint in AGENTS.md can be fixed. Only the tool name and the start of the input are printed.
+      - name: List the denied tool calls
+        if: always() && steps.claude.outputs.execution_file != ''
+        continue-on-error: true
+        env:
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+        run: |
+          jq -r '[.[]? | select(.type == "result") | .permission_denials[]?]
+                 | if length == 0 then "No denied tool calls." else .[] | "Denied \(.tool_name): \(.tool_input | tostring | .[0:300])" end' \
+            "$EXECUTION_FILE"
