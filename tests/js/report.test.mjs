@@ -6,8 +6,9 @@ import { test } from "node:test";
 await import("../../src/piazzi/benchmark/_assets/report.js");
 const B = globalThis.PiazziBenchmark;
 
-function run(p, s, start, { solved = true, converged = solved, status, fg = 0, f = 0, sys = 0, t = 0.1 } = {}) {
-  return { p, s, start, status: status ?? (converged ? "converged" : "max_iter"), solved, converged, fg, f, sys, t };
+function run(p, s, start, { solved = true, converged = solved, status, fg = 0, f = 0, sys = 0, t = 0.1, nvar } = {}) {
+  const shown = status ?? (converged ? "converged" : "max_iter");
+  return { p, s, start, status: shown, solved, converged, fg, f, sys, t, nvar };
 }
 
 const data = {
@@ -49,29 +50,34 @@ test("the problem filter takes a group, a text, and a whole label when exact", (
   assert.equal(B.filterCases(cases, data, { text: "mgh.pb1", exact: true }).length, 1);
 });
 
+test("the default cost weighs the evaluations as piazzi's evaluation_cost does: 1, 2 and 1 + n", () => {
+  assert.equal(B.MEASURES.cost.get(run(0, 0, 0, { f: 3, fg: 2, sys: 1, nvar: 2 })), 3 + 2 * 2 + (2 + 1) * 1);
+  assert.equal(cases[0].runs.get(0).nvar, 2); // indexCases gives each run the variables of its problem
+});
+
 test("a solver that never counts the measure is left out of its profile", () => {
   assert.deepEqual(B.countingSolvers(cases, [0, 1, 2], "n_fun_grad"), [2]);
   assert.deepEqual(B.countingSolvers(cases, [0, 1, 2], "n_system"), [0, 1]);
-  assert.deepEqual(B.countingSolvers(cases, [0, 1, 2], "evals"), [0, 1, 2]);
+  assert.deepEqual(B.countingSolvers(cases, [0, 1, 2], "cost"), [0, 1, 2]);
 });
 
 test("performance ratios follow Dolan and Moré: cost over the best cost, Infinity for a failure", () => {
-  const ratios = B.performanceRatios(B.profileGroups(cases, [0, 1, 2])[0].cases, [0, 1, 2], "evals");
+  const ratios = B.performanceRatios(B.profileGroups(cases, [0, 1, 2])[0].cases, [0, 1, 2], "cost");
   assert.deepEqual(ratios, [
-    [1, 2, 7.5],
+    [1, 2, 5], // costs 12, 24 and 60: four and eight systems of 1 + 2, thirty gradients of 2
     [1, Infinity, Infinity], // gn reported converged without solving: a failure, as is lbfgs on its budget
   ]);
 });
 
 test("a case that no solver solved keeps every ratio infinite", () => {
   const unsolved = { p: 0, start: 1, runs: new Map([[0, run(0, 0, 1, { solved: false, sys: 3 })]]) };
-  assert.deepEqual(B.performanceRatios([unsolved], [0], "evals"), [[Infinity]]);
+  assert.deepEqual(B.performanceRatios([unsolved], [0], "cost"), [[Infinity]]);
 });
 
 test("data profile budgets are in simplex gradients, cost / (n + 1)", () => {
-  const budgets = B.dataBudgets(B.profileGroups(cases, [0, 1, 2])[0].cases, [0, 1, 2], "evals", data);
-  assert.deepEqual(budgets[0], [4 / 3, 8 / 3, 10]);
-  assert.deepEqual(budgets[1], [10 / 4, Infinity, Infinity]);
+  const budgets = B.dataBudgets(B.profileGroups(cases, [0, 1, 2])[0].cases, [0, 1, 2], "cost", data);
+  assert.deepEqual(budgets[0], [12 / 3, 24 / 3, 60 / 3]);
+  assert.deepEqual(budgets[1], [40 / 4, Infinity, Infinity]);
 });
 
 test("a profile is a step function over the distinct values, out of all the cases", () => {
@@ -90,18 +96,18 @@ test("a profile is a step function over the distinct values, out of all the case
 
 test("the matrix shades a solved run by its ratio to the cheapest and marks every failure apart", () => {
   const [first, second, third] = cases;
-  const best = B.bestCost(first, [0, 1, 2], "evals");
-  assert.equal(best, 4);
-  assert.deepEqual(B.cell(first.runs.get(0), best, "evals"), { kind: "solved", bin: 0, ratio: 1 });
-  assert.deepEqual(B.cell(first.runs.get(1), best, "evals"), { kind: "solved", bin: 1, ratio: 2 });
-  assert.equal(B.cell(first.runs.get(2), best, "evals").bin, 3); // 7.5x is within 8x
-  assert.equal(B.cell(run(0, 0, 0, { sys: 400 }), best, "evals").bin, 4);
-  assert.equal(B.cell(second.runs.get(1), 10, "evals").kind, "false");
-  assert.equal(B.cell(second.runs.get(2), 10, "evals").kind, "unsolved");
-  assert.equal(B.cell(third.runs.get(0), 12, "evals").kind, "none");
-  assert.equal(B.cell(undefined, 12, "evals").kind, "none");
+  const best = B.bestCost(first, [0, 1, 2], "cost");
+  assert.equal(best, 12);
+  assert.deepEqual(B.cell(first.runs.get(0), best, "cost"), { kind: "solved", bin: 0, ratio: 1 });
+  assert.deepEqual(B.cell(first.runs.get(1), best, "cost"), { kind: "solved", bin: 1, ratio: 2 });
+  assert.equal(B.cell(first.runs.get(2), best, "cost").bin, 3); // 5x is within 8x
+  assert.equal(B.cell(run(0, 0, 0, { sys: 400, nvar: 2 }), best, "cost").bin, 4);
+  assert.equal(B.cell(second.runs.get(1), 10, "cost").kind, "false");
+  assert.equal(B.cell(second.runs.get(2), 10, "cost").kind, "unsolved");
+  assert.equal(B.cell(third.runs.get(0), 12, "cost").kind, "none");
+  assert.equal(B.cell(undefined, 12, "cost").kind, "none");
   assert.equal(
-    B.cell(run(0, 0, 0, { status: "exception", solved: false, converged: false }), 4, "evals").kind,
+    B.cell(run(0, 0, 0, { status: "exception", solved: false, converged: false }), 4, "cost").kind,
     "failed",
   );
   // A solved run that counts nothing of the measure has no shade of ratio.
@@ -137,7 +143,7 @@ test("profile groups split the cases by the solvers that ran them, largest first
 });
 
 test("the summary counts solved, cheapest, within 2x and 4x, and false convergence", () => {
-  const rows = B.summary(B.profileGroups(cases, [0, 1, 2])[0].cases, [0, 1, 2], "evals");
+  const rows = B.summary(B.profileGroups(cases, [0, 1, 2])[0].cases, [0, 1, 2], "cost");
   assert.deepEqual(
     rows.map((r) => [r.solver, r.solved, r.fastest, r.within2, r.within4, r.falseConvergence]),
     [

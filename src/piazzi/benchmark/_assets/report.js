@@ -10,7 +10,15 @@
 
   // -- measures -----------------------------------------------------------------------------------------------------
   const MEASURES = {
-    evals: { label: "Evaluations (all kinds)", short: "evaluations", get: (r) => r.fg + r.f + r.sys, counts: true },
+    // piazzi's evaluation_cost() with its default weights, in units of one value-only evaluation: a value and its
+    // gradient by reverse-mode autograd costs about two, and second-order information (a Jacobian by forward-mode
+    // autograd) 1 + n, the value and n derivative products, for n variables.
+    cost: {
+      label: "Cost (weighted evaluations)",
+      short: "cost",
+      get: (r) => r.f + 2 * r.fg + (r.nvar + 1) * r.sys,
+      counts: true,
+    },
     n_fun_grad: { label: "n_fun_grad", short: "n_fun_grad", get: (r) => r.fg, counts: true },
     n_fun: { label: "n_fun", short: "n_fun", get: (r) => r.f, counts: true },
     n_system: { label: "n_system", short: "n_system", get: (r) => r.sys, counts: true },
@@ -25,6 +33,7 @@
   function indexCases(data) {
     const cases = new Map();
     for (const run of data.runs) {
+      run.nvar = data.problems[run.p].nvar; // for the cost of an evaluation of second-order information
       const key = run.p + "|" + run.start;
       if (!cases.has(key)) cases.set(key, { p: run.p, start: run.start, runs: new Map() });
       cases.get(key).runs.set(run.s, run);
@@ -251,7 +260,7 @@
     const cases = indexCases(data);
     const groups = Array.from(new Set(data.problems.map((p) => p.group)));
     const state = {
-      measure: "evals",
+      measure: "cost",
       group: "",
       text: "",
       exact: false,
@@ -427,7 +436,8 @@
             const node = el("span", {
               class: `pz-cell pz-${shade.kind}` + (shade.kind === "solved" ? ` pz-bin-${shade.bin ?? "na"}` : ""),
               "aria-label": `${label}, start ${start}, ${data.solvers[s]}: ${describe(shade)}`,
-              text: { false: "!", failed: "×", unsolved: "·" }[shade.kind] || "",
+              // The cheapest of the case (or a tie) is marked as well as shaded: 1 for 1x.
+              text: shade.bin === 0 ? "1" : { false: "!", failed: "×", unsolved: "·" }[shade.kind] || "",
             });
             if (run && shade.kind !== "none") {
               node.addEventListener("pointermove", (e) => showTip(e, cellTip(label, start, s, run, shade)));
@@ -471,7 +481,7 @@
     function matrixLegend(m) {
       const what = MEASURES[m].short;
       const items = [
-        ["pz-solved pz-bin-0", "", `cheapest ${what}`],
+        ["pz-solved pz-bin-0", "1", `cheapest ${what} (or a tie)`],
         ["pz-solved pz-bin-1", "", "≤ 2×"],
         ["pz-solved pz-bin-2", "", "≤ 4×"],
         ["pz-solved pz-bin-3", "", "≤ 8×"],

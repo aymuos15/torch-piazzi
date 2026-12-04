@@ -171,7 +171,8 @@ piazzi runs from its own checkout.
 ## Reading a report
 
 A report shows the same runs in four views, under one row of filters: the
-**measure** (all evaluations, one kind of evaluation, or the elapsed time),
+**measure** (the weighted cost of the evaluations, one kind of evaluation, or
+the elapsed time),
 the **problems** (a family such as `mgh` or `nist`, Gay's bounded variants
 `mgh:bounded`, or a search on the name), and the **solvers** to compare
 (ticked in the legend). Every view follows the filters.
@@ -197,6 +198,7 @@ glyph as well as a colour:
 
 | Cell | Meaning |
 |---|---|
+| shaded `1` | solved, and the cheapest of the selected solvers on this case (or tied with it) |
 | shaded | solved; the shade is its cost relative to the cheapest |
 | outlined | solved, but the measure counts nothing for this solver (a least-squares solver has no `n_fun_grad`) |
 | grey `·` | not solved, and the solver did not report convergence (budget or another stop) |
@@ -250,10 +252,24 @@ and `trf`, `lbfgs` and `dogleg-box` on the 30 bounded ones. Untick solvers or
 filter the problems to compare others. A per-kind measure (`n_fun_grad`, `n_fun`,
 `n_system`) compares only the solvers that count that kind: the least-squares
 solvers count `n_fun` and `n_system`, the minimisers `n_fun_grad` and `n_fun`.
-Evaluations of different kinds do not cost the same (a system evaluation forms
-`J^T J`, a function evaluation only the residuals), so read the "all kinds"
-measure as a rough total and the per-kind measures for like-for-like
-comparisons. Time includes everything, but depends on the machine.
+Evaluations of different kinds do not cost the same, so the default measure
+weighs them as {meth}`piazzi.OptimizeResult.evaluation_cost` does by default,
+in units of one value-only evaluation:
+
+$$
+\text{cost} = n_\text{fun} + 2\,n_\text{fun\_grad} + (n + 1)\,n_\text{system},
+$$
+
+with $n$ the number of variables. A value and its gradient by reverse-mode
+autograd cost about two values, and second-order information, a Jacobian built
+by forward-mode autograd, about $1 + n$: the value and $n$ derivative products.
+These weights are a model: an objective whose gradient costs more than a value
+(a renderer, for example), a Jacobian from sparse residual blocks (bundle
+adjustment) or a Hessian-vector product (SciPy's `trust-krylov`, about one
+value and gradient) cost otherwise. The per-kind measures count one kind
+without weights, for like-for-like comparisons, and time includes everything
+but depends on the machine. On a manifold, $n$ is the dimension of the tangent
+space, where `evaluation_cost` counts the entries of `x`.
 
 Two cautions (Gould and Scott, 2016). A performance profile compares each
 solver with the best *of the selected ones*: adding or removing a solver can

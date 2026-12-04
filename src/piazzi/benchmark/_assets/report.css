@@ -221,6 +221,7 @@ body[data-theme="dark"] .pz-report {
 
 .pz-bin-0 {
   background: var(--pz-bin-0);
+  color: var(--pz-bin-ink);
 }
 .pz-bin-1 {
   background: var(--pz-bin-1);
