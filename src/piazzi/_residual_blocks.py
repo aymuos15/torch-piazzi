@@ -120,6 +120,11 @@ class ResidualBlocks:
             is batched over the blocks of each group.
         tangent_sizes (tuple of int): the number of tangent coordinates of each group.
         tangent_size (int): the number of tangent coordinates in all.
+        observation_tangent_size (int): the number of tangent coordinates that the residuals of one observation
+            depend on, the sum over the arguments of ``residual`` of the tangent size of their blocks (12 for a
+            bundle adjustment: a camera of 9 and a point of 3). Forward-mode autodiff builds their Jacobian with
+            this many derivative products, so an evaluation of ``system`` costs about ``1 + observation_tangent_size``
+            evaluations of the residuals.
 
     See Also:
         - :func:`piazzi.least_squares_system`: solves ``blocks.system`` (give it ``blocks.manifold`` and
@@ -205,6 +210,7 @@ class ResidualBlocks:
         self._tangent = [sum(g.n * g.tangent for g in self._groups[:i]) for i in range(len(self._groups))]
         self.tangent_sizes = tuple(g.n * g.tangent for g in self._groups)
         self.tangent_size = sum(self.tangent_sizes)
+        self.observation_tangent_size = sum(self._groups[a].tangent for a in args)
         self._ambient_size = sum(g.n * g.size for g in self._groups)
         self.manifold: Manifold = _BlockManifold(self._groups)
         self._cache: dict = {}  # per device: the indices and the sparsity pattern

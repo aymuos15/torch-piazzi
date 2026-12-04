@@ -264,6 +264,24 @@ def _budget_exhausted(result: piazzi.OptimizeResult, limit: int) -> bool:
     return result.n_iter >= limit or any(word in message for word in BUDGET_WORDS)
 
 
+def system_cost(problem: BenchmarkProblem, solver: Solver) -> float:
+    """The cost of one ``n_system`` evaluation of the solver on the problem, in value-only evaluations.
+
+    The weight of ``n_system`` in the report's cost, ``n_fun + 2 n_fun_grad + system_cost * n_system``, with the
+    weights of :meth:`piazzi.OptimizeResult.evaluation_cost`: ``1 + n`` for a dense Jacobian by forward-mode
+    autograd (``n`` tangent coordinates), ``1 + k`` for residual blocks whose residuals each see ``k`` coordinates
+    (:attr:`piazzi.ResidualBlocks.observation_tangent_size`), and 2 for a Hessian-vector product of a scalar
+    minimiser, about one value and gradient.
+    """
+    if solver.kind == "schur":
+        assert problem.blocks is not None  # unavailable() rejects the Schur solvers for problems without blocks
+        return 1.0 + problem.blocks.observation_tangent_size
+    if solver.kind == "scalar":
+        return 2.0
+    n = problem.n if problem.manifold is None else problem.manifold.tangent_size(problem.x0)
+    return 1.0 + n
+
+
 def _synchronise(device: torch.device) -> None:
     if device.type == "cuda":
         torch.cuda.synchronize(device)
@@ -296,10 +314,12 @@ def run_case(
         "n_fun_grad": 0,
         "n_fun": 0,
         "n_system": 0,
+        "system_cost": None,
     }
     unavailable = solver.unavailable(problem)
     if unavailable:
         return dict(row, status="unsupported", message=unavailable)
+    row["system_cost"] = system_cost(problem, solver)
     x0 = problem.starts[start].clone()
     _synchronise(x0.device)
     started = perf_counter()

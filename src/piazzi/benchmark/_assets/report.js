@@ -10,13 +10,14 @@
 
   // -- measures -----------------------------------------------------------------------------------------------------
   const MEASURES = {
-    // piazzi's evaluation_cost() with its default weights, in units of one value-only evaluation: a value and its
-    // gradient by reverse-mode autograd costs about two, and second-order information (a Jacobian by forward-mode
-    // autograd) 1 + n, the value and n derivative products, for n variables.
+    // In units of one value-only evaluation, with the weights of piazzi's evaluation_cost(): a value and its gradient
+    // by reverse-mode autograd costs about two, and an evaluation of second-order information what the runner
+    // recorded for the solver (sw): 1 + n for a dense Jacobian by forward-mode autograd, 1 + k for residual blocks
+    // whose residuals each see k coordinates, 2 for a Hessian-vector product; 1 + n in an older report.
     cost: {
       label: "Cost (weighted evaluations)",
       short: "cost",
-      get: (r) => r.f + 2 * r.fg + (r.nvar + 1) * r.sys,
+      get: (r) => r.f + 2 * r.fg + (r.sw ?? r.nvar + 1) * r.sys,
       counts: true,
     },
     n_fun_grad: { label: "n_fun_grad", short: "n_fun_grad", get: (r) => r.fg, counts: true },
@@ -78,8 +79,8 @@
   }
 
   /**
-   * Performance ratios (Dolan and Moré, 2002): r[p][s] = t[p][s] / min over the solvers of t[p][·], with t = Infinity for
-   * a failure. A case that no solver solved keeps Infinity for all, so it lowers every curve alike.
+   * Performance ratios (Dolan and Moré, 2002): r[p][s] = t[p][s] / min over the solvers of t[p][·], with
+   * t = Infinity for a failure. A case that no solver solved keeps Infinity for all, so it lowers every curve alike.
    */
   function performanceRatios(cases, solvers, measure) {
     return cases.map((c) => {
@@ -212,6 +213,9 @@
     if (kind === "time") return Number(value.toPrecision(3)).toString();
     if (kind === "ratio") return value >= 100 ? value.toFixed(0) + "×" : Number(value.toPrecision(3)) + "×";
     if (kind === "percent") return (100 * value).toFixed(0) + "%";
+    // A data profile's budget: whole numbers from 1,000 on, as its ticks are powers of two (4,096, not 4,100).
+    if (kind === "budget")
+      return (value >= 1000 ? Math.round(value) : Number(value.toPrecision(3))).toLocaleString("en");
     return String(value);
   }
 
@@ -362,15 +366,32 @@
       const shown = filterCases(cases, data, state);
       const m = state.measure;
       const groups = profileGroups(shown, selected);
-      note.textContent =
-        `${selected.length} solvers selected and ${shown.length} cases match the filters. ` +
-        (groups.length === 1
-          ? `The profiles and the summary use the ${groups[0].cases.length} cases that every selected solver ran.`
-          : `The selected solvers did not all run the same cases, so the profiles and the summaries come in ` +
-            `${groups.length} groups, each on the cases that its solvers all ran.`);
+      note.textContent = groupNote(groups, selected, shown);
       renderMatrix(shown, selected, m);
       renderProfiles(groups, m);
       renderTables(shown, selected);
+    }
+
+    /** Which cases the profiles use: the groups, and the cases that no group holds. */
+    function groupNote(groups, selected, shown) {
+      const names = (solvers) => solvers.map((s) => data.solvers[s]).join(", ");
+      const run = shown.filter((c) => selected.some((s) => ran(c, s))).length;
+      const grouped = groups.reduce((n, g) => n + g.cases.length, 0);
+      let text = `${selected.length} solvers selected and ${shown.length} cases match the filters. `;
+      if (!groups.length) return `${text}No selected solver ran any of them.`;
+      if (groups.length === 1 && groups[0].solvers.length === selected.length) {
+        text += `The profiles and the summary use the ${grouped} cases that every selected solver ran.`;
+      } else if (groups.length === 1) {
+        text += `The profiles and the summary use the ${grouped} cases that ${names(groups[0].solvers)} all ran.`;
+      } else {
+        text +=
+          "The selected solvers did not all run the same cases, so the profiles and the summaries come in " +
+          `${groups.length} groups, each on the cases that its solvers all ran.`;
+      }
+      if (run > grouped) {
+        text += ` ${run - grouped} cases are in no profile: only one selected solver ran each of them.`;
+      }
+      return text;
     }
 
     // -- matrix --------------------------------------------------------------------------------------------------
@@ -388,9 +409,9 @@
         text:
           "One row per problem and one block per solver, with a cell per starting point (left to right: " +
           starts.join(", ") +
-          `). A solved run is shaded by its ${MEASURES[m].short} relative to the cheapest selected solver that solved ` +
-          "the same case: the stronger the shade, the closer to the cheapest. Hover over a cell for its numbers; click a problem " +
-          "to list its runs below." +
+          `). A solved run is shaded by its ${MEASURES[m].short} relative to the cheapest selected solver ` +
+          "that solved the same case: the stronger the shade, the closer to the cheapest, and a 1 marks the " +
+          "cheapest. Hover over a cell for its numbers; click a problem to list its runs below." +
           (idle.length
             ? ` Not shown, as they ran none of these problems: ${idle.map((s) => data.solvers[s]).join(", ")}.`
             : ""),
@@ -514,13 +535,13 @@
         el("p", {
           text:
             "The performance profile of a solver (Dolan and Moré, 2002) is the fraction of the cases that it solved " +
-            `within a factor τ of the cheapest ${what} of any solver of its group on that case: at τ = 1, the fraction ` +
-            "where it was the cheapest (ties count for each); at the right, the fraction it solved at all. Higher is " +
+            `within a factor τ of the cheapest ${what} of any solver of its group on that case: at τ = 1, the ` +
+            "fraction where it was the cheapest (ties count for each); at the right, the fraction it solved at all. Higher is " +
             "better, and the curves depend on which solvers are compared." +
             (MEASURES[m].counts
-              ? ` The data profile (Moré and Wild, 2009) is the fraction solved within α × (n + 1) ${what}, with n the ` +
-                "number of variables: α counts simplex gradients, the cost of a forward-difference gradient, and the " +
-                "curve of a solver does not depend on the others."
+              ? " The data profile (Moré and Wild, 2009) is the fraction solved within " +
+                `α × (n + 1) ${what}, with n the number of variables: α counts simplex gradients, the cost of a ` +
+                "forward-difference gradient, and the curve of a solver does not depend on the others."
               : ""),
         }),
       ];
@@ -556,8 +577,7 @@
               series: counting.map((s, j) => ({ s, values: budgets[j] })),
               xLabel: `α: ${what} / (n + 1) (log scale)`,
               yLabel: "cases solved within α",
-              // Whole numbers from 1,000 on (a tick is a power of two: 4,096, not 4,100).
-              xFormat: (v) => (v >= 1000 ? Math.round(v) : Number(v.toPrecision(3))).toLocaleString("en"),
+              xFormat: (v) => formatNumber(v, "budget"),
               title: "Data profile",
             }),
           );
@@ -577,7 +597,8 @@
     /** Which problems a group's cases come from: their families, as in the problem filter. */
     function groupDescription(g) {
       const families = Array.from(new Set(g.cases.map((c) => data.problems[c.p].group)));
-      return `The ${g.cases.length} cases (${families.join(", ")}) that ${g.solvers.length === 1 ? "this solver" : "these solvers all"} ran.`;
+      const who = g.solvers.length === 1 ? "this solver" : "these solvers all";
+      return `The ${g.cases.length} cases (${families.join(", ")}) that ${who} ran.`;
     }
 
     /** A step plot of the profiles of the series, on a log2 x axis, with a crosshair and a tooltip. */

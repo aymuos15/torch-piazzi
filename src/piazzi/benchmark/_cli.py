@@ -232,9 +232,12 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
             m = 2 * problem.metadata["n_observations"]
         elif problem.family == "nist":
             m = problem.metadata["y"].numel()
+        # The name the problem was asked for: mgh.pb1 is an alias of scipy.rosen, and an MGH report must file it
+        # under mgh. Two names of one problem still run once (problem_key).
         problems.append(
             {
-                "name": problem.name,
+                "name": name,
+                "canonical_name": problem.name,
                 "parameters": parameters,
                 "nvar": nvar,
                 "m": m,
@@ -252,6 +255,7 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
                 rows.append(
                     dict(
                         run_case(problem, start, solver, min(3, budget) if args.smoke else budget, adapter),
+                        problem=name,
                         parameters=parameters,
                         nvar=nvar,
                         ncon=0,

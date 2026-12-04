@@ -6,9 +6,14 @@ import { test } from "node:test";
 await import("../../src/piazzi/benchmark/_assets/report.js");
 const B = globalThis.PiazziBenchmark;
 
-function run(p, s, start, { solved = true, converged = solved, status, fg = 0, f = 0, sys = 0, t = 0.1, nvar } = {}) {
+function run(
+  p,
+  s,
+  start,
+  { solved = true, converged = solved, status, fg = 0, f = 0, sys = 0, t = 0.1, nvar, sw } = {},
+) {
   const shown = status ?? (converged ? "converged" : "max_iter");
-  return { p, s, start, status: shown, solved, converged, fg, f, sys, t, nvar };
+  return { p, s, start, status: shown, solved, converged, fg, f, sys, t, nvar, sw };
 }
 
 const data = {
@@ -53,6 +58,8 @@ test("the problem filter takes a group, a text, and a whole label when exact", (
 test("the default cost weighs the evaluations as piazzi's evaluation_cost does: 1, 2 and 1 + n", () => {
   assert.equal(B.MEASURES.cost.get(run(0, 0, 0, { f: 3, fg: 2, sys: 1, nvar: 2 })), 3 + 2 * 2 + (2 + 1) * 1);
   assert.equal(cases[0].runs.get(0).nvar, 2); // indexCases gives each run the variables of its problem
+  // The runner records what one system evaluation costs (sw): residual blocks cost far less than 1 + n.
+  assert.equal(B.MEASURES.cost.get(run(0, 0, 0, { sys: 10, nvar: 5000, sw: 13 })), 10 * 13);
 });
 
 test("a solver that never counts the measure is left out of its profile", () => {
@@ -185,4 +192,10 @@ test("numbers are short in the tables", () => {
   assert.equal(B.formatNumber(null, "time"), "—");
   assert.equal(B.formatNumber(2, "ratio"), "2×");
   assert.equal(B.formatNumber(0.5, "percent"), "50%");
+  // The budgets of a data profile: its ticks are powers of two, and were rounded to 4,100 and 16,400.
+  assert.equal(B.formatNumber(4096, "budget"), "4,096");
+  assert.equal(B.formatNumber(16384, "budget"), "16,384");
+  assert.equal(B.formatNumber(0.25, "budget"), "0.25");
+  assert.equal(B.formatNumber(4100.37, "budget"), "4,100");
+  assert.equal(B.formatNumber(12.3456, "budget"), "12.3");
 });

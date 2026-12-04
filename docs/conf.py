@@ -82,7 +82,16 @@ class BenchmarkReports(SphinxDirective):
 
             with TemporaryDirectory(dir=self.env.doctreedir) as temp:
                 sample = Path(temp) / "smoke.json"
-                main(["run", "--smoke", "--runner", "Offline smoke sample", "--out", str(sample)])
+                # The CLI reports a bad run with argparse's exit; say instead which directive needed the sample.
+                try:
+                    status = main(["run", "--smoke", "--runner", "Offline smoke sample", "--out", str(sample)])
+                except SystemExit as err:
+                    status = err.code
+                if status != 0:
+                    raise self.error(
+                        f"no report in {archive} and the smoke sample run failed (status {status}): "
+                        "run `python -m piazzi.benchmark run --smoke --out smoke.json` to see why"
+                    )
                 reports.append(("Smoke sample", json.loads(sample.read_text(encoding="utf-8"))))
 
         panels = []

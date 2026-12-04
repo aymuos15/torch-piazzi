@@ -7,7 +7,7 @@ import torch
 from mgh_benchmark import run as run_mgh
 
 import piazzi
-from piazzi.benchmark import _cli, _runner, get_problem
+from piazzi.benchmark import BenchmarkProblem, _cli, _runner, get_problem
 from piazzi.benchmark._cli import main
 from piazzi.benchmark._report import render_html, render_report, report_data
 
@@ -21,7 +21,7 @@ def test_smoke_report_records_native_counts_and_renders_html(tmp_path):
     (row,) = report["runs"]
     problem = get_problem("mgh.pb1", device="cpu")
     result = piazzi.least_squares(problem.fun, problem.x0, max_iter=3)
-    assert row["problem"] == "scipy.rosen" and row["start"] == 0
+    assert row["problem"] == "mgh.pb1" and row["start"] == 0  # as asked for, not its canonical name scipy.rosen
     assert row["objective"] == result.fun.item() and row["status"] == "max_iter"
     assert (row["n_fun_grad"], row["n_fun"], row["n_system"]) == (result.n_fun_grad, result.n_fun, result.n_system)
     assert main(["report", str(output), "--html", str(html)]) == 0
@@ -148,7 +148,7 @@ def test_a_problem_that_cannot_be_built_does_not_lose_the_other_reports(tmp_path
     args = ["run", "--smoke", "--problem", "mgh.pb1", "--problem", "mgh.pb4", "--solver", "lm", "--out", str(output)]
     assert main(args) == 1
     report = json.loads(output.read_text())
-    assert [row["problem"] for row in report["runs"]] == ["scipy.rosen"]
+    assert [row["problem"] for row in report["runs"]] == ["mgh.pb1"]
     assert report["failures"][0]["problem"] == "mgh.pb4" and "download failed" in report["failures"][0]["message"]
     assert "download failed" in capsys.readouterr().err
 
@@ -304,3 +304,39 @@ def test_the_standalone_report_inlines_its_script_and_stylesheet(tmp_path):
     html = render_html(report)
     assert "globalThis.PiazziBenchmark" in html and ".pz-report" in html
     assert 'data-heading="h2"' in html
+
+
+def test_an_alias_is_filed_under_the_suite_it_was_asked_for(tmp_path):
+    # mgh.pb1 is an alias of scipy.rosen: an MGH report filed Rosenbrock under scipy, out of the mgh filter.
+    output = tmp_path / "mgh.json"
+    assert main(["run", "--smoke", "--suite", "mgh", "--solver", "lm", "--out", str(output)]) == 0
+    report = json.loads(output.read_text())
+    assert [p["name"] for p in report["problems"]] == ["mgh.pb1", "mgh.pb4"]
+    assert report["problems"][0]["canonical_name"] == "scipy.rosen"
+    assert {p["group"] for p in report_data(report)["problems"]} == {"mgh"}
+
+
+def test_system_cost_weighs_a_system_by_how_the_solver_builds_it():
+    # A dense Jacobian by forward mode costs 1 + n; residual blocks 1 + the coordinates that one residual sees; a
+    # Hessian-vector product about one value and gradient. Summing n_system as 1 favoured the system solvers, and
+    # weighing every system as 1 + n would have charged a bundle adjustment thousands per Schur system.
+    euclid = piazzi.Euclidean
+    blocks = piazzi.ResidualBlocks(
+        lambda a, b: a[:2] - b,
+        groups=[(euclid(3), 2), (euclid(2), 3)],
+        index=[torch.tensor([0, 1, 1]), torch.tensor([0, 1, 2])],
+    )
+    assert blocks.observation_tangent_size == 3 + 2
+    blocked = BenchmarkProblem(
+        name="test.blocks",
+        title="blocks",
+        fun=lambda x: x,
+        starts=(torch.zeros(12),),
+        blocks=blocks,
+        metadata={"n_points": 0},
+    )
+    assert _runner.system_cost(blocked, _runner.SOLVERS["lm-schur"]) == 1 + 5
+    mgh4 = get_problem("mgh.pb4")
+    assert _runner.system_cost(mgh4, _runner.SOLVERS["lm"]) == 1 + 2
+    assert _runner.system_cost(mgh4, _runner.SOLVERS["lbfgs"]) == 2
+    assert _runner.run_case(mgh4, 0, "lm", 3)["system_cost"] == 3

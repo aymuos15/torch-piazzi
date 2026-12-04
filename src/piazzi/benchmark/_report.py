@@ -64,7 +64,8 @@ def report_data(report: Any) -> dict[str, Any]:
     A problem variant has a label (``mgh.pb4:bounded``), a group for the problem filter (its family, such as ``mgh``
     or ``nist``, and ``mgh:bounded`` for Gay's bounded variants) and its number of variables. A run has the indices of
     its problem and solver, its start, status, ``solved``, ``converged``, objective, digits, the three evaluation
-    counts (``fg``, ``f``, ``sys``), its elapsed time ``t`` in seconds and its message.
+    counts (``fg``, ``f``, ``sys``), the cost of one system evaluation ``sw`` (see ``_runner.system_cost``), its
+    elapsed time ``t`` in seconds and its message.
     """
     _validate(report)
     rows = report["runs"]
@@ -99,6 +100,7 @@ def report_data(report: Any) -> dict[str, Any]:
                 "fg": row["n_fun_grad"],
                 "f": row["n_fun"],
                 "sys": row["n_system"],
+                "sw": row.get("system_cost"),  # None in a report from before it was recorded: 1 + n is assumed
                 "t": row.get("elapsed_time"),
                 "message": row.get("message") or "",
             }
@@ -155,7 +157,8 @@ def render_html(report: Any) -> str:
     title = f"piazzi benchmark — {escape(report['run']['runner'])}"
     css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
     script = ASSETS.joinpath("report.js").read_text(encoding="utf-8")
-    assert "</" not in script  # nothing in the script can close the <script> element it is inlined in
+    if "</" in script:  # it would close the <script> element that the script is inlined in
+        raise RuntimeError("report.js contains '</', which would end its inlined <script> element early")
     return (
         '<!doctype html><html lang="en"><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'

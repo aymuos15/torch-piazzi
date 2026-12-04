@@ -253,23 +253,30 @@ filter the problems to compare others. A per-kind measure (`n_fun_grad`, `n_fun`
 `n_system`) compares only the solvers that count that kind: the least-squares
 solvers count `n_fun` and `n_system`, the minimisers `n_fun_grad` and `n_fun`.
 Evaluations of different kinds do not cost the same, so the default measure
-weighs them as {meth}`piazzi.OptimizeResult.evaluation_cost` does by default,
-in units of one value-only evaluation:
+weighs them, in units of one value-only evaluation, with the weights of
+{meth}`piazzi.OptimizeResult.evaluation_cost`:
 
 $$
-\text{cost} = n_\text{fun} + 2\,n_\text{fun\_grad} + (n + 1)\,n_\text{system},
+\text{cost} = n_\text{fun} + 2\,n_\text{fun\_grad} + w\,n_\text{system}.
 $$
 
-with $n$ the number of variables. A value and its gradient by reverse-mode
-autograd cost about two values, and second-order information, a Jacobian built
-by forward-mode autograd, about $1 + n$: the value and $n$ derivative products.
-These weights are a model: an objective whose gradient costs more than a value
-(a renderer, for example), a Jacobian from sparse residual blocks (bundle
-adjustment) or a Hessian-vector product (SciPy's `trust-krylov`, about one
-value and gradient) cost otherwise. The per-kind measures count one kind
-without weights, for like-for-like comparisons, and time includes everything
-but depends on the machine. On a manifold, $n$ is the dimension of the tangent
-space, where `evaluation_cost` counts the entries of `x`.
+A value and its gradient by reverse-mode autograd cost about two values. The
+weight $w$ of an evaluation of second-order information depends on how the
+solver builds it, and the runner records it with each run (`system_cost`):
+
+| Solver | What `n_system` counts | $w$ |
+|---|---|---:|
+| `lm`, `gn`, `dogleg`, `trf`, SciPy's and PyPose's least squares | a dense Jacobian by forward-mode autograd | $1 + n$ |
+| `lm-schur` and the other solvers of residual blocks | the Jacobians of the blocks | $1 + k$ |
+| SciPy's Newton-type minimisers | a Hessian-vector product | 2 |
+
+Here $n$ is the number of variables (the dimension of the tangent space on a
+manifold) and $k$ the number that the residuals of one observation see
+({attr}`piazzi.ResidualBlocks.observation_tangent_size`, 12 for a bundle
+adjustment). These weights are a model: an objective whose gradient costs more
+than two values (a renderer, for example) costs otherwise. The per-kind
+measures count one kind without weights, for like-for-like comparisons, and
+time includes everything but depends on the machine.
 
 Two cautions (Gould and Scott, 2016). A performance profile compares each
 solver with the best *of the selected ones*: adding or removing a solver can
