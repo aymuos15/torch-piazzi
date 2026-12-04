@@ -116,9 +116,9 @@ budgets as the NIST notebook and its slow regression test. List those
 solver names with `list-solvers --nist-settings`.
 
 Use `run --mgh-settings --out mgh.json` to run the MGH regression benchmark:
-its seven solvers on all 35 problems from their three starts, and `trf` and
-`dogleg-box` (dogleg with `region="box"`) on the ten problems with Gay's
-bounds, named `mgh.pb4:bounded` and so on in the report. This preset
+its seven solvers on all 35 problems from their three starts, and `trf`,
+`dogleg-box` (dogleg with `region="box"`) and `lbfgs` (L-BFGS-B) on the ten
+problems with Gay's bounds, named `mgh.pb4:bounded` and so on in the report. This preset
 uses 1,000 iterations for the residual solvers, 5,000 for the scalar
 minimisers and strong Wolfe line search for L-BFGS. List these solvers with
 `list-solvers --mgh-settings`.

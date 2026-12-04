@@ -110,6 +110,7 @@ MGH_SOLVERS = {
 MGH_BOUNDED_SOLVERS = {
     "trf": (SOLVERS["trf"], MGH_RESIDUAL_BUDGET),
     "dogleg-box": (Solver("dogleg", "residual", bounded=True, options={"region": "box"}), MGH_RESIDUAL_BUDGET),
+    "lbfgs": MGH_SOLVERS["lbfgs"],  # L-BFGS-B: the projected L-BFGS of piazzi.lbfgs with bounds
 }
 
 
