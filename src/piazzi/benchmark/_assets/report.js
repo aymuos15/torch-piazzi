@@ -382,7 +382,9 @@
       if (groups.length === 1 && groups[0].solvers.length === selected.length) {
         text += `The profiles and the summary use the ${grouped} cases that every selected solver ran.`;
       } else if (groups.length === 1) {
-        text += `The profiles and the summary use the ${grouped} cases that ${names(groups[0].solvers)} all ran.`;
+        const all = groups[0].solvers.length === 1 ? "" : " all";
+        const who = `${names(groups[0].solvers)}${all}`;
+        text += `The profiles and the summary use the ${grouped} cases that ${who} ran.`;
       } else {
         text +=
           "The selected solvers did not all run the same cases, so the profiles and the summaries come in " +
@@ -536,8 +538,8 @@
           text:
             "The performance profile of a solver (Dolan and Moré, 2002) is the fraction of the cases that it solved " +
             `within a factor τ of the cheapest ${what} of any solver of its group on that case: at τ = 1, the ` +
-            "fraction where it was the cheapest (ties count for each); at the right, the fraction it solved at all. Higher is " +
-            "better, and the curves depend on which solvers are compared." +
+            "fraction where it was the cheapest (ties count for each); at the right, the fraction it solved at all. " +
+            "Higher is better, and the curves depend on which solvers are compared." +
             (MEASURES[m].counts
               ? " The data profile (Moré and Wild, 2009) is the fraction solved within " +
                 `α × (n + 1) ${what}, with n the number of variables: α counts simplex gradients, the cost of a ` +
