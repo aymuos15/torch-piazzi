@@ -402,3 +402,27 @@ def test_schur_model_preconditioner_sees_retained_damping_separately():
     solution = model._solve(damping, solver, report_iterations=counted.append)
     torch.testing.assert_close(solution, -(J.T @ r) / (H.diagonal() + damping))
     assert counted == [0]
+
+
+@NEEDS_CG
+def test_schur_jacobi_replaces_a_block_that_is_rounding_noise():
+    # H = J^T J with J = [I, w I] is singular: its Schur complement S = I - w I (w^2 I)^-1 w I is exactly zero, and
+    # only rounding leaves a positive diagonal near eps. Factorising that block would make the preconditioner about
+    # 1/eps; the guard uses diag(U) + damping instead, as scalar Jacobi does.
+    w = 1 - 2.0**-53
+    J = torch.cat([torch.eye(2, dtype=torch.float64), w * torch.eye(2, dtype=torch.float64)], dim=1)
+    H, r = J.T @ J, torch.tensor([1.0, -1.0], dtype=torch.float64)
+    step = piazzi.iterative_schur_solver(
+        n_eliminate=2, block_size=2, preconditioner="schur-jacobi", preconditioner_block_size=2
+    )
+    actual_cg = step.linear_cg
+    applied = []
+
+    def spy(matmul, rhs, **kwargs):
+        applied.append(kwargs["preconditioner"](torch.ones(2, dtype=torch.float64)))
+        return actual_cg(matmul, rhs, **kwargs)
+
+    step.linear_cg = spy
+    step(model_of(H.to_sparse_coo(), J, r), torch.zeros(4, dtype=torch.float64))
+    assert len(applied) == 1
+    torch.testing.assert_close(applied[0], torch.ones(2, dtype=torch.float64))

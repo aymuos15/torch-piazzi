@@ -206,12 +206,49 @@ def test_model_preconditioner_can_use_an_operator_and_falls_back_if_invalid(kind
     damping = torch.linspace(0.1, 0.4, 12, dtype=D)
     operator = piazzi.LocalQuadraticModel.from_operator(g.new_zeros(()), g, lambda v: H @ v, diag=H.diagonal())
     solver = piazzi.cg_solver(tol=1e-10, preconditioner=Preconditioner())
-    expected = piazzi.dense_solver(model(H, g), damping) if kind == "jacobi" else -g
+    # An invalid preconditioner gives the Jacobi-scaled gradient step, which shrinks as the damping grows.
+    expected = piazzi.dense_solver(model(H, g), damping) if kind == "jacobi" else -g / (H.diagonal() + damping)
     counted = []
     step = operator._solve(damping, solver, report_iterations=counted.append)
     torch.testing.assert_close(step, expected)
     assert len(counted) == 1
     assert (counted[0] > 0) == (kind == "jacobi")
+
+
+@NEEDS_CG
+def test_invalid_model_preconditioner_without_a_diagonal_gives_a_step_that_shrinks_with_the_damping():
+    # Levenberg-Marquardt shortens a rejected step by raising the damping: the fallback step must follow it, or LM
+    # gets the same step back after every rejection.
+    class Indefinite:
+        requires = frozenset({"matvec"})
+
+        def prepare(self, model, damping):
+            return lambda v: -v
+
+    H, g = spd(12), torch.linspace(-1, 1, 12, dtype=D)
+    operator = piazzi.LocalQuadraticModel.from_operator(g.new_zeros(()), g, lambda v: H @ v)
+    solver = piazzi.cg_solver(preconditioner=Indefinite())
+    for mu in (0.5, 50.0):
+        damping = torch.full((12,), mu, dtype=D)
+        torch.testing.assert_close(solver(operator, damping), -g / mu)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_model_preconditioner_check_is_relative_to_the_scale_of_the_vectors(dtype):
+    from piazzi._linear_solvers import _checked_preconditioner, _InvalidPreconditioner
+
+    small = 0.1 * (torch.finfo(dtype).tiny * torch.finfo(dtype).eps) ** 0.5  # its square is below every subnormal
+    # v * z underflows to zero for these vectors, but the identity is a valid preconditioner at any scale.
+    for v in (torch.full((4,), small, dtype=dtype), torch.full((4, 2), small, dtype=dtype)):
+        assert bool(((v * v).sum(0) == 0).all())
+        torch.testing.assert_close(_checked_preconditioner(lambda x: x)(v), v)
+    v = torch.tensor([1.0, -2.0, 0.5], dtype=dtype)
+    for action in (lambda x: -x, torch.zeros_like):
+        with pytest.raises(_InvalidPreconditioner):
+            _checked_preconditioner(action)(v)
+    torch.testing.assert_close(
+        _checked_preconditioner(lambda x: x)(torch.zeros(3, dtype=dtype)), torch.zeros(3, dtype=dtype)
+    )
 
 
 @pytest.mark.parametrize("solve_dtype", [torch.float32, torch.float64])
