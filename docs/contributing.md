@@ -49,6 +49,10 @@ before Claude starts. Only the requester can re-run their job. To request work o
 a new `@claude` comment. Rotate your secret when the token expires; to opt out, remove the secret and revoke
 the token. Only opt in if you are comfortable entrusting your token to this repository's Actions workflows.
 
+The bot can run any command on its runner (a single-use GitHub Actions VM, CPU only): install packages, run
+scripts and tests. It cannot push to `main` (the branch needs a reviewed PR), and the commands it runs do not see
+the tokens.
+
 ## Releases and versioning
 
 Versions follow PEP 440 and are derived from `v*` git tags by `hatch-vcs` (`src/piazzi/_version.py` is generated at build time and gitignored). Between tags, builds get a `.devN+g<hash>` suffix (plus a `.dYYYYMMDD` date suffix when the working tree has local changes). While the API is settling, releases use `0.x` versions, starting with `0.1.0a1` alpha pre-releases.

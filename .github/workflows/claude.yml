@@ -95,9 +95,10 @@ jobs:
           claude_code_oauth_token: ${{ secrets[env.CLAUDE_TOKEN_SECRET_NAME] }}
           additional_permissions: |
             actions: read
+          # Claude may run any command: the runner is a single-use VM. What protects the repository is the trigger list,
+          # the env scrub and sandbox above, and the protect-main ruleset (PRs with code-owner review, no force-push).
           claude_args: |
             --model claude-sonnet-5-5
             --max-turns 60
-            --permission-mode acceptEdits
-            --allowedTools "Bash(uv run pytest *),Bash(uv run ruff check *),Bash(uv run ruff format *),Bash(uv run pyright *),Bash(uv run jupyter nbconvert *),Bash(uv run python scripts/*),Bash(gh pr create *),Bash(gh pr list *)"
+            --permission-mode bypassPermissions
             --disallowedTools "WebFetch,WebSearch"
