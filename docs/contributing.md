@@ -50,15 +50,17 @@ before Claude starts. Only the requester can re-run their job. To request work o
 a new `@claude` comment. Rotate your secret when the token expires; to opt out, remove the secret and revoke
 the token. Only opt in if you are comfortable entrusting your token to this repository's Actions workflows.
 
-The bot can run any command on its runner (a single-use GitHub Actions VM, CPU only): install packages, run
-scripts and tests. Claude Code's safety review checks each command that no allow rule covers
-(`--permission-mode auto`). The commands run in a sandbox with the tokens removed from their environment (best
+The bot runs on a single-use GitHub Actions VM (CPU only) and may use `uv` (install packages, run tests, linters
+and one-off scripts), read-only `git`, and `gh` for PRs and issues (the `--allowedTools` of `claude.yml`). Any other
+command is denied, because nobody can approve it in CI (Claude Code's auto mode is not available for this model
+and account, so `--permission-mode` is `acceptEdits`); `uv run` can still run any code, so the sandbox and the
+protected `main` are what limit it. The commands run in a sandbox with the tokens removed from their environment (best
 effort), and they can reach only PyPI, download.pytorch.org, GitHub, the NIST and BAL data hosts and the
 documentation hosts below (the `settings` of `claude.yml`; Claude Code adds the `WebFetch` hosts to the sandbox's).
 `WebFetch` runs outside that sandbox: it reads the documentation of the project's tools (python.org, pytorch.org,
 scipy.org, numpy.org, pytest.org, astral.sh for uv and ruff, sphinx-doc.org, ceres-solver.org, with their
-subdomains, and pyright's, MyST's, piazzi's own and GitHub's documentation hosts) without a review. A fetch of any
-other host is not blocked but goes through the safety review. `WebSearch` is disabled.
+subdomains, and pyright's, MyST's, piazzi's own and GitHub's documentation hosts). A fetch of any other host is
+denied, and `WebSearch` is disabled.
 The token git pushes with stays readable in `.git/config` until the job ends, when the
 action revokes it, and it cannot push to `main`, which needs a reviewed PR. The bot reads everything in the thread
 it is started on: do not start it on a thread with text from outsiders that you have not read.
