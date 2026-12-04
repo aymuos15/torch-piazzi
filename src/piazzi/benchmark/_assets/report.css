@@ -1,0 +1,415 @@
+/* Interactive benchmark report (report.js). The colours are validated for colour-vision deficiencies in light and
+   dark: eight categorical slots for the solvers (a ninth solver repeats a hue with a dashed line), one blue ordinal
+   ramp for the matrix (darkest = cheapest on light, lightest on dark), and status colours that always come with a
+   glyph. The dark values apply under furo's dark theme, and under the OS setting when the theme is "auto" or absent
+   (the standalone report). */
+.pz-report {
+  color-scheme: light;
+  --pz-surface: #ffffff;
+  --pz-ink: #191919;
+  --pz-ink-2: #666666;
+  --pz-grid: #e7e7e7;
+  --pz-axis: #c2c2c2;
+  --pz-border: rgba(11, 11, 11, 0.1);
+  --pz-stripe: rgba(127, 127, 127, 0.07);
+  --pz-series-0: #257de0;
+  --pz-series-1: #f47230;
+  --pz-series-2: #00b894;
+  --pz-series-3: #f2a600;
+  --pz-series-4: #ee7fac;
+  --pz-series-5: #008a17;
+  --pz-series-6: #6a4ce2;
+  --pz-series-7: #ec4647;
+  --pz-bin-0: #0e3d7e;
+  --pz-bin-1: #1b64be;
+  --pz-bin-2: #257de0;
+  --pz-bin-3: #519ced;
+  --pz-bin-4: #84b9f3;
+  --pz-bin-ink: #ffffff;
+  --pz-unsolved: #c2c2c2;
+  --pz-false: #dc3c3d;
+  --pz-failed: #474747;
+  --pz-on-status: #ffffff;
+  color: var(--pz-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-color-scheme: dark) {
+  body:not([data-theme="light"]) .pz-report {
+    color-scheme: dark;
+    --pz-surface: #131416;
+    --pz-ink: #efefef;
+    --pz-ink-2: #9c9c9c;
+    --pz-grid: #303030;
+    --pz-axis: #474747;
+    --pz-border: rgba(255, 255, 255, 0.1);
+    --pz-series-0: #338ced;
+    --pz-series-1: #e76624;
+    --pz-series-2: #00a888;
+    --pz-series-3: #d28e05;
+    --pz-series-4: #e24d8b;
+    --pz-series-5: #0aac23;
+    --pz-series-6: #9887ef;
+    --pz-series-7: #eb6263;
+    --pz-bin-0: #b6d5f8;
+    --pz-bin-1: #6aabf1;
+    --pz-bin-2: #338ced;
+    --pz-bin-3: #2370cd;
+    --pz-bin-4: #1757ac;
+    --pz-bin-ink: #0b0b0b;
+    --pz-unsolved: #5a5a5a;
+    --pz-failed: #9c9c9c;
+    --pz-on-status: #0b0b0b;
+  }
+}
+
+body[data-theme="dark"] .pz-report {
+  color-scheme: dark;
+  --pz-surface: #131416;
+  --pz-ink: #efefef;
+  --pz-ink-2: #9c9c9c;
+  --pz-grid: #303030;
+  --pz-axis: #474747;
+  --pz-border: rgba(255, 255, 255, 0.1);
+  --pz-series-0: #338ced;
+  --pz-series-1: #e76624;
+  --pz-series-2: #00a888;
+  --pz-series-3: #d28e05;
+  --pz-series-4: #e24d8b;
+  --pz-series-5: #0aac23;
+  --pz-series-6: #9887ef;
+  --pz-series-7: #eb6263;
+  --pz-bin-0: #b6d5f8;
+  --pz-bin-1: #6aabf1;
+  --pz-bin-2: #338ced;
+  --pz-bin-3: #2370cd;
+  --pz-bin-4: #1757ac;
+  --pz-bin-ink: #0b0b0b;
+  --pz-unsolved: #5a5a5a;
+  --pz-failed: #9c9c9c;
+  --pz-on-status: #0b0b0b;
+}
+
+.pz-report p {
+  max-width: 48rem;
+}
+
+.pz-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1.25rem;
+  margin: 0.75rem 0;
+}
+
+.pz-controls label {
+  color: var(--pz-ink-2);
+}
+
+.pz-report select,
+.pz-report input[type="search"] {
+  font: inherit;
+  color: var(--pz-ink);
+  background: var(--pz-surface);
+  border: 1px solid var(--pz-axis);
+  border-radius: 4px;
+  padding: 0.15rem 0.35rem;
+}
+
+.pz-solvers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1rem;
+  border: 1px solid var(--pz-border);
+  border-radius: 6px;
+  padding: 0.35rem 0.75rem 0.5rem;
+  margin: 0 0 0.5rem;
+}
+
+.pz-solvers legend {
+  color: var(--pz-ink-2);
+  padding: 0 0.25rem;
+}
+
+.pz-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pz-note,
+.pz-count {
+  color: var(--pz-ink-2);
+  font-size: 0.9em;
+}
+
+.pz-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.pz-tall {
+  max-height: 36rem;
+  overflow-y: auto;
+}
+
+/* The matrix: a grid of problem rows and solver blocks of one cell per start. */
+.pz-matrix {
+  display: grid;
+  grid-template-columns: max-content repeat(var(--pz-solvers), max-content);
+  gap: 2px 8px;
+  align-items: center;
+  font-size: 0.85em;
+}
+
+.pz-corner,
+.pz-col {
+  position: sticky;
+  top: 0;
+  background: var(--pz-surface);
+  color: var(--pz-ink-2);
+  align-self: end;
+  padding-bottom: 0.25rem;
+}
+
+.pz-col {
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  max-height: 7rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  justify-self: center;
+}
+
+.pz-row {
+  font: inherit;
+  color: var(--pz-ink);
+  background: none;
+  border: 0;
+  padding: 0 0.5rem 0 0;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pz-row:hover,
+.pz-row:focus-visible {
+  text-decoration: underline;
+}
+
+.pz-block {
+  display: grid;
+  grid-template-columns: repeat(var(--pz-starts), 16px);
+  gap: 2px;
+}
+
+.pz-cell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  box-sizing: border-box;
+}
+
+.pz-bin-0 {
+  background: var(--pz-bin-0);
+  color: var(--pz-bin-ink);
+}
+.pz-bin-1 {
+  background: var(--pz-bin-1);
+}
+.pz-bin-2 {
+  background: var(--pz-bin-2);
+}
+.pz-bin-3 {
+  background: var(--pz-bin-3);
+}
+.pz-bin-4 {
+  background: var(--pz-bin-4);
+}
+
+.pz-bin-na {
+  border: 2px solid var(--pz-bin-2);
+}
+
+.pz-unsolved {
+  background: var(--pz-unsolved);
+  color: var(--pz-ink);
+}
+
+.pz-false {
+  background: var(--pz-false);
+  color: #ffffff;
+}
+
+.pz-failed {
+  background: var(--pz-failed);
+  color: var(--pz-surface);
+}
+
+.pz-none {
+  border: 1px dashed var(--pz-axis);
+}
+
+.pz-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1rem;
+  list-style: none;
+  padding: 0;
+  margin: 0.5rem 0;
+  font-size: 0.9em;
+  color: var(--pz-ink-2);
+}
+
+.pz-legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0;
+}
+
+/* Profiles */
+.pz-figure {
+  margin: 0.5rem 0 1rem;
+  max-width: 720px;
+}
+
+.pz-figure figcaption {
+  color: var(--pz-ink-2);
+  font-size: 0.9em;
+  margin-bottom: 0.25rem;
+}
+
+.pz-plot {
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+.pz-grid {
+  stroke: var(--pz-grid);
+  stroke-width: 1;
+}
+
+.pz-axis {
+  stroke: var(--pz-axis);
+  stroke-width: 1;
+}
+
+.pz-tick,
+.pz-label,
+.pz-direct {
+  fill: var(--pz-ink-2);
+  font-size: 12px;
+}
+
+.pz-label {
+  font-size: 13px;
+}
+
+.pz-direct {
+  fill: var(--pz-ink);
+}
+
+.pz-curve {
+  fill: none;
+  stroke-width: 2;
+  stroke-linejoin: round;
+}
+
+.pz-cross {
+  stroke: var(--pz-ink-2);
+  stroke-width: 1;
+}
+
+.pz-hit {
+  fill: transparent;
+  cursor: crosshair;
+}
+
+/* Tables */
+.pz-table {
+  border-collapse: collapse;
+  font-size: 0.9em;
+}
+
+.pz-table th,
+.pz-table td {
+  padding: 0.15rem 0.6rem;
+  border-bottom: 1px solid var(--pz-border);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.pz-table thead th {
+  position: sticky;
+  top: 0;
+  background: var(--pz-surface);
+}
+
+.pz-table tbody tr:nth-child(even) {
+  background: var(--pz-stripe);
+}
+
+.pz-table .pz-num {
+  text-align: right;
+}
+
+.pz-sort {
+  font: inherit;
+  font-weight: 600;
+  color: var(--pz-ink);
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+
+.pz-message {
+  max-width: 18rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--pz-ink-2);
+}
+
+/* One tooltip per report, placed at the pointer. */
+.pz-tooltip {
+  position: fixed;
+  z-index: 100;
+  max-width: 22rem;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--pz-border);
+  border-radius: 6px;
+  background: var(--pz-surface);
+  color: var(--pz-ink);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+  font-size: 0.85em;
+  pointer-events: none;
+}
+
+.pz-tip-row {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.pz-key {
+  display: inline-block;
+  width: 14px;
+  border-top: 2px solid;
+}
+
+@media (forced-colors: active) {
+  .pz-cell {
+    border: 1px solid CanvasText;
+  }
+}

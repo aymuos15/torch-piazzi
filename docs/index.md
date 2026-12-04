@@ -55,6 +55,7 @@ Every public function and class.
 
 getting-started
 guide/index
+benchmark-reports
 examples/index
 api/index
 related-work

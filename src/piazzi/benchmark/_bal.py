@@ -97,6 +97,8 @@ def read_bal_data(name: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.nda
     path = fetch(url, data_dir() / "bal" / url.rsplit("/", 1)[1], lambda content: content.startswith(b"BZh"))
     with bz2.open(path, "rt") as f:
         n_cameras, n_points, n_observations = map(int, f.readline().split())
+        if (n_cameras, n_points) != (cameras, points):
+            raise ValueError(f"BAL dimensions in {path.name} do not match {name}")
         observations = np.loadtxt(f, max_rows=n_observations)
         params = np.loadtxt(f)
     camera_params = params[: n_cameras * 9].reshape(n_cameras, 9)

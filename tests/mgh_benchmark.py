@@ -19,58 +19,24 @@ from __future__ import annotations
 import json
 import math
 import warnings
-from collections.abc import Callable
 from pathlib import Path
 
 import torch
 
-import piazzi
-import piazzi.benchmark
+from piazzi.benchmark import get_problem
+from piazzi.benchmark._runner import COST_SOLVED_DIGITS, MGH_BOUNDED_SOLVERS, MGH_SOLVERS, solve
 
 BASELINE = Path(__file__).with_name("mgh_baseline.json")
 PROBLEMS = [f"mgh.pb{k}" for k in range(1, 36)]
 STARTS = (0, 1, 2)
-SOLVED = 4.0  # correct digits of the cost at which Ceres counts a problem as solved
+SOLVED = COST_SOLVED_DIGITS
+SOLVERS = MGH_SOLVERS
 MARGIN = 5.0  # a run is in the default test only if it has this many digits, so that rounding on another platform
 # cannot take it below SOLVED
 MAX_DIGITS = 12.0  # the digits of a run that reaches an optimum of zero are capped here: 1e-30 and 1e-25 are the same
 
 
-def _least_squares(method: str) -> Callable[[piazzi.benchmark.BenchmarkProblem, torch.Tensor], piazzi.OptimizeResult]:
-    def run(problem, x0):
-        return piazzi.least_squares(problem.fun, x0, method=method, max_iter=1000)
-
-    return run
-
-
-def _bounded_least_squares(
-    **options,
-) -> Callable[[piazzi.benchmark.BenchmarkProblem, torch.Tensor], piazzi.OptimizeResult]:
-    def run(problem, x0):
-        return piazzi.least_squares(problem.fun, x0, bounds=problem.bounds, max_iter=1000, **options)
-
-    return run
-
-
-def _half_square(problem):
-    return lambda x: 0.5 * problem.fun(x).square().sum()
-
-
-# The solvers of the benchmark: name -> run(problem, x0) with the settings used for every problem.
-SOLVERS = {
-    "trf": _least_squares("trf"),
-    "lm": _least_squares("lm"),
-    "gn": _least_squares("gn"),
-    "dogleg": _least_squares("dogleg"),
-    "lbfgs": lambda problem, x0: piazzi.lbfgs(_half_square(problem), x0, line_search="strong_wolfe", max_iter=5000),
-    "bfgs": lambda problem, x0: piazzi.bfgs(_half_square(problem), x0, max_iter=5000),
-    "hzcg": lambda problem, x0: piazzi.hzcg(_half_square(problem), x0, max_iter=5000),
-}
-# The solvers of the bounded problems (Gay's bounds): name -> run(problem, x0), as for SOLVERS.
-BOUNDED_SOLVERS = {
-    "trf": _bounded_least_squares(method="trf"),
-    "dogleg-box": _bounded_least_squares(method="dogleg", region="box"),
-}
+BOUNDED_SOLVERS = MGH_BOUNDED_SOLVERS
 BOUNDED_PROBLEMS = [f"mgh.pb{k}:bounded" for k in (3, 4, 5, 7, 9, 11, 12, 14, 16, 18)]  # the problems Gay bounds
 DEFAULT_SOLVERS = ("trf", "lm", "lbfgs")  # the solvers whose solved runs are in the fast test
 
@@ -89,7 +55,8 @@ def run(solver: str, problem: str, start: int) -> dict:
     name, _, variant = problem.partition(":")
     bounded = variant == "bounded"
     # Only the bounded problems take the parameter: some unbounded ones are aliases, which take none.
-    pb = piazzi.benchmark.get_problem(name, dtype=torch.float64, **({"bounded": True} if bounded else {}))
+    pb = get_problem(name, dtype=torch.float64, **({"bounded": True} if bounded else {}))
+    adapter, budget = (BOUNDED_SOLVERS if bounded else SOLVERS)[solver]
     x0 = pb.starts[start].clone()
     if bounded:
         assert pb.bounds is not None  # get_problem(bounded=True) gives the bounds
@@ -98,7 +65,7 @@ def run(solver: str, problem: str, start: int) -> dict:
         # Solvers may warn about the cases they cannot solve (a singular system, an overflow): the score is the result.
         warnings.simplefilter("ignore")
         try:
-            result = (BOUNDED_SOLVERS if bounded else SOLVERS)[solver](pb, x0)
+            result = solve(pb, x0, solver, adapter, budget)
         except torch.linalg.LinAlgError as err:  # singular normal equations of lm (issue 97); any other error is a bug
             return {"lre": 0.0, "converged": False, "evals": 0, "error": type(err).__name__}
     cost = result.fun.item()
