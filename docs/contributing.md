@@ -50,8 +50,12 @@ a new `@claude` comment. Rotate your secret when the token expires; to opt out, 
 the token. Only opt in if you are comfortable entrusting your token to this repository's Actions workflows.
 
 The bot can run any command on its runner (a single-use GitHub Actions VM, CPU only): install packages, run
-scripts and tests. It cannot push to `main` (the branch needs a reviewed PR), and the commands it runs do not see
-the tokens.
+scripts and tests, search and read the web. Claude Code's safety review checks each command that no allow rule
+covers (`--permission-mode auto`). The commands run in a sandbox with the tokens removed from their environment
+(best effort), and they can reach only PyPI, download.pytorch.org, GitHub and the NIST and BAL data hosts (the
+`settings` of `claude.yml`). The token git pushes with stays readable in `.git/config` until the job ends, when the
+action revokes it, and it cannot push to `main`, which needs a reviewed PR. The bot reads everything in the thread
+it is started on: do not start it on a thread with text from outsiders that you have not read.
 
 ## Releases and versioning
 

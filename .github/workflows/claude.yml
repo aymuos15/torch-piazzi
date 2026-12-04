@@ -35,8 +35,8 @@ jobs:
       contents: write
       pull-requests: write
       issues: write
-      id-token: write
-      actions: read
+      id-token: write  # the action exchanges an OIDC token for its GitHub App token
+      actions: read  # lets Claude read the CI results of the PR
     env:
       CLAUDE_TOKEN_SECRET_NAME: ${{ format('CLAUDE_CODE_OAUTH_TOKEN_{0}', github.actor_id) }}
       # uv.lock resolves torch from PyPI (CUDA wheels, gigabytes). Install CPU torch as tests.yml does and stop `uv run`
@@ -95,10 +95,18 @@ jobs:
           claude_code_oauth_token: ${{ secrets[env.CLAUDE_TOKEN_SECRET_NAME] }}
           additional_permissions: |
             actions: read
-          # Claude may run any command: the runner is a single-use VM. What protects the repository is the trigger list,
-          # the env scrub and sandbox above, and the protect-main ruleset (PRs with code-owner review, no force-push).
+          # Commands reach only these hosts: package indexes, GitHub, and the benchmark data (NIST, BAL). Add a host
+          # here and in docs/contributing.md when a task needs it.
+          settings: |
+            {"sandbox": {"network": {"allowedDomains": [
+              "pypi.org", "files.pythonhosted.org", "download.pytorch.org",
+              "github.com", "api.github.com", "*.githubusercontent.com",
+              "www.itl.nist.gov", "grail.cs.washington.edu"
+            ]}}}
+          # Auto mode (the action's default): Claude may run any command, but one that no allow rule covers runs only
+          # if Claude Code's safety review passes it. The repository is protected by the trigger list, the env scrub
+          # and sandbox above, and the protect-main ruleset (PRs with code-owner review, no force-push).
           claude_args: |
             --model claude-sonnet-5-5
             --max-turns 60
-            --permission-mode bypassPermissions
-            --disallowedTools "WebFetch,WebSearch"
+            --permission-mode auto
