@@ -262,7 +262,11 @@
       status: "",
       sort: { key: "problem", ascending: true },
     };
-    if (!state.solvers.size) data.solvers.forEach((_, s) => state.solvers.add(s));
+    if (!state.solvers.size) {
+      data.solvers.forEach((_, s) => {
+        state.solvers.add(s);
+      });
+    }
 
     const tooltip = el("div", { class: "pz-tooltip", role: "status", hidden: true });
     const showTip = (event, lines) => {
@@ -337,7 +341,15 @@
           },
         }),
         el("svg:svg", { width: 22, height: 10, "aria-hidden": "true" }, [
-          el("svg:line", { x1: 1, x2: 21, y1: 5, y2: 5, stroke: colour(s), "stroke-width": 2, "stroke-dasharray": dash(s) }),
+          el("svg:line", {
+            x1: 1,
+            x2: 21,
+            y1: 5,
+            y2: 5,
+            stroke: colour(s),
+            "stroke-width": 2,
+            "stroke-dasharray": dash(s),
+          }),
         ]),
         el("span", { text: name }),
       ),
@@ -367,7 +379,9 @@
       note.textContent =
         `${selected.length} solvers selected; ${shown.length} cases match the filters, and ${comparable.length} of ` +
         `them were run by every selected solver: the profiles and the summary use those.` +
-        (silent.length ? ` ${silent.join(", ")} count no ${MEASURES[m].short}, so ${MEASURES[m].short} cannot rank them.` : "");
+        (silent.length
+          ? ` ${silent.join(", ")} count no ${MEASURES[m].short}, so ${MEASURES[m].short} cannot rank them.`
+          : "");
       renderMatrix(shown, selected, m);
       renderProfiles(comparable, counting, m);
       renderTables(shown, comparable, counting, selected, m);
@@ -391,7 +405,9 @@
           `). A solved run is shaded by its ${MEASURES[m].short} relative to the cheapest selected solver that solved ` +
           "the same case: the stronger the shade, the closer to the cheapest. Hover over a cell for its numbers; click a problem " +
           "to list its runs below." +
-          (idle.length ? ` Not shown, as they ran none of these problems: ${idle.map((s) => data.solvers[s]).join(", ")}.` : ""),
+          (idle.length
+            ? ` Not shown, as they ran none of these problems: ${idle.map((s) => data.solvers[s]).join(", ")}.`
+            : ""),
       });
       if (!rows.size || !selected.length) {
         matrix.replaceChildren(el(sub, { text: "Solved by which solver" }), el("p", { text: "No runs match." }));
@@ -405,7 +421,9 @@
       });
       grid.append(
         el("div", { class: "pz-corner", role: "columnheader", text: "Problem" }),
-        ...selected.map((s) => el("div", { class: "pz-col", role: "columnheader", title: data.solvers[s], text: data.solvers[s] })),
+        ...selected.map((s) =>
+          el("div", { class: "pz-col", role: "columnheader", title: data.solvers[s], text: data.solvers[s] }),
+        ),
       );
       for (const [p, rowCases] of rows) {
         const label = data.problems[p].label;
@@ -435,7 +453,7 @@
               text: { false: "!", failed: "×", unsolved: "·" }[shade.kind] || "",
             });
             if (run && shade.kind !== "none") {
-              node.addEventListener("pointermove", (e) => showTip(e, cellTip(label, start, s, run, shade, m)));
+              node.addEventListener("pointermove", (e) => showTip(e, cellTip(label, start, s, run, shade)));
               node.addEventListener("pointerleave", hideTip);
             }
             block.append(node);
@@ -463,7 +481,7 @@
       }[shade.kind];
     }
 
-    function cellTip(label, start, s, run, shade, m) {
+    function cellTip(label, start, s, run, shade) {
       const lines = [[`${label}, start ${start}`], [data.solvers[s], STATUS_LABELS[run.status] || run.status, s]];
       lines.push(["result", describe(shade)]);
       if (run.digits !== null) lines.push(["correct digits", formatNumber(run.digits, "digits")]);
@@ -491,7 +509,12 @@
         "ul",
         { class: "pz-legend" },
         items.map(([cls, glyph, text]) =>
-          el("li", {}, el("span", { class: `pz-cell ${cls}`, "aria-hidden": "true", text: glyph }), el("span", { text })),
+          el(
+            "li",
+            {},
+            el("span", { class: `pz-cell ${cls}`, "aria-hidden": "true", text: glyph }),
+            el("span", { text }),
+          ),
         ),
       );
     }
@@ -556,7 +579,7 @@
       const curves = series.map(({ s, values }) => ({ s, ...profile(values) }));
       const finite = curves.flatMap((c) => c.steps.map(([x]) => x));
       if (!finite.length) return el("p", { text: "No selected solver solved any of these cases." });
-      let lo = from ?? Math.floor(Math.log2(Math.min(...finite)));
+      const lo = from ?? Math.floor(Math.log2(Math.min(...finite)));
       let hi = Math.ceil(Math.log2(Math.max(...finite)) + 1e-12);
       if (hi <= lo) hi = lo + 1;
       const x = (v) => left + ((W - left - right) * (Math.log2(v) - lo)) / (hi - lo);
@@ -571,17 +594,35 @@
       for (let e = lo; e <= hi; e += tickStep) {
         svg.append(
           el("svg:line", { class: "pz-grid", x1: x(2 ** e), x2: x(2 ** e), y1: y(0), y2: y(1) }),
-          el("svg:text", { class: "pz-tick", x: x(2 ** e), y: y(0) + 16, "text-anchor": "middle", text: xFormat(2 ** e) }),
+          el("svg:text", {
+            class: "pz-tick",
+            x: x(2 ** e),
+            y: y(0) + 16,
+            "text-anchor": "middle",
+            text: xFormat(2 ** e),
+          }),
         );
       }
       for (const f of [0, 0.25, 0.5, 0.75, 1]) {
         svg.append(
           el("svg:line", { class: f ? "pz-grid" : "pz-axis", x1: left, x2: W - right, y1: y(f), y2: y(f) }),
-          el("svg:text", { class: "pz-tick", x: left - 6, y: y(f) + 4, "text-anchor": "end", text: formatNumber(f, "percent") }),
+          el("svg:text", {
+            class: "pz-tick",
+            x: left - 6,
+            y: y(f) + 4,
+            "text-anchor": "end",
+            text: formatNumber(f, "percent"),
+          }),
         );
       }
       svg.append(
-        el("svg:text", { class: "pz-label", x: (left + W - right) / 2, y: H - 10, "text-anchor": "middle", text: xLabel }),
+        el("svg:text", {
+          class: "pz-label",
+          x: (left + W - right) / 2,
+          y: H - 10,
+          "text-anchor": "middle",
+          text: xLabel,
+        }),
         el("svg:text", {
           class: "pz-label",
           x: 12,
@@ -612,12 +653,24 @@
         for (let i = 1; i < labels.length; i += 1) labels[i].y = Math.max(labels[i].y, labels[i - 1].y + 13);
         for (const { c, y: ly } of labels) {
           svg.append(
-            el("svg:text", { class: "pz-direct", x: W - right - 4, y: ly - 4, "text-anchor": "end", text: data.solvers[c.s] }),
+            el("svg:text", {
+              class: "pz-direct",
+              x: W - right - 4,
+              y: ly - 4,
+              "text-anchor": "end",
+              text: data.solvers[c.s],
+            }),
           );
         }
       }
       const cross = el("svg:line", { class: "pz-cross", y1: y(0), y2: y(1), visibility: "hidden" });
-      const hit = el("svg:rect", { class: "pz-hit", x: left, y: top, width: W - left - right, height: H - top - bottom });
+      const hit = el("svg:rect", {
+        class: "pz-hit",
+        x: left,
+        y: top,
+        width: W - left - right,
+        height: H - top - bottom,
+      });
       svg.append(cross, hit);
       hit.addEventListener("pointermove", (event) => {
         const box = svg.getBoundingClientRect();
@@ -670,7 +723,15 @@
         el(
           "table",
           { class: "pz-table" },
-          el("thead", {}, el("tr", {}, headers.map((h, i) => el("th", { class: i ? "pz-num" : null, text: h })))),
+          el(
+            "thead",
+            {},
+            el(
+              "tr",
+              {},
+              headers.map((h, i) => el("th", { class: i ? "pz-num" : null, text: h })),
+            ),
+          ),
           el(
             "tbody",
             {},
@@ -679,7 +740,10 @@
                 "tr",
                 {},
                 row.map((v, i) =>
-                  el("td", { class: i ? "pz-num" : null, text: i && n ? `${v} (${formatNumber(v / n, "percent")})` : v }),
+                  el("td", {
+                    class: i ? "pz-num" : null,
+                    text: i && n ? `${v} (${formatNumber(v / n, "percent")})` : v,
+                  }),
                 ),
               ),
             ),
@@ -754,7 +818,7 @@
               el("td", {
                 class: (col.num ? "pz-num" : "") + (col.key === "message" ? " pz-message" : "") || null,
                 title: col.key === "message" ? r.message : null,
-                text: col.kind ? formatNumber(r[col.key], col.kind) : r[col.key] ?? "—",
+                text: col.kind ? formatNumber(r[col.key], col.kind) : (r[col.key] ?? "—"),
               }),
             ),
           ),
@@ -767,7 +831,10 @@
           "div",
           { class: "pz-controls" },
           el("label", {}, "Status ", status),
-          el("span", { class: "pz-count", text: `${sorted.length} of ${data.runs.length} runs (click a heading to sort)` }),
+          el("span", {
+            class: "pz-count",
+            text: `${sorted.length} of ${data.runs.length} runs (click a heading to sort)`,
+          }),
         ),
         el("div", { class: "pz-scroll pz-tall" }, el("table", { class: "pz-table" }, el("thead", {}, head), body)),
       );

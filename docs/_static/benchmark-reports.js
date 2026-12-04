@@ -13,10 +13,16 @@ if (reports) {
   };
   const updateRunners = () => {
     const selected = panels.filter((panel) => panel.dataset.version === version.value);
-    setOptions(runner, selected.map((panel) => panel.dataset.runner));
+    setOptions(
+      runner,
+      selected.map((panel) => panel.dataset.runner),
+    );
     showReport();
   };
-  setOptions(version, panels.map((panel) => panel.dataset.version));
+  setOptions(
+    version,
+    panels.map((panel) => panel.dataset.version),
+  );
   version.addEventListener("change", updateRunners);
   runner.addEventListener("change", showReport);
   updateRunners();

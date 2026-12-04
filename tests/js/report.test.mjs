@@ -105,7 +105,10 @@ test("the matrix shades a solved run by its ratio to the cheapest and marks ever
   assert.equal(B.cell(second.runs.get(2), 10, "evals").kind, "unsolved");
   assert.equal(B.cell(third.runs.get(0), 12, "evals").kind, "none");
   assert.equal(B.cell(undefined, 12, "evals").kind, "none");
-  assert.equal(B.cell(run(0, 0, 0, { status: "exception", solved: false, converged: false }), 4, "evals").kind, "failed");
+  assert.equal(
+    B.cell(run(0, 0, 0, { status: "exception", solved: false, converged: false }), 4, "evals").kind,
+    "failed",
+  );
   // A solved run that counts nothing of the measure has no shade of ratio.
   assert.deepEqual(B.cell(first.runs.get(0), 30, "n_fun_grad"), { kind: "solved", bin: null, ratio: null });
 });
@@ -141,7 +144,11 @@ test("sorting is stable, numeric in strings, and puts missing values last both w
     B.sortRows(rows, "k", false).map((r) => r.k),
     ["mgh.pb10", "mgh.pb2", "mgh.pb1", null],
   );
-  const numbers = [{ v: 2, i: 0 }, { v: 1, i: 1 }, { v: 2, i: 2 }];
+  const numbers = [
+    { v: 2, i: 0 },
+    { v: 1, i: 1 },
+    { v: 2, i: 2 },
+  ];
   assert.deepEqual(
     B.sortRows(numbers, "v", true).map((r) => r.i),
     [1, 0, 2],

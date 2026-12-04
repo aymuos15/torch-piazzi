@@ -219,11 +219,21 @@ body[data-theme="dark"] .pz-report {
   box-sizing: border-box;
 }
 
-.pz-bin-0 { background: var(--pz-bin-0); }
-.pz-bin-1 { background: var(--pz-bin-1); }
-.pz-bin-2 { background: var(--pz-bin-2); }
-.pz-bin-3 { background: var(--pz-bin-3); }
-.pz-bin-4 { background: var(--pz-bin-4); }
+.pz-bin-0 {
+  background: var(--pz-bin-0);
+}
+.pz-bin-1 {
+  background: var(--pz-bin-1);
+}
+.pz-bin-2 {
+  background: var(--pz-bin-2);
+}
+.pz-bin-3 {
+  background: var(--pz-bin-3);
+}
+.pz-bin-4 {
+  background: var(--pz-bin-4);
+}
 
 .pz-bin-na {
   border: 2px solid var(--pz-bin-2);
