@@ -34,11 +34,13 @@ uv run pytest -m slow tests/test_nist_benchmark.py tests/test_mgh_benchmark.py  
 uv run pytest -m slow tests/test_solvers.py   # when a change could alter lbfgs or bfgs, its line searches or stopping rules (about a minute on 8 cores)
 uv run pytest -m slow tests/test_bal_benchmark.py   # when a change could alter a solver on a manifold, the Schur solver or ResidualBlocks (about six minutes)
 uv run --group docs sphinx-build -W --keep-going docs docs/_build/html   # when docs, docstrings or notebooks changed
+uvx --from actionlint-py==1.7.12.25 actionlint   # when a workflow changed (versions as in lint.yml)
+uvx zizmor==1.33.1 .   # when a workflow changed; GH_TOKEN=$(gh auth token) lets it check the pinned hashes online
 ```
 
 **The full notebook run is slow (many minutes) and needs the user's confirmation.** Do not start `scripts/execute_notebooks.py` on your own: when a change could alter a notebook's output (a solver's behaviour, an API a notebook uses, or a notebook edit), ask the user whether to run it, saying which notebooks are affected, and skip it if they decline. For a low-risk change (docstrings, docs, tests, a fix that cannot change what a notebook prints) say that you are skipping it and why, without asking; CI still runs every notebook with `--smoke`. Say in the PR which of these you did. A notebook you edited yourself is the exception to skipping: run at least that one (`uv run jupyter nbconvert --to notebook --execute --inplace notebooks/<name>.ipynb`) so that its committed outputs match its code.
 
-CI runs the same checks on Python 3.11 and 3.15 (the oldest and newest that PyTorch supports), a job with the lowest version of every direct dependency that `pyproject.toml` allows, a job with only the required dependencies (the tests of the optional extras must skip, not fail), the notebooks (with `--smoke`, which caps the iterations of the slow ones: CI checks that they run, the full run above is yours), and the documentation build (warnings are errors). All of it must pass before a PR is merged.
+CI runs the same checks on Python 3.11 and 3.15 (the oldest and newest that PyTorch supports), a job with the lowest version of every direct dependency that `pyproject.toml` allows, a job with only the required dependencies (the tests of the optional extras must skip, not fail), the notebooks (with `--smoke`, which caps the iterations of the slow ones: CI checks that they run, the full run above is yours), the documentation build (warnings are errors), and `actionlint` and `zizmor` on the workflows. All of it must pass before a PR is merged. Actions are pinned to a commit hash with the version as a comment (`uses: actions/checkout@<sha>  # v4`): Dependabot updates both, a week after a release.
 
 ## Code
 
@@ -101,8 +103,9 @@ Maintainers can mention `@claude` in an issue or a PR to have Claude work on it 
 
 ## Git and pull requests
 
-- One branch and one PR per change, against `main`. Do not commit to `main` directly, force-push a shared branch or rewrite published history.
+- One branch and one PR per change, against `main`, merged once CI is green and review comments are addressed (replied to and resolved). `main` takes no direct commits and no force-pushes (the `protect-main` ruleset enforces both).
+- Merge with a merge commit when the branch's commits are steps worth keeping: they land in `main` as they are, so each one should pass the checks and explain why. Squash and merge when they are noise (fixups, review rounds, work in progress), and edit the squashed message into one that explains the whole change: by default GitHub concatenates every commit message.
+- A PR branch is its author's until it is merged. Keep it current by rebasing on `main` rather than merging `main` into it, fold fixups into the commits they fix, and push with `git push --force-with-lease`. Ask before rewriting a branch that someone else has pushed to.
 - Commit messages explain why, not only what; a bug fix says what went wrong and how it showed.
 - Keep commits focused; do not mix unrelated refactoring into a fix.
-- **Stay inside the repository folder.** Do not create files or folders outside it (no sibling folders in the parent directory). When you need a second checkout, for example because another session or the user has the main checkout on a different branch, make it a git worktree in `local_sandbox/` at the repository root (`git worktree add local_sandbox/<name> <branch>`), which `.gitignore` excludes. Put other throwaway material (clones, test data, build trees) there too. Never switch branches, stash or reset in a checkout that another session may be using: use a worktree instead. Remove the worktree when its branch is merged (`git worktree remove`).
-- PRs are merged with a merge commit once CI is green and review comments are addressed (replied to and resolved).
+- **Stay inside the repository folder.** Do not create files or folders outside it (no sibling folders in the parent directory). When you need a second checkout, for example because another session or the user has the main checkout on a different branch, make it a git worktree in `local_sandbox/` at the repository root (`git worktree add local_sandbox/<name> <branch>`), which `.gitignore` excludes. Put other throwaway material (clones, test data, build trees) there too. Never switch branches, stash, reset or rebase in a checkout that another session may be using: use a worktree instead. Remove the worktree when its branch is merged (`git worktree remove`).
