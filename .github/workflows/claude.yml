@@ -96,7 +96,7 @@ jobs:
           fi
       # The action replaces checkout's credentials with its own token (it must push), so persist-credentials changes
       # nothing here.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0  # zizmor: ignore[artipacked] see the comment above
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
