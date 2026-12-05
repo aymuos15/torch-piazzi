@@ -122,8 +122,23 @@ def test_sparse_couplings_allow_partial_and_uncoupled_point_blocks():
     assert transpose.layout == torch.sparse_coo
 
 
-def test_small_point_contributions_accumulate_before_subtraction():
-    # Each correction is below the resolution of U in float32, but their sum affects the step.
+@pytest.mark.parametrize("budget", [1, 50, 300])
+def test_batches_and_row_tiles_give_the_dense_step(monkeypatch, budget):
+    # Points have degree 8 or 12 here: a budget of 1 or 50 splits a point into tiles of rows, 300 batches points.
+    monkeypatch.setattr(piazzi._linear_solvers, "_SCHUR_SCRATCH_ENTRIES", budget)
+    J, r = arrow_jacobian()
+    H = J.T @ J
+    damping = damping_of("per-variable")
+    step = solver()(model_of(H.to_sparse_coo(), J, r), damping)
+    torch.testing.assert_close(step, piazzi.dense_solver(model_of(H, J, r), damping), rtol=1e-9, atol=1e-11)
+
+
+@pytest.mark.parametrize("budget", [None, 64])
+def test_small_point_contributions_accumulate_before_subtraction(monkeypatch, budget):
+    # Each correction is below the resolution of U in float32, but their sum affects the step. With a budget of
+    # 64, the 2048 points take 32 batches, which must all be summed before the subtraction.
+    if budget is not None:
+        monkeypatch.setattr(piazzi._linear_solvers, "_SCHUR_SCRATCH_ENTRIES", budget)
     n_points = 2048
     points = torch.arange(1, n_points + 1)
     zero = torch.zeros_like(points)

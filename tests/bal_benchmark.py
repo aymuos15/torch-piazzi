@@ -2,7 +2,7 @@
 
 The problems are those of ``piazzi.benchmark`` (``bal.*``), from their one start, BAL's initial guess, in two tiers:
 ``PROBLEMS``, the subset of the slow test (a few minutes in all), and ``LARGE_PROBLEMS``, the very slow tier (up to ten
-minutes per run: :func:`piazzi.schur_solver` makes ``V^-1 W^T`` dense, which costs points times cameras).
+minutes per run: more points and cameras, and :func:`piazzi.schur_solver` forms a dense reduced camera matrix).
 
 Every solver is a method of :func:`piazzi.least_squares_system` on the problem's sparse normal equations, on its
 manifold, with the Schur complement (:func:`piazzi.schur_solver`), as in ``notebooks/bundle_adjustment.ipynb``.

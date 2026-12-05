@@ -520,11 +520,16 @@ def schur_solver(n_eliminate: int, block_size: int = 3) -> LinearSolver:
     The variables must be ordered with the ones that are kept first and the eliminated ones last, in blocks of
     ``block_size``. ``H`` is symmetric, dense or sparse (the upper-right part is read as ``W``); the eliminated part
     must be block diagonal, which is checked once for each model and raises a :class:`ValueError` otherwise. The
-    reduced matrix ``S`` is dense, ``(n - n_eliminate, n - n_eliminate)``, but the coupling stays sparse.
-    Each point's contribution to ``S`` uses only its coupled variables, so no dense point-by-camera matrix is
-    formed. ``S`` is factorised by Cholesky, and by LU when rounding makes it numerically indefinite (in
-    float32). The blocks of ``H`` that do not depend on the damping are kept with the model, so a rejected
-    trial that raises the damping does not read ``H`` again.
+    reduced matrix ``S`` is dense, ``(n - n_eliminate, n - n_eliminate)``, which limits the number of cameras,
+    but the coupling ``W`` stays sparse: each point adds its ``(degree, degree)`` contribution to ``S`` only at
+    the ``degree`` retained variables it couples, so no point-by-camera matrix is formed. The contributions are
+    computed in batches of about a million entries (a point seen by very many cameras is split into tiles of
+    rows), summed in a zero buffer and subtracted from ``U`` once, so that float32 keeps contributions below the
+    resolution of ``U``. They are summed with :meth:`torch.Tensor.index_add_`, whose order of summation varies
+    from run to run on CUDA unless :func:`torch.use_deterministic_algorithms` is on. ``S`` is factorised by
+    Cholesky, and by LU when rounding makes it numerically indefinite (in float32). The blocks of ``H`` that do
+    not depend on the damping are kept with the model, so a rejected trial that raises the damping does not read
+    ``H`` again.
 
     Args:
         n_eliminate (int): the number of trailing variables to eliminate (the points: ``3`` per point in a bundle
@@ -558,39 +563,67 @@ def schur_solver(n_eliminate: int, block_size: int = 3) -> LinearSolver:
     return _SchurSolver(n_eliminate, block_size)
 
 
-def _group_point_couplings(Wt, block_size):
-    """Pack one point-block vector per coupled retained coordinate, in point order."""
-    point_rows, retained_cols = Wt.indices()
-    n_retained = Wt.shape[1]
-    pair_key = (point_rows // block_size) * n_retained + retained_cols
-    pairs, inverse = torch.unique(pair_key, return_inverse=True)
-    cross = Wt.values().new_zeros((pairs.numel(), block_size))
-    cross[inverse, point_rows % block_size] = Wt.values()
-    points, degrees = torch.unique_consecutive(pairs // n_retained, return_counts=True)
+_SCHUR_SCRATCH_ENTRIES = 1 << 20
+"""Entries of each batch of point products in :func:`piazzi.schur_solver` (read at each call, so tests can lower it)."""
+
+
+def _point_couplings(W: torch.Tensor, block_size: int):
+    """The coupling of each point with each retained variable it touches, from a coalesced sparse ``W``.
+
+    Returns ``(cross, point, retained)``: ``cross[k]``, of shape ``(block_size,)``, is row ``retained[k]`` of ``W``
+    restricted to the block of point ``point[k]``. The pairs are sorted by point, then by retained variable. Both
+    Schur solvers read their products with ``W V^-1 W^T`` from these.
+    """
+    retained_rows, point_cols = W.indices()
+    n_r = W.shape[0]
+    pairs, inverse = torch.unique((point_cols // block_size) * n_r + retained_rows, return_inverse=True)
+    cross = W.values().new_zeros((pairs.numel(), block_size))
+    cross[inverse, point_cols % block_size] = W.values()
+    return cross, pairs // n_r, pairs % n_r
+
+
+def _group_by_degree(point: torch.Tensor):
+    """``[(points, slots)]``: the points that couple the same number of retained variables, and their pairs."""
+    points, degrees = torch.unique_consecutive(point, return_counts=True)
     offsets = degrees.cumsum(0) - degrees
     groups = []
     for degree in degrees.unique().tolist():
         keep = degrees == degree
-        slots = offsets[keep, None] + torch.arange(degree, device=Wt.device)
-        groups.append((points[keep], slots))
-    return cross, pairs % n_retained, groups
+        groups.append((points[keep], offsets[keep, None] + torch.arange(degree, device=point.device)))
+    return groups
 
 
-def _point_contributions(out, V_inv, cross_groups):
-    """Accumulate ``W V^-1 W^T`` in a zero buffer, with bounded scratch for the point products."""
-    cross, retained, groups = cross_groups
+def _small_product(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``a @ b.mT`` for ``a`` of shape ``(k, m, s)`` and ``b`` of shape ``(k, n, s)`` with a small ``s``."""
+    out = a[:, :, None, 0] * b[:, None, :, 0]
+    for i in range(1, a.shape[-1]):
+        out.add_(a[:, :, None, i] * b[:, None, :, i])
+    return out
+
+
+def _point_contributions(out: torch.Tensor, V_inv: torch.Tensor, cross: torch.Tensor, retained: torch.Tensor, groups):
+    """Accumulate ``W V^-1 W^T`` in the zero buffer ``out``, in batches of at most ``_SCHUR_SCRATCH_ENTRIES``.
+
+    Points of the same degree are batched; a point whose ``degree**2`` products exceed the budget is split into
+    tiles of rows, so the scratch stays bounded whatever the number of cameras that see a point.
+    """
     flat = out.view(-1)
-    n_retained = out.shape[0]
-    max_chunk_entries = 1 << 20
+    n_r = out.shape[0]
+    budget = _SCHUR_SCRATCH_ENTRIES
     for points, slots in groups:
         degree = slots.shape[1]
-        chunk_size = max(1, max_chunk_entries // degree**2)
-        for p, s in zip(points.split(chunk_size), slots.split(chunk_size), strict=True):
-            block = cross[s]
-            correction = (block @ V_inv[p]) @ block.mT
-            retained_indices = retained[s]
-            indices = retained_indices[:, :, None] * n_retained + retained_indices[:, None, :]
-            flat.index_add_(0, indices.reshape(-1), correction.reshape(-1))
+        n_points = max(1, budget // degree**2)
+        n_rows = degree if degree**2 <= budget else max(1, budget // degree)
+        for p, s in zip(points.split(n_points), slots.split(n_points), strict=True):
+            block, columns = cross[s], retained[s]  # (k, degree, b) and (k, degree)
+            # Products over the small b as b multiply-adds: batched matmuls with an inner size of 3 are ten times
+            # slower on MPS.
+            left = _small_product(block, V_inv[p].mT)  # (k, degree, b)
+            for start in range(0, degree, n_rows):
+                rows = slice(start, start + n_rows)
+                correction = _small_product(left[:, rows], block)  # (k, rows, degree)
+                indices = columns[:, rows, None] * n_r + columns[:, None, :]
+                flat.index_add_(0, indices.reshape(-1), correction.reshape(-1))
 
 
 class _SchurSolver:
@@ -620,11 +653,12 @@ class _SchurSolver:
             torch.stack([rows[m], cols[m] - n_r]), values[m], (n_r, self.n_eliminate), check_invariants=False
         ).coalesce()
         Wt = W.t().coalesce()
-        blocks = model._cache[key] = (U, W, Wt, V, _group_point_couplings(Wt, self.block_size))
+        cross, point, retained = _point_couplings(W, self.block_size)
+        blocks = model._cache[key] = (U, W, Wt, V, (cross, retained, _group_by_degree(point)))
         return blocks
 
     def __call__(self, model: LocalQuadraticModel, damping: torch.Tensor) -> torch.Tensor:
-        U0, W, Wt, V0, cross_groups = self._blocks(model)
+        U0, W, Wt, V0, (cross, retained, groups) = self._blocks(model)
         n_r, n_p, b = U0.shape[0], V0.shape[0], self.block_size
         g_c, g_p = model.g[:n_r], model.g[n_r:]
         U = U0 + torch.diag(damping[:n_r])
@@ -634,7 +668,7 @@ class _SchurSolver:
         V_inv = torch.linalg.inv(V)  # n_p small blocks at once
         # Subtract once: individually subtracting many small terms from U loses them in float32.
         S = torch.zeros_like(U)
-        _point_contributions(S, V_inv, cross_groups)
+        _point_contributions(S, V_inv, cross, retained, groups)
         S.neg_().add_(U)
         v_inv_g = (V_inv @ g_p.reshape(n_p, b, 1)).reshape(-1, 1)
         rhs = -g_c + torch.sparse.mm(W, v_inv_g)[:, 0]
@@ -772,13 +806,8 @@ class _IterativeSchurSolver:
         W = torch.sparse_coo_tensor(torch.stack([wr, wc]), values[m], (n_r, self.n_eliminate), check_invariants=False)
         W = W.coalesce()
         Wt = W.t().coalesce()
-        # For the diagonal of W V^-1 W^T: each (row, point block) pair holds a row of W restricted to that block.
-        wr, wc = W.indices()
-        pair_key = wr * V.shape[0] + wc // b
-        unique, inverse = torch.unique(pair_key, return_inverse=True)
-        pair_values = torch.zeros(unique.numel(), b, dtype=V.dtype, device=V.device)
-        pair_values[inverse, wc % b] = W.values()
-        pairs = (pair_values, unique % V.shape[0], unique // V.shape[0])
+        # For the diagonal of W V^-1 W^T: each (point, retained) pair holds a row of W restricted to that point.
+        pairs = _point_couplings(W, b)
         blocks = model._cache[key] = (U, W, Wt, V, pairs)
         return blocks
 
@@ -804,7 +833,7 @@ class _IterativeSchurSolver:
         return self._solve_with_options(model, damping)
 
     def _solve_with_options(self, model, damping, report_iterations=None, tolerance=None):
-        U, W, Wt, V0, (pair_values, pair_block, pair_row) = self._blocks(model)
+        U, W, Wt, V0, (pair_values, pair_block, pair_row) = self._blocks(model)  # pair_block: the point
         n_r, n_p, b = U.shape[0], V0.shape[0], self.block_size
         g_c, g_p = model.g[:n_r], model.g[n_r:]
         d_c_damp = damping[:n_r]
