@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+# The jobs only read the repository.
+permissions:
+  contents: read
+
 # A newer push to a PR cancels the run it replaces; runs on main always finish.
 concurrency:
   group: tests-${{ github.ref }}
@@ -18,10 +22,11 @@ jobs:
         # The oldest and newest Pythons that torch supports (piazzi requires torch 2.15, which needs 3.11).
         python-version: ["3.11", "3.15"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v7
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7
         with:
           python-version: ${{ matrix.python-version }}
       # CPU-only torch wheels keep the job small.
@@ -37,10 +42,11 @@ jobs:
   test-lowest:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v7
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7
         with:
           python-version: "3.11"
       # The torch floor from the CPU index first; the lowest-direct resolution then keeps it.
@@ -53,10 +59,11 @@ jobs:
   test-minimal:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v7
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7
         with:
           python-version: "3.12"
       - run: uv venv && uv pip install torch --index-url https://download.pytorch.org/whl/cpu
@@ -66,17 +73,18 @@ jobs:
   notebooks:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v7
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7
         with:
           python-version: "3.12"
       - run: uv venv && uv pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: uv pip install -e . --group notebooks
       # The bundle adjustment data, downloaded once rather than from its host on every run. piazzi.benchmark keeps it
       # in data/downloads/ of the clone (src/piazzi/benchmark/_data.py), the path cached here.
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
         with:
           path: data/downloads/bal/problem-49-7776-pre.txt.bz2
           key: data-downloads-bal-ladybug-49-7776

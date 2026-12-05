@@ -34,11 +34,13 @@ uv run pytest -m slow tests/test_nist_benchmark.py tests/test_mgh_benchmark.py  
 uv run pytest -m slow tests/test_solvers.py   # when a change could alter lbfgs or bfgs, its line searches or stopping rules (about a minute on 8 cores)
 uv run pytest -m slow tests/test_bal_benchmark.py   # when a change could alter a solver on a manifold, the Schur solver or ResidualBlocks (about six minutes)
 uv run --group docs sphinx-build -W --keep-going docs docs/_build/html   # when docs, docstrings or notebooks changed
+uvx --from actionlint-py==1.7.12.25 actionlint   # when a workflow changed (versions as in lint.yml)
+uvx zizmor==1.33.1 .   # when a workflow changed; GH_TOKEN=$(gh auth token) lets it check the pinned hashes online
 ```
 
 **The full notebook run is slow (many minutes) and needs the user's confirmation.** Do not start `scripts/execute_notebooks.py` on your own: when a change could alter a notebook's output (a solver's behaviour, an API a notebook uses, or a notebook edit), ask the user whether to run it, saying which notebooks are affected, and skip it if they decline. For a low-risk change (docstrings, docs, tests, a fix that cannot change what a notebook prints) say that you are skipping it and why, without asking; CI still runs every notebook with `--smoke`. Say in the PR which of these you did. A notebook you edited yourself is the exception to skipping: run at least that one (`uv run jupyter nbconvert --to notebook --execute --inplace notebooks/<name>.ipynb`) so that its committed outputs match its code.
 
-CI runs the same checks on Python 3.11 and 3.15 (the oldest and newest that PyTorch supports), a job with the lowest version of every direct dependency that `pyproject.toml` allows, a job with only the required dependencies (the tests of the optional extras must skip, not fail), the notebooks (with `--smoke`, which caps the iterations of the slow ones: CI checks that they run, the full run above is yours), and the documentation build (warnings are errors). All of it must pass before a PR is merged.
+CI runs the same checks on Python 3.11 and 3.15 (the oldest and newest that PyTorch supports), a job with the lowest version of every direct dependency that `pyproject.toml` allows, a job with only the required dependencies (the tests of the optional extras must skip, not fail), the notebooks (with `--smoke`, which caps the iterations of the slow ones: CI checks that they run, the full run above is yours), the documentation build (warnings are errors), and `actionlint` and `zizmor` on the workflows. All of it must pass before a PR is merged. Actions are pinned to a commit hash with the version as a comment (`uses: actions/checkout@<sha>  # v4`): Dependabot updates both, a week after a release.
 
 ## Code
 
