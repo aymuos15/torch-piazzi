@@ -237,6 +237,17 @@ def _scale_system(system: Callable, manifold: Scaled, has_aux: bool) -> Callable
     return scaled
 
 
+def _check_x_scale(x_scale: XScale | None, method: str, region: str | None) -> None:
+    """Refuse an ``x_scale`` that the method cannot use, before it becomes a scaled manifold."""
+    if x_scale is None:
+        return
+    if method == "trf":
+        raise ValueError("x_scale is not supported by method='trf'; it scales its variables itself (see damping)")
+    if method == "dogleg" and region == "box":
+        # The box is the trust region intersected with the bounds, both in x: a scaled box is not implemented (#52).
+        raise ValueError("x_scale is not supported by method='dogleg' with region='box'")
+
+
 def _dispatch(
     system: Callable, x0: torch.Tensor, *, method: str, has_aux: bool, manifold: Manifold | None, bounds, **kwargs
 ) -> OptimizeResult:
@@ -244,13 +255,11 @@ def _dispatch(
     if method in ("trf", "dogleg") and any(k in kwargs for k in ("line_search", "gll_memory", "zh_eta")):
         raise ValueError(f"line_search, gll_memory and zh_eta need method='gn': method={method!r} has no line search")
     if method == "trf":
-        if manifold is not None:
-            raise ValueError("method='trf' does not support a manifold")
-        return trf(system, x0, bounds=bounds, has_aux=has_aux, **kwargs)
-    if bounds is not None:
-        raise ValueError(f"bounds need method='trf', got method={method!r}")
+        return trf(system, x0, bounds=bounds, has_aux=has_aux, manifold=manifold, **kwargs)
     if method == "dogleg":
-        return dogleg(system, x0, has_aux=has_aux, manifold=manifold, **kwargs)
+        return dogleg(system, x0, has_aux=has_aux, manifold=manifold, bounds=bounds, **kwargs)
+    if bounds is not None:
+        raise ValueError(f"bounds need method='trf' or method='dogleg' with region='box', got method={method!r}")
     return gauss_newton(system, x0, method=method, has_aux=has_aux, manifold=manifold, **kwargs)
 
 
@@ -284,17 +293,18 @@ def least_squares_system(
 
     Keyword Args:
         method (str, optional): ``"lm"`` (Levenberg-Marquardt), ``"gn"`` (Gauss-Newton), ``"dogleg"``
-            (:func:`piazzi.dogleg`) or ``"trf"`` (:func:`piazzi.trf`, the only method that accepts ``bounds``).
+            (:func:`piazzi.dogleg`) or ``"trf"`` (:func:`piazzi.trf`).
             Default: ``"lm"``
         has_aux (bool, optional): whether ``system`` also gives an auxiliary output, returned detached in
             ``result.aux`` and ``info.aux``. Default: ``False``
-        manifold (Manifold, optional): keeps ``x`` on a manifold (see :class:`piazzi.Manifold`); not supported by
-            ``method="trf"``. Default: ``None``
+        manifold (Manifold, optional): keeps ``x`` on a manifold (see :class:`piazzi.Manifold`); cannot be combined
+            with ``bounds``. Default: ``None``
         x_scale (float or Tensor, optional): the characteristic size of each variable, as in
             :func:`piazzi.least_squares`. ``system`` stays in the variables ``x``: ``g``, ``H`` and ``J`` are
             rescaled for the solver, which makes new tensors (another copy of ``J`` or ``H``). Not supported by
-            ``method="trf"``. Default: ``None``
-        bounds (tuple, optional): ``(lb, ub)`` for ``method="trf"``, see :func:`piazzi.trf`. Default: ``None``
+            ``method="trf"`` or ``region="box"``. Default: ``None``
+        bounds (tuple, optional): ``(lb, ub)`` for ``method="trf"`` or ``method="dogleg", region="box"``.
+            See :func:`piazzi.trf` and :func:`piazzi.dogleg`. Default: ``None``
         value_fun (Callable, optional): ``value_fun(x) -> loss``, the loss alone, which the solvers use for the
             trial points that they only need to compare (a rejected trial of Levenberg-Marquardt, a line-search
             step), counted in ``n_fun``. Without it every such trial is a full evaluation of ``system``, counted in
@@ -326,8 +336,7 @@ def least_squares_system(
         gn True
         dogleg True
     """
-    if x_scale is not None and method == "trf":
-        raise ValueError("x_scale is not supported by method='trf'; it scales its variables itself (see damping)")
+    _check_x_scale(x_scale, method, kwargs.get("region"))
     scaled = scaled_manifold(manifold, x_scale)
     if x_scale is not None:
         assert isinstance(scaled, Scaled)  # scaled_manifold gives a Scaled manifold when there is an x_scale
@@ -373,7 +382,7 @@ def least_squares(
             units of ``r``. Default: ``1.0``
         method (str, optional): ``"lm"`` (Levenberg-Marquardt), ``"gn"`` (Gauss-Newton),
             ``"dogleg"`` (Powell's dog-leg trust region, :func:`piazzi.dogleg`) or ``"trf"`` (Trust
-            Region Reflective, :func:`piazzi.trf`, the only method that accepts ``bounds``).
+            Region Reflective, :func:`piazzi.trf`).
             Default: ``"lm"``
         has_aux (bool, optional): whether ``fun`` also returns an auxiliary output (any tree
             of tensors), returned detached in ``result.aux`` and ``info.aux``.
@@ -381,7 +390,7 @@ def least_squares(
         curvature (str, optional): ``"irls"`` or ``"scipy"``, as in
             :func:`piazzi.residual_model`. Default: ``"irls"``
         manifold (Manifold, optional): keeps ``x`` on a manifold (see
-            :class:`piazzi.Manifold`); not supported by ``method="trf"``. Default: ``None``
+            :class:`piazzi.Manifold`); cannot be combined with ``bounds``. Default: ``None``
         x_scale (float or Tensor, optional): the characteristic size of each variable, as in
             :func:`scipy.optimize.least_squares`: the solver works in ``y = x / x_scale``, that is, ``x`` changes by
             ``x_scale * y``. It balances what is measured in the variables' own coordinates: the identity damping
@@ -392,10 +401,10 @@ def least_squares(
             one entry per tangent coordinate of all the blocks, in order), positive and finite. ``fun`` and the
             result see ``x`` itself, but the stopping tests on the gradient and the step (``gtol``, ``step_tol``) and
             ``max_step`` are measured in the scaled coordinates. Not supported by ``method="trf"``, which scales its
-            variables by itself (see ``damping``). Default: ``None``
+            variables by itself (see ``damping``), or by ``region="box"``. Default: ``None``
         bounds (tuple, optional): ``(lb, ub)``, each a float or a tensor of the shape of ``x0``
-            (``-inf`` / ``inf`` for none), for ``method="trf"``; see :func:`piazzi.trf`. Other methods
-            raise a :class:`ValueError`. Default: ``None``
+            (``-inf`` / ``inf`` for none), for ``method="trf"`` or ``method="dogleg", region="box"``;
+            see :func:`piazzi.trf` and :func:`piazzi.dogleg`. Default: ``None``
         jac (Callable, optional): ``jac(x) -> J``, the Jacobian of ``fun`` at ``x`` of shape ``(m, n)``, in place of
             autodiff, as in :func:`scipy.optimize.least_squares` (with a ``manifold``, in tangent coordinates, see
             :func:`piazzi.residual_model`). ``fun`` is still called for the residuals. Default: ``None``
@@ -439,8 +448,7 @@ def least_squares(
         >>> res.x
         tensor([2.5026, 1.3005])
     """
-    if x_scale is not None and method == "trf":
-        raise ValueError("x_scale is not supported by method='trf'; it scales its variables itself (see damping)")
+    _check_x_scale(x_scale, method, kwargs.get("region"))
     if jacobian_mode == "products":
         chosen = kwargs.get("linear_solver")
         # "qr" and "lsmr" are named here rather than resolved: resolving "lsmr" imports an optional dependency

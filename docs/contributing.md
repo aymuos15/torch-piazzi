@@ -6,15 +6,19 @@ Development uses [uv](https://docs.astral.sh/uv/):
 uv sync --group dev --group notebooks
 uv run ruff check .
 uv run ruff format --check .
+npx --yes @biomejs/biome@2.6.10 check .   # when JavaScript or CSS changed (needs node; the files are listed in biome.json)
 uv run pyright
 uv run pytest -q
 uv run python scripts/execute_notebooks.py   # when the library or a notebook changed
 uv run pytest -m slow tests/test_nist_benchmark.py tests/test_mgh_benchmark.py   # when a change could alter solver behaviour, or a solver is added
+uv run pytest -m slow tests/test_bal_benchmark.py   # when a change could alter a solver on a manifold, the Schur solver or ResidualBlocks
 ```
 
 The slow test runs every piazzi solver on the NIST StRD benchmark and compares with a stored baseline (`tests/nist_baseline.json`, regenerated with `uv run python scripts/nist_baseline.py`). It fails on regressions only; after a confirmed improvement, regenerate the baseline so that the gain is kept. The default `pytest` run and CI skip it.
 
-The Moré-Garbow-Hillstrom benchmark works the same way (`tests/test_mgh_benchmark.py`, `tests/mgh_baseline.json`, `uv run python scripts/mgh_baseline.py`), except that its solved runs of `trf`, `lm` and `lbfgs` with a margin of digits also run in the default `pytest` run (about 10 s); the other runs are marked slow.
+The Moré-Garbow-Hillstrom benchmark works the same way (`tests/test_mgh_benchmark.py`, `tests/mgh_baseline.json`, `uv run python scripts/mgh_baseline.py`), with the bounded solvers (`trf`, `dogleg` with `region="box"`, and `lbfgs` as L-BFGS-B) also run on the ten problems with Gay's bounds, except that its solved runs of `trf`, `lm` and `lbfgs` with a margin of digits also run in the default `pytest` run (about 10 s); the other runs are marked slow.
+
+The bundle adjustment benchmark (`tests/test_bal_benchmark.py`, `tests/bal_baseline.json`, `uv run python scripts/bal_baseline.py`) runs `lm`, `gn`, `dogleg` and `trf` with the Schur solver on the `bal.*` problems, scored against the best known cost of each problem, as there is no certified optimum. It has two tiers: a subset of five problems is marked `slow` (about six minutes), and the larger problems are marked `very_slow` (about 45 minutes), which `-m slow` leaves out: run them with `uv run pytest -m very_slow tests/test_bal_benchmark.py`, and regenerate their baseline with `scripts/bal_baseline.py --large`. The runs are on the CPU in float64; to run them on a GPU in float32, pass `--bal-device mps` (or `cuda`) and `--bal-dtype float32` to pytest, and `--bal-placement device` to solve the normal equations there too. Each such configuration has its own baseline, `tests/bal_baseline.<config>.json`, made with the same options of the script (`scripts/bal_baseline.py --device mps --dtype float32`).
 
 To build this documentation:
 
@@ -26,6 +30,52 @@ uv run sphinx-build -W --keep-going docs docs/_build/html
 ## Supported versions
 
 piazzi requires Python 3.11 or later and PyTorch 2.15 or later; the optional extras need SciPy 1.11 (`piazzi[scipy]`; the `least_squares` callbacks need SciPy 1.16) and torchsparsegradutils 0.2.7 (`piazzi[sparse]`). CI tests the oldest and newest Pythons that PyTorch supports (3.11 and 3.15) with the latest dependencies, plus Python 3.11 with the lowest version of every direct dependency that `pyproject.toml` allows (`uv pip install --resolution lowest-direct`). Raise a floor in `pyproject.toml` when code needs a newer version, and the lowest-versions job then tests it.
+
+## The @claude bot
+
+Maintainers can mention `@claude` in an issue, a PR comment or a review, and Claude Code works on it in GitHub Actions (`.github/workflows/claude.yml`), following `AGENTS.md`. From an issue it pushes a `claude/...` branch and opens a draft PR; on a PR it commits to the PR's branch. Only the maintainers listed in the workflow can start it (aymuos15, tvercaut and theo-barfoot), and PRs from forks are skipped (the bot says so in a comment and the run fails, instead of ending green). On a PR that the bot itself opened (author `claude[bot]`, a `claude/...` branch of this repository) it may run the tests and linters, so that it can act on review comments; on a PR from any other bot, such as Dependabot, the action denies every command that runs code from the checkout (`restrict_untrusted_prs`, see `claude.yml`).
+
+A repository admin installs the [Claude GitHub App](https://github.com/apps/claude) once. Each maintainer who
+wants to use the bot runs `claude setup-token` signed in to their own Claude account and stores the token
+as a repository Actions secret (with an admin's help if needed):
+
+| GitHub account | Actions secret |
+|---|---|
+| `aymuos15` | `CLAUDE_CODE_OAUTH_TOKEN_54958228` |
+| `tvercaut` | `CLAUDE_CODE_OAUTH_TOKEN_1614505` |
+| `theo-barfoot` | `CLAUDE_CODE_OAUTH_TOKEN_44871137` |
+
+Claude usage counts against the requester's subscription. Without a configured token the workflow stops
+before Claude starts. Only the requester can re-run their job. To request work on an existing issue, write
+a new `@claude` comment. Rotate your secret when the token expires; to opt out, remove the secret and revoke
+the token. Only opt in if you are comfortable entrusting your token to this repository's Actions workflows.
+
+Put `haiku`, `sonnet` or `opus` right after the first mention to choose Claude Haiku 5.5, Sonnet 5.5 or Opus 5.5
+for that task, for example `@claude opus review the Schur solver change`. Without a keyword the bot uses Sonnet 5.5.
+Quoted lines (starting with `>`) and fenced code blocks are ignored, and a word that is not one of the three gives
+the default (`claude.yml`, the step "Choose the model"). A larger model uses more of your own subscription, and a
+model that your account cannot use makes the run fail within seconds, with an error and no reason: write the
+mention without a keyword to get the default. The run log shows the model that was used (`"model"` in the SDK
+options).
+
+The bot runs on a single-use GitHub Actions VM (CPU only) and may use `uv run` (tests, linters and one-off scripts),
+`uv pip` and `uv lock` (a package and the lock file), read-only `git` (with `fetch`, `ls-remote` and
+`branch`), and `gh` to open, read, edit and comment on PRs and to read issues, but not to merge, close or approve one. Its edit tool may change files in `src/`, `tests/`, `docs/`,
+`notebooks/` and `scripts/`, `README.md`, `pyproject.toml`, `uv.lock`, `conftest.py`, `data/README.md` and the git-ignored `local_sandbox/` for scratch scripts (the
+`--allowedTools` of `claude.yml`). That list is not a limit: `uv run` can run any code, including any package from
+PyPI, and Claude Code's `acceptEdits` mode, which is used because auto mode was not available in the run that we
+checked, also lets file commands such as `mkdir`, `rm` or `sed` run in the checkout. The sandbox, the protected `main`,
+the code-owner review of `.github/` and `AGENTS.md`, and the fact that the GitHub App cannot push workflow files are
+what limit it. A command that needs approval is denied, because nobody can approve it in CI. `uv sync` is not allowed:
+the job has the CPU build of torch, and a sync would replace it with the CUDA wheels. The commands run in a sandbox
+with the tokens removed from their environment (best effort), and they can reach only PyPI, download.pytorch.org,
+GitHub, the NIST and BAL data hosts and the documentation hosts below (the `settings` of `claude.yml`; Claude Code
+adds the `WebFetch` hosts to the sandbox's). `WebFetch` runs outside that sandbox: it reads the documentation of the
+project's tools (python.org, pytorch.org, scipy.org, numpy.org, pytest.org, astral.sh for uv and ruff, sphinx-doc.org,
+ceres-solver.org, with their subdomains, and pyright's, MyST's, piazzi's own and GitHub's documentation hosts). A fetch
+of any other host is denied, and `WebSearch` is disabled.
+The token git pushes with stays readable in `.git/config` until the job ends, when the action revokes it, and it
+cannot push to `main`, which needs a reviewed PR. The bot reads everything in the thread it is started on: do not start it on a thread with text from outsiders that you have not read.
 
 ## Releases and versioning
 

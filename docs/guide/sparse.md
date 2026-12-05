@@ -5,11 +5,11 @@
 | Linear solver | Notes |
 |---|---|
 | {func}`piazzi.dense_solver` | Direct `torch.linalg.solve`. This is the default for a dense `H`. |
-| {func}`piazzi.cg_solver` | Preconditioned conjugate gradients from [torchsparsegradutils](https://github.com/cai4cai/torchsparsegradutils). This is the default for a sparse `H`. It accepts your own preconditioner, for example block-Jacobi. It is an optional dependency: `pip install "piazzi[sparse]"`. |
+| {func}`piazzi.cg_solver` | Preconditioned conjugate gradients from [torchsparsegradutils](https://github.com/cai4cai/torchsparsegradutils). This is the default for a sparse `H`. Its preconditioner is Jacobi by default, `"block-jacobi"` (the inverse of each diagonal block, see below) or your own {class}`~piazzi.ModelPreconditioner`. It is an optional dependency: `pip install "piazzi[sparse]"`. |
 | {func}`piazzi.qr_solver` | QR of the Jacobian instead of the normal equations, so that `JᵀJ` is never formed and the condition number is not squared. It needs a dense `J` (a sparse one makes it raise), which {func}`piazzi.least_squares` gives it (`linear_solver="qr"`, or {func}`piazzi.LocalQuadraticModel.from_jacobian` in your own system); with a `(loss, g, H)` system it raises a `ValueError`. It is for ill-conditioned problems, not large sparse ones (see below). |
 | {func}`piazzi.lsmr_solver` | LSMR on the Jacobian, from products with `J` and `Jᵀ` only: no `JᵀJ`, no factorisation and no copy of `J`, which can be dense or sparse (COO, CSR or CSC). It needs the Jacobian, not `H` (see below), and the same optional dependency as the CG solver. Its tolerances are tight by default (`1e-10`); loosen them for a large problem. |
 | {func}`piazzi.schur_solver` | Schur complement for the arrow-shaped normal equations of a bundle adjustment: it eliminates the block-diagonal points (`schur_solver(n_eliminate=3 * n_points, block_size=3)`, cameras first) and solves an exact reduced system for the cameras. The point–camera coupling stays sparse; each point contributes only to the coordinates it couples. The reduced camera matrix remains dense. Blocks are checked and cached with the model so that a rejected trial does not read them again. |
-| {func}`piazzi.iterative_schur_solver` | The same elimination, but CG on the reduced camera system instead of a dense Cholesky: `S = U - W V⁻¹ Wᵀ` is never formed (only products with sparse `U` and `W` and the small blocks of `V⁻¹`), so memory stays that of `H` and it reaches many more cameras than `schur_solver`, at the price of an approximate step (like Ceres's `ITERATIVE_SCHUR`). It takes `tol`, `max_iter` and a Jacobi preconditioner built from the diagonal of `S`, and needs torchsparsegradutils. |
+| {func}`piazzi.iterative_schur_solver` | The same elimination, but CG on the reduced camera system instead of a dense Cholesky: `S = U - W V⁻¹ Wᵀ` is never formed (only products with sparse `U` and `W` and the small blocks of `V⁻¹`), so memory stays that of `H` and it reaches many more cameras than `schur_solver`, at the price of an approximate step (like Ceres's `ITERATIVE_SCHUR`). It takes `tol`, `max_iter` and a preconditioner: Jacobi from the diagonal of `S` by default, `"schur-jacobi"` from its diagonal blocks (see below) or a {class}`~piazzi.ModelPreconditioner`; it needs torchsparsegradutils. |
 | any `solver(model, damping) -> d` | See {data}`piazzi.LinearSolver`. |
 
 For a solver that works on the Jacobian, `system(x)` returns a {class}`~piazzi.LocalQuadraticModel` built with `from_jacobian(loss, r, J)` (the weighted residuals and Jacobian for a robust loss, with `J` dense or sparse) instead of the tuple; `H` is then only formed if a solver reads it, and for a sparse `J` it is a sparse `H` (so the default solver is CG). A system that creates new tensors at every call, such as the sparse `H` here, saves a copy of `H` by returning a `LocalQuadraticModel(loss, g, H)`, which the solver keeps without copying (a tuple is copied, since a system may reuse its buffers): do not modify those tensors afterwards.
@@ -33,7 +33,42 @@ The diagonal of `H` is the one thing that costs `n` products for an operator, so
 
 | `diag=` | `damping="marquardt"` | `damping="identity"` | CG preconditioner |
 |---|---|---|---|
-| given (a vector, or a function called once; a kernel can often accumulate the squared column norms of `J` for free) | works | works | Jacobi |
-| not given | raises a `ValueError` that says why | works: the scale of `H` that sets the initial damping and the ridge is estimated once, at the first point: the largest eigenvalue (initial damping) from 10 power-iteration products, and the mean diagonal (the ridge of Gauss-Newton) from 10 Hutchinson probes | none |
+| given (a vector, or a function called once; a kernel can often accumulate the squared column norms of `J` for free) | works | works | Jacobi, or a {class}`~piazzi.ModelPreconditioner` that reads `diag` |
+| not given | raises a `ValueError` that says why | works: the scale of `H` that sets the initial damping and the ridge is estimated once, at the first point: the largest eigenvalue (initial damping) from 10 power-iteration products, and the mean diagonal (the ridge of Gauss-Newton) from 10 Hutchinson probes | none, or a {class}`~piazzi.ModelPreconditioner` that reads only `matvec` |
 
 The estimate and the products of CG and LSMR are not counted in the result (`n_system` and `n_fun` count evaluations of your `system`, not products; a counter for them is #77).
+
+## Block preconditioning
+
+For related consecutive variables, set `preconditioner="block-jacobi"`
+on {func}`piazzi.cg_solver`, or `preconditioner="schur-jacobi"` on
+{func}`piazzi.iterative_schur_solver`. Choose `preconditioner_block_size`
+to match the layout of the variables (the retained camera variables in
+Schur). The Schur variant factors only the diagonal blocks of the reduced
+system and never forms the full reduced matrix.
+
+A block should hold every variable of a camera, so that the coupling between
+its rotation, translation and intrinsics stays inside it: a camera of
+`bal.*` in {mod}`piazzi.benchmark` has 9 tangent variables (SE(3) and three
+intrinsics), so use `preconditioner_block_size=9`. Give CG a loose `tol` too,
+as Ceres's inexact steps do: at the default `1e-6`, CG on `bal.ladybug_49`
+reaches its `max_iter=500` in almost every solve whatever the preconditioner,
+and the run with block size 9 takes 601 s, nearly seven times as long as
+with `tol=0.1`, for 3.9 correct digits of the cost instead of 3.8. With
+`tol=0.1`, Levenberg-Marquardt for 100 iterations, with the settings of the
+BAL benchmark, in float64 on the CPU:
+
+| `preconditioner` | CG products | Correct digits of the cost | Time (s) |
+|---|--:|--:|--:|
+| `None` | 21,564 | 2.1 | 271 |
+| `"jacobi"` | 16,022 | 3.8 | 207 |
+| `"schur-jacobi"`, block size 3 | 11,437 | 3.8 | 155 |
+| `"schur-jacobi"`, block size 9 | 5,789 | 3.8 | 87 |
+| direct {func}`piazzi.schur_solver` | | 3.9 | 24 |
+
+With 49 cameras, the direct solver is still the fastest: its reduced system
+is only 441 by 441. The iterative solver is meant for many more cameras.
+
+For a matrix-free system, a {class}`piazzi.ModelPreconditioner` can apply a
+custom inverse using `model.matvec` and, if requested, `model.diag()`.
+Declare the capabilities it needs and implement `prepare(model, damping)`.

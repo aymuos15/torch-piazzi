@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import torch
 
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "LinearSolver",
+    "ModelPreconditioner",
     "cg_solver",
     "dense_solver",
     "iterative_schur_solver",
@@ -39,6 +40,141 @@ __all__ = [
 #: (``model.H`` of shape ``(n, n)``, dense or sparse COO or CSR, and ``model.g`` of shape
 #: ``(n,)``), with ``damping`` and ``d`` of shape ``(n,)``.
 LinearSolver = Callable[["LocalQuadraticModel", torch.Tensor], torch.Tensor]
+
+
+@runtime_checkable
+class ModelPreconditioner(Protocol):
+    """Build a preconditioner from a model and the current diagonal damping.
+
+    Pass one as the ``preconditioner`` of :func:`piazzi.cg_solver` or :func:`piazzi.iterative_schur_solver`. The
+    solver calls :meth:`prepare` once per solve and checks every application of the action it returns: a
+    non-finite result, or one with ``v^T M^-1 v <= 0``, stops CG, and the solver returns the gradient step scaled
+    by ``diag(H) + damping`` (by ``damping`` alone for a model without a diagonal), which shrinks as the damping
+    grows.
+
+    Attributes:
+        requires (frozenset of str): Model capabilities the preconditioner reads, for example
+            ``frozenset({"matvec", "diag"})`` for a matrix-free preconditioner using products
+            and the diagonal. The reduced Schur model supports these two capabilities.
+
+    Example::
+
+        >>> class Jacobi:
+        ...     requires = frozenset({"matvec", "diag"})
+        ...
+        ...     def prepare(self, model, damping):
+        ...         inv = 1.0 / (model.diag() + damping)
+        ...         return lambda v: v * (inv if v.dim() == 1 else inv[:, None])
+        >>> H = torch.tensor([[4.0, 1.0], [1.0, 3.0]], dtype=torch.float64)
+        >>> g = torch.tensor([1.0, 2.0], dtype=torch.float64)
+        >>> model = piazzi.LocalQuadraticModel.from_operator(g.new_zeros(()), g, lambda v: H @ v, diag=H.diagonal())
+        >>> damping = torch.zeros(2, dtype=torch.float64)
+        >>> print(Jacobi().prepare(model, damping)(g))
+        tensor([0.2500, 0.6667], dtype=torch.float64)
+        >>> step = piazzi.cg_solver(preconditioner=Jacobi())(model, damping)  # doctest: +SKIP
+        >>> torch.allclose(step, -torch.linalg.solve(H, g))  # doctest: +SKIP
+        True
+    """
+
+    requires: frozenset[str]
+
+    def prepare(self, model: LocalQuadraticModel, damping: torch.Tensor) -> Callable[[torch.Tensor], torch.Tensor]:
+        """Return ``v -> M^-1 v`` for the current damped model.
+
+        Args:
+            model (LocalQuadraticModel): the undamped model (the reduced model for Schur).
+            damping (Tensor): diagonal damping of shape ``(n,)``.
+
+        Returns:
+            Callable: a symmetric positive-definite inverse action on vectors of shape
+            ``(n,)`` or ``(n, k)`` in the model's dtype and device.
+        """
+        ...
+
+
+class _InvalidPreconditioner(RuntimeError):
+    """The inverse action was non-finite or did not give positive curvature."""
+
+
+def _checked_preconditioner(action):
+    # TODO(torchsparsegradutils#128): once https://github.com/cai4cai/torchsparsegradutils/pull/128 is released, raise
+    # the `sparse` pin to that version and let `ModelPreconditioner.prepare` return its
+    # `torchsparsegradutils.utils.Preconditioner`, whose `is_positive_definite` flag states what this check tests.
+    def apply(v):
+        z = action(v)
+        if z.shape != v.shape:
+            raise ValueError(f"preconditioner returned shape {tuple(z.shape)}, expected {tuple(v.shape)}")
+        if not torch.isfinite(z).all():
+            raise _InvalidPreconditioner
+        # v^T M^-1 v > 0 for every nonzero column, tested on the columns scaled to a largest entry of 1 so that a
+        # tiny residual (late in CG, or of an objective scaled by 1e-30 in float32) cannot underflow the product.
+        tiny = torch.finfo(z.dtype).tiny
+        v_max, z_max = v.abs().amax(0), z.abs().amax(0)
+        curvature = ((v / v_max.clamp(min=tiny)) * (z / z_max.clamp(min=tiny))).sum(0)
+        if bool(((v_max > 0) & ((z_max == 0) | (curvature <= 0))).any()):
+            raise _InvalidPreconditioner
+        return z
+
+    return apply
+
+
+def _diagonal_blocks(H: torch.Tensor, size: int) -> torch.Tensor:
+    n = H.shape[0]
+    if n % size:
+        raise ValueError(f"model size {n} must be divisible by preconditioner block size {size}")
+    if not is_sparse(H):
+        index = torch.arange(n // size, device=H.device)
+        return H.reshape(n // size, size, n // size, size)[index, :, index, :]
+    rows, cols, values = entries(H)
+    keep = rows // size == cols // size
+    rows, cols = rows[keep], cols[keep]
+    blocks = H.new_zeros((n // size, size, size), layout=torch.strided)
+    return blocks.index_put_((rows // size, rows % size, cols % size), values[keep], accumulate=True)
+
+
+def _factor_blocks(blocks: torch.Tensor, damping: torch.Tensor, reference: torch.Tensor | None = None):
+    """``v -> M^-1 v`` for ``M`` the damped diagonal ``blocks``, or ``None`` if a Cholesky factorisation fails.
+
+    ``reference`` (shape ``(n,)``) is the positive scale of the terms from which the blocks were computed as a
+    difference (``diag(U) + damping`` for the blocks of a Schur complement). A block with a diagonal entry at or
+    below ``eps * reference`` is rounding noise rather than curvature, and is replaced by ``diag(reference)``, as
+    the scalar Jacobi preconditioner of the Schur solver does entry by entry.
+    """
+    # TODO(torchsparsegradutils#128): https://github.com/cai4cai/torchsparsegradutils/pull/128 adds a `Preconditioner`
+    # base class and `JacobiPreconditioner`, and lists block Jacobi as a follow-up. When it lands, return the actions
+    # here and in `_diagonal_preconditioner` as symmetric positive definite `Preconditioner`s (Jacobi needs
+    # `diag(H) + damping`, which upstream does not take), and use an upstream block Jacobi once it exists.
+    damped = blocks.clone()
+    damped.diagonal(dim1=-2, dim2=-1).add_(damping.reshape(damped.shape[:2]))
+    if reference is not None:
+        reference = reference.reshape(damped.shape[:2])
+        noise = (damped.diagonal(dim1=-2, dim2=-1) <= torch.finfo(damped.dtype).eps * reference).any(-1)
+        damped[noise] = torch.diag_embed(reference[noise])
+    factor, info = torch.linalg.cholesky_ex(damped)
+    if bool(info.any()) or not torch.isfinite(factor).all():
+        return None
+
+    def apply(v):
+        return torch.cholesky_solve(v.reshape(*factor.shape[:2], -1), factor).reshape_as(v)
+
+    return apply
+
+
+def _scaled_gradient_step(model: LocalQuadraticModel, damping: torch.Tensor) -> torch.Tensor:
+    """The gradient step ``-g / (diag(H) + damping)``, or ``-g / damping`` for a model without a diagonal.
+
+    It shrinks as the damping grows, so that Levenberg-Marquardt can still shorten it; ``-g`` when the scale is not
+    positive.
+    """
+    scale = model.diag() + damping if "diag" in model.capabilities else damping
+    return -model.g / scale if bool((scale > 0).all()) else -model.g
+
+
+def _diagonal_preconditioner(inv_diag):
+    def apply(v):
+        return v * (inv_diag if v.dim() == 1 else inv_diag[:, None])
+
+    return apply
 
 
 def dense_solver(model: LocalQuadraticModel, damping: torch.Tensor) -> torch.Tensor:
@@ -111,7 +247,9 @@ class _QRSolver:
 def cg_solver(
     tol: float = 1e-6,
     max_iter: int = 500,
-    preconditioner: str | Callable[[torch.Tensor, torch.Tensor], Callable] | None = "jacobi",
+    preconditioner: str | ModelPreconditioner | Callable[[torch.Tensor, torch.Tensor], Callable] | None = "jacobi",
+    *,
+    preconditioner_block_size: int | None = None,
 ) -> LinearSolver:
     """Make a preconditioned conjugate-gradient solver for large sparse normal equations.
 
@@ -123,18 +261,26 @@ def cg_solver(
     warning: an inexact step is fine for Gauss-Newton and Levenberg-Marquardt, whose line
     search or gain ratio checks it. If CG breaks down (a numerically singular damped
     system), the solver returns the preconditioned gradient step ``-M^{-1} g`` instead,
-    which is still a descent direction.
+    which is still a descent direction. If the action of a :class:`piazzi.ModelPreconditioner` is non-finite or
+    gives ``v^T M^{-1} v <= 0``, it returns ``-g / (diag(H) + damping)`` (``-g / damping`` for a model without a
+    diagonal), which shrinks as the damping grows.
 
     Args:
         tol (float, optional): relative residual at which CG stops; must be positive.
             Default: ``1e-6``
         max_iter (int, optional): maximum number of CG iterations per solve.
             Default: ``500``
-        preconditioner (str or Callable, optional): ``"jacobi"`` divides by
-            ``diag(H) + damping``. A callable ``preconditioner(H, damping)`` returning
-            ``v -> M^{-1} v`` supplies your own (for example block-Jacobi, inverting each
-            parameter block's diagonal block). ``None`` disables preconditioning.
+        preconditioner (str or ModelPreconditioner or Callable, optional): ``"jacobi"`` divides by
+            ``diag(H) + damping``. ``"block-jacobi"`` applies the inverse of each diagonal
+            block of the damped ``H``, falling back to scalar Jacobi on a failed factorisation.
+            A :class:`piazzi.ModelPreconditioner` can work from matrix-free model products.
+            The existing callable ``preconditioner(H, damping) -> inverse_action`` receives
+            the explicit ``H``. ``None`` disables preconditioning.
             Default: ``"jacobi"``
+
+    Keyword Args:
+        preconditioner_block_size (int, optional): size of each consecutive block of
+            variables for ``"block-jacobi"``. Must divide the model size. Default: ``None``
 
     Returns:
         LinearSolver: ``solver(model, damping) -> d``, for the ``linear_solver`` argument of
@@ -144,8 +290,19 @@ def cg_solver(
     """
     if not tol > 0:
         raise ValueError(f"tol must be positive, got {tol!r}")
-    if not (preconditioner is None or preconditioner == "jacobi" or callable(preconditioner)):
-        raise ValueError(f"preconditioner must be 'jacobi', a callable or None, got {preconditioner!r}")
+    model_preconditioner = isinstance(preconditioner, ModelPreconditioner)
+    if not (
+        preconditioner is None
+        or preconditioner in ("jacobi", "block-jacobi")
+        or model_preconditioner
+        or callable(preconditioner)
+    ):
+        raise ValueError(f"unknown CG preconditioner {preconditioner!r}")
+    block_jacobi = preconditioner == "block-jacobi"
+    if block_jacobi and (preconditioner_block_size is None or preconditioner_block_size < 1):
+        raise ValueError("'block-jacobi' requires a positive preconditioner_block_size")
+    if not block_jacobi and preconditioner_block_size is not None:
+        raise ValueError("preconditioner_block_size is only used with 'block-jacobi'")
     try:
         from torchsparsegradutils.utils import linear_cg
     except ImportError as err:
@@ -159,14 +316,22 @@ def cg_solver(
         precond: Callable | None
         if preconditioner == "jacobi":
             inv_diag = 1.0 / (model.diag() + damping).clamp(min=torch.finfo(g.dtype).tiny)
-
-            def jacobi(v):
-                return v * (inv_diag if v.dim() == 1 else inv_diag[:, None])
-
-            precond = jacobi
+            precond = _diagonal_preconditioner(inv_diag)
+        elif block_jacobi:
+            assert preconditioner_block_size is not None
+            key = f"cg-block-jacobi:{preconditioner_block_size}"
+            if key not in model._cache:
+                model._cache[key] = _diagonal_blocks(model.H, preconditioner_block_size)
+            precond = _factor_blocks(model._cache[key], damping)
+            if precond is None:
+                inv_diag = 1.0 / (model.diag() + damping).clamp(min=torch.finfo(g.dtype).tiny)
+                precond = _diagonal_preconditioner(inv_diag)
+        elif isinstance(preconditioner, ModelPreconditioner):
+            precond = _checked_preconditioner(preconditioner.prepare(model, damping))
         elif preconditioner is None:
             precond = None
         else:
+            assert callable(preconditioner)
             precond = preconditioner(model.H, damping)
 
         products = [0]  # operator products so far: the first is the initial residual, each other one an iteration
@@ -198,16 +363,23 @@ def cg_solver(
                     return step
                 return cast(torch.Tensor, result)
             except RuntimeError as err:
-                if "breakdown" not in str(err):
+                invalid_preconditioner = isinstance(err, _InvalidPreconditioner)
+                if not invalid_preconditioner and "breakdown" not in str(err):
                     raise
                 if report_iterations is not None:
                     # The backend returns no statistics when it raises: the products it made are the work done.
                     report_iterations(max(products[0] - 1, 0))
+                if invalid_preconditioner:
+                    return _scaled_gradient_step(model, damping)
                 d = -(precond(g) if precond is not None else g)
                 return d if torch.isfinite(d).all() else -g
 
-    # What the model must give: products always, its diagonal for Jacobi, H itself for a callable preconditioner.
-    needs = {"matvec", "diag"} if preconditioner == "jacobi" else {"matvec"} if preconditioner is None else {"H"}
+    if isinstance(preconditioner, ModelPreconditioner):
+        needs = {"matvec", *preconditioner.requires}
+    elif preconditioner == "jacobi":
+        needs = {"matvec", "diag"}
+    else:
+        needs = {"matvec"} if preconditioner is None else {"H"}
     cast(Any, solve).requires = frozenset(needs)
     cast(Any, solve)._solve_with_options = solve
     return solve
@@ -474,7 +646,13 @@ class _SchurSolver:
 
 
 def iterative_schur_solver(
-    n_eliminate: int, block_size: int = 3, tol: float = 1e-6, max_iter: int = 500, preconditioner: str | None = "jacobi"
+    n_eliminate: int,
+    block_size: int = 3,
+    tol: float = 1e-6,
+    max_iter: int = 500,
+    preconditioner: str | ModelPreconditioner | None = "jacobi",
+    *,
+    preconditioner_block_size: int | None = None,
 ) -> LinearSolver:
     """Make a solver that runs conjugate gradients on the reduced (Schur) system of an arrow-shaped ``H``.
 
@@ -487,7 +665,8 @@ def iterative_schur_solver(
     is the counterpart of Ceres Solver's ``ITERATIVE_SCHUR``. The step is approximate: CG stops at a relative residual
     of ``tol`` or after ``max_iter`` iterations, without a warning (the gain ratio or line search of the solver checks
     it), and if CG breaks down the solver returns the Jacobi-scaled gradient step ``-g / (diag(H) + damping)``, still
-    a descent direction. The layout of the variables, the checks of ``H`` (block diagonal eliminated part) and
+    a descent direction; so it does if the action of a :class:`piazzi.ModelPreconditioner` is non-finite or gives
+    ``v^T M^{-1} v <= 0``. The layout of the variables, the checks of ``H`` (block diagonal eliminated part) and
     the reading of the blocks, once for each model, are those of :func:`piazzi.schur_solver`.
 
     Args:
@@ -497,8 +676,18 @@ def iterative_schur_solver(
         tol (float, optional): relative residual of the reduced system at which CG stops; must be positive.
             Default: ``1e-6``
         max_iter (int, optional): maximum number of CG iterations per solve. Default: ``500``
-        preconditioner (str, optional): ``"jacobi"`` divides by the diagonal of ``S``, which is computed once per
-            solve from the blocks (never forming ``S``); ``None`` disables preconditioning. Default: ``"jacobi"``
+        preconditioner (str or ModelPreconditioner, optional): ``"jacobi"`` divides by the diagonal of ``S``.
+            ``"schur-jacobi"`` applies the inverse of each diagonal block of ``S`` and falls back to
+            scalar Jacobi if its block factorisation fails; a block with a diagonal entry within rounding of
+            ``eps * (diag(U) + damping)`` is replaced by that diagonal, as scalar Jacobi does entry by entry.
+            A :class:`piazzi.ModelPreconditioner` gets
+            a matrix-free reduced model (with the effects of eliminated-variable damping already
+            included) and the retained-variable damping separately. ``None`` disables preconditioning.
+            Default: ``"jacobi"``
+
+    Keyword Args:
+        preconditioner_block_size (int, optional): size of each consecutive block of retained variables
+            for ``"schur-jacobi"``. Must divide the number of retained variables. Default: ``None``
 
     Returns:
         LinearSolver: ``solver(model, damping) -> d``, for the ``linear_solver`` argument of
@@ -533,8 +722,16 @@ def iterative_schur_solver(
         raise ValueError(f"n_eliminate must be a positive multiple of block_size={block_size}, got {n_eliminate!r}")
     if not tol > 0:
         raise ValueError(f"tol must be positive, got {tol!r}")
-    if not (preconditioner is None or preconditioner == "jacobi"):
-        raise ValueError(f"preconditioner must be 'jacobi' or None, got {preconditioner!r}")
+    if isinstance(preconditioner, ModelPreconditioner):
+        if not preconditioner.requires <= {"matvec", "diag"}:
+            raise ValueError("a reduced Schur preconditioner can only require 'matvec' and 'diag'")
+    elif preconditioner is not None and preconditioner not in ("jacobi", "schur-jacobi"):
+        raise ValueError(f"unknown Schur preconditioner {preconditioner!r}")
+    if preconditioner == "schur-jacobi":
+        if preconditioner_block_size is None or preconditioner_block_size < 1:
+            raise ValueError("'schur-jacobi' requires a positive preconditioner_block_size")
+    elif preconditioner_block_size is not None:
+        raise ValueError("preconditioner_block_size is only used with 'schur-jacobi'")
     try:
         from torchsparsegradutils.utils import linear_cg
     except ImportError as err:
@@ -542,7 +739,9 @@ def iterative_schur_solver(
             'iterative_schur_solver needs torchsparsegradutils: pip install "piazzi[sparse]", '
             "or pass another linear_solver (for example piazzi.schur_solver)"
         ) from err
-    return _IterativeSchurSolver(n_eliminate, block_size, tol, max_iter, preconditioner, linear_cg)
+    return _IterativeSchurSolver(
+        n_eliminate, block_size, tol, max_iter, preconditioner, preconditioner_block_size, linear_cg
+    )
 
 
 class _IterativeSchurSolver:
@@ -550,9 +749,10 @@ class _IterativeSchurSolver:
 
     requires = frozenset({"H"})
 
-    def __init__(self, n_eliminate, block_size, tol, max_iter, preconditioner, linear_cg):
+    def __init__(self, n_eliminate, block_size, tol, max_iter, preconditioner, preconditioner_block_size, linear_cg):
         self.n_eliminate, self.block_size, self.tol, self.max_iter = n_eliminate, block_size, tol, max_iter
         self.preconditioner, self.linear_cg = preconditioner, linear_cg
+        self.preconditioner_block_size = preconditioner_block_size
 
     def _blocks(self, model: LocalQuadraticModel):
         """``(U, W, W^T, V, pairs)`` of ``H`` before damping, all sparse or small, kept with the model."""
@@ -581,6 +781,24 @@ class _IterativeSchurSolver:
         pairs = (pair_values, unique % V.shape[0], unique // V.shape[0])
         blocks = model._cache[key] = (U, W, Wt, V, pairs)
         return blocks
+
+    def _block_preconditioner(self, model, U, W, V_inv, damping):
+        size = self.preconditioner_block_size
+        key = f"schur-jacobi:{self.n_eliminate}:{self.block_size}:{size}"
+        if key not in model._cache:
+            blocks = _diagonal_blocks(U, size)
+            rows, cols = W.indices()
+            n_points, point_size = V_inv.shape[:2]
+            pair = (rows // size) * n_points + cols // point_size
+            unique, inverse = torch.unique(pair, return_inverse=True)
+            cross = V_inv.new_zeros((unique.numel(), size, point_size))
+            cross[inverse, rows % size, cols % point_size] = W.values()
+            model._cache[key] = blocks, cross, unique // n_points, unique % n_points
+        blocks, cross, cameras, points = model._cache[key]
+        correction = cross @ V_inv[points] @ cross.mT
+        # The blocks of S are differences: guard them against cancellation as the scalar Jacobi path does.
+        reference = (diagonal(U) + damping).clamp(min=torch.finfo(damping.dtype).tiny)
+        return _factor_blocks(blocks.index_add(0, cameras, -correction), damping, reference)
 
     def __call__(self, model: LocalQuadraticModel, damping: torch.Tensor) -> torch.Tensor:
         return self._solve_with_options(model, damping)
@@ -612,18 +830,30 @@ class _IterativeSchurSolver:
         rhs = -g_c + mm(W, v_inv(g_p))
         precond: Callable | None = None
         diag_U = diagonal(U)
-        if self.preconditioner == "jacobi":
+
+        def schur_diagonal(base):
             wvw = torch.einsum("pk,pkl,pl->p", pair_values, V_inv[pair_block], pair_values)
-            base = (diag_U + d_c_damp).clamp(min=torch.finfo(wvw.dtype).tiny)
-            diag_S = base.index_add(0, pair_row, -wvw)
+            return base.index_add(0, pair_row, -wvw)
+
+        if self.preconditioner == "schur-jacobi":
+            precond = self._block_preconditioner(model, U, W, V_inv, d_c_damp)
+        if self.preconditioner in ("jacobi", "schur-jacobi") and precond is None:
+            base = (diag_U + d_c_damp).clamp(min=torch.finfo(diag_U.dtype).tiny)
+            diag_S = schur_diagonal(base)
             # S is positive definite, but its diagonal is a difference: where rounding leaves it at (or below) the
             # noise of the terms, use the diagonal of U + damping, the scale of what was subtracted.
-            inv_diag = 1.0 / torch.where(diag_S > torch.finfo(wvw.dtype).eps * base, diag_S, base)
+            inv_diag = 1.0 / torch.where(diag_S > torch.finfo(diag_U.dtype).eps * base, diag_S, base)
+            precond = _diagonal_preconditioner(inv_diag)
+        elif isinstance(self.preconditioner, ModelPreconditioner):
+            from ._local_quadratic_model import LocalQuadraticModel
 
-            def jacobi(v):
-                return v * (inv_diag if v.dim() == 1 else inv_diag[:, None])
-
-            precond = jacobi
+            reduced = LocalQuadraticModel.from_operator(
+                model.loss,
+                -rhs,
+                lambda v: mm(U, v) - mm(W, v_inv(mm(Wt, v))),
+                diag=lambda: schur_diagonal(diag_U),
+            )
+            precond = _checked_preconditioner(self.preconditioner.prepare(reduced, d_c_damp))
 
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", "CG terminated", UserWarning)
@@ -643,7 +873,7 @@ class _IterativeSchurSolver:
                 else:
                     d_c = cast(torch.Tensor, result)
             except RuntimeError as err:
-                if "breakdown" not in str(err):
+                if not isinstance(err, _InvalidPreconditioner) and "breakdown" not in str(err):
                     raise
                 if report_iterations is not None:
                     # The backend returns no statistics when it raises: the products it made are the work done.

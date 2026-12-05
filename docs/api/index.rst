@@ -107,6 +107,7 @@ The built-in losses by name are in :data:`LOSSES`.
    lsmr_solver
    schur_solver
    iterative_schur_solver
+   ModelPreconditioner
 
 Custom solvers follow the :data:`LinearSolver` signature.
 
@@ -136,6 +137,8 @@ Requires the ``piazzi[pypose]`` extra.
    :nosignatures:
 
    least_squares
+   SE3
+   SO3
 
 :doc:`pytorch-minimize backend <torchmin>`
 ------------------------------------------

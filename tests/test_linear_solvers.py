@@ -169,6 +169,88 @@ def test_cg_solver_breakdown_falls_back_to_gradient_step():
     torch.testing.assert_close(d, -g)
 
 
+@NEEDS_CG
+@pytest.mark.parametrize("sparse", [False, True], ids=["dense", "coo"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_block_jacobi_cg_matches_the_dense_step(sparse, dtype):
+    H = spd(12).to(dtype)
+    g = torch.linspace(-1, 1, 12, dtype=dtype)
+    damping = torch.linspace(0.1, 0.4, 12, dtype=dtype)
+    tol = 1e-6 if dtype == torch.float32 else 1e-10
+    solver = piazzi.cg_solver(tol=tol, preconditioner="block-jacobi", preconditioner_block_size=3)
+    blocked = model(H.to_sparse_coo() if sparse else H, g)
+    for current_damping in (damping, 2 * damping):
+        expected = piazzi.dense_solver(model(H, g), current_damping)
+        torch.testing.assert_close(solver(blocked, current_damping), expected)
+
+
+@NEEDS_CG
+@pytest.mark.parametrize("kind", ["jacobi", "indefinite", "nonfinite"])
+def test_model_preconditioner_can_use_an_operator_and_falls_back_if_invalid(kind):
+    class Preconditioner:
+        requires = frozenset({"matvec", "diag"})
+
+        def prepare(self, model, damping):
+            assert "H" not in model.capabilities
+            inv_diag = 1.0 / (model.diag() + damping)
+
+            def apply(v):
+                if kind == "nonfinite":
+                    return torch.full_like(v, float("nan"))
+                scale = inv_diag if v.dim() == 1 else inv_diag[:, None]
+                return (v if kind == "jacobi" else -v) * scale
+
+            return apply
+
+    H, g = spd(12), torch.linspace(-1, 1, 12, dtype=D)
+    damping = torch.linspace(0.1, 0.4, 12, dtype=D)
+    operator = piazzi.LocalQuadraticModel.from_operator(g.new_zeros(()), g, lambda v: H @ v, diag=H.diagonal())
+    solver = piazzi.cg_solver(tol=1e-10, preconditioner=Preconditioner())
+    # An invalid preconditioner gives the Jacobi-scaled gradient step, which shrinks as the damping grows.
+    expected = piazzi.dense_solver(model(H, g), damping) if kind == "jacobi" else -g / (H.diagonal() + damping)
+    counted = []
+    step = operator._solve(damping, solver, report_iterations=counted.append)
+    torch.testing.assert_close(step, expected)
+    assert len(counted) == 1
+    assert (counted[0] > 0) == (kind == "jacobi")
+
+
+@NEEDS_CG
+def test_invalid_model_preconditioner_without_a_diagonal_gives_a_step_that_shrinks_with_the_damping():
+    # Levenberg-Marquardt shortens a rejected step by raising the damping: the fallback step must follow it, or LM
+    # gets the same step back after every rejection.
+    class Indefinite:
+        requires = frozenset({"matvec"})
+
+        def prepare(self, model, damping):
+            return lambda v: -v
+
+    H, g = spd(12), torch.linspace(-1, 1, 12, dtype=D)
+    operator = piazzi.LocalQuadraticModel.from_operator(g.new_zeros(()), g, lambda v: H @ v)
+    solver = piazzi.cg_solver(preconditioner=Indefinite())
+    for mu in (0.5, 50.0):
+        damping = torch.full((12,), mu, dtype=D)
+        torch.testing.assert_close(solver(operator, damping), -g / mu)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_model_preconditioner_check_is_relative_to_the_scale_of_the_vectors(dtype):
+    from piazzi._linear_solvers import _checked_preconditioner, _InvalidPreconditioner
+
+    small = 0.1 * (torch.finfo(dtype).tiny * torch.finfo(dtype).eps) ** 0.5  # its square is below every subnormal
+    # v * z underflows to zero for these vectors, but the identity is a valid preconditioner at any scale.
+    for v in (torch.full((4,), small, dtype=dtype), torch.full((4, 2), small, dtype=dtype)):
+        assert bool(((v * v).sum(0) == 0).all())
+        torch.testing.assert_close(_checked_preconditioner(lambda x: x)(v), v)
+    v = torch.tensor([1.0, -2.0, 0.5], dtype=dtype)
+    for action in (lambda x: -x, torch.zeros_like):
+        with pytest.raises(_InvalidPreconditioner):
+            _checked_preconditioner(action)(v)
+    torch.testing.assert_close(
+        _checked_preconditioner(lambda x: x)(torch.zeros(3, dtype=dtype)), torch.zeros(3, dtype=dtype)
+    )
+
+
 @pytest.mark.parametrize("solve_dtype", [torch.float32, torch.float64])
 def test_gauss_newton_solve_dtype_narrowing_and_widening(solve_dtype):
     fun, x0 = exp_problem()

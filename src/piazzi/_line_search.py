@@ -14,9 +14,11 @@ evaluation counting and graph management stay in the solver.  The common return 
 
 ``g_new_or_None`` is ``None`` only from :func:`armijo_search` when the accepted point came
 from a ``value_fun`` evaluation (the caller must call its full evaluator to get the gradient).
-``search_ok`` is ``False`` when no sufficient decrease was found. Only then is ``first_unmoved``
-meaningful: a finite first trial that left ``x`` unmoved within the resolution of the dtype
-can signal a minimiser to working precision when the search was from memory.
+``x_first`` is the first trial point (the full step), or ``None`` if its value was not finite: only
+a finite first trial tells the caller anything about the distance to the minimiser or the curvature
+along ``d``. ``search_ok`` is ``False`` when no sufficient decrease was found. Only then is
+``first_unmoved`` meaningful: a finite first trial that left ``x`` unmoved within the resolution of
+the dtype can signal a minimiser to working precision when the search was from memory.
 """
 
 from __future__ import annotations
@@ -218,7 +220,7 @@ def armijo_search(
     x_new = retract(manifold, x, t * d)
     f_new, aux_new, pending = eval_trial(x_new)
     f_new_value = first_value = f_new.item()
-    x_first = x_new
+    x_first = x_new if math.isfinite(first_value) else None
     n_bt = 0
     reference = f_val if f_ref is None else f_ref
     while not _armijo_ok(f_new_value, reference + c1 * t * gtd) and n_bt < max_backtracks:
@@ -235,7 +237,7 @@ def armijo_search(
         f_new_value = f_new.item()
         n_bt += 1
     if not _armijo_ok(f_new_value, reference + c1 * t * gtd):  # no sufficient decrease found
-        first_unmoved = used_memory and math.isfinite(first_value) and unmoved(manifold, x, x_first)
+        first_unmoved = used_memory and x_first is not None and unmoved(manifold, x, x_first)
         reject(pending)
         return x_new, f_new, aux_new, None, t, x_first, first_unmoved, False
     # Accepted.  Resolve the deferred backward pass, or flag that the caller must re-evaluate.
@@ -313,13 +315,13 @@ def wolfe_search(
     bracket_gtd: list[float] = []
     done = False
 
-    x_first = retract(manifold, x, t * d)
-    f_new, aux_new, g_new = eval_full(x_first)
+    x_new = retract(manifold, x, t * d)
+    f_new, aux_new, g_new = eval_full(x_new)
     f_new_v = f_new.item()
     g_new_v: torch.Tensor = g_new
     gtd_new = torch.dot(g_new_v, d).item()
-    first_unmoved = used_memory and math.isfinite(f_new_v) and unmoved(manifold, x, x_first)
-    x_new = x_first
+    x_first = x_new if math.isfinite(f_new_v) else None
+    first_unmoved = used_memory and x_first is not None and unmoved(manifold, x, x_first)
 
     while ls_iter < max_ls:
         # Violation of Armijo, or the function went back up (monotone bracketing).
@@ -657,13 +659,14 @@ def hager_zhang_search(
                 return True, i_b, i_b
         return False, i_a, i_b
 
-    x_first, first_unmoved = x, False
+    x_first: torch.Tensor | None = None
+    first_unmoved = False
     try:
         # ---- first trial: shrink while the value or slope is not finite ----
         c = min(t_init, t_max)
         ic = evaluate(c)
-        x_first = pts_x[ic]
-        first_unmoved = used_memory and math.isfinite(values[ic]) and unmoved(manifold, x, x_first)
+        x_first = pts_x[ic] if math.isfinite(values[ic]) else None
+        first_unmoved = used_memory and x_first is not None and unmoved(manifold, x, x_first)
         for _ in range(math.ceil(-math.log2(dtype_eps))):
             if finite(ic):
                 break

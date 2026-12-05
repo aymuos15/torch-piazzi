@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 from collections.abc import Callable
 from typing import Any
 
@@ -82,7 +83,12 @@ def minimize(
     ``max_eval`` (default ``max_iter * 5 // 4``) and its ``tolerance_grad`` and
     ``tolerance_change`` tests applied to the whole run, so it follows the same path as a
     single upstream ``step`` call. The point its line search accepts is not evaluated twice.
-    ``result.raw`` is the optimiser.
+    ``result.raw`` is the optimiser. :class:`torch.optim.Optimizer` methods have neither ``x_scale``
+    nor manifolds of their own: with ``x_scale`` alone, the optimiser works in ``y = x / x_scale``, an
+    exact change of variables; with ``manifold``, it works in the tangent coordinates of a chart at
+    ``x0``, fixed by default, or moved to the new point after every iteration with
+    ``options={"manifold_recentering": True}`` (see the manifolds guide). ``fun``, the callback and
+    ``result.x`` see ``x``; the parameters in ``result.raw`` are the optimiser's own variables.
 
     The result and every :class:`piazzi.IterationInfo` count the evaluations by kind, since
     their costs differ: ``n_fun_grad`` for value-and-gradient evaluations and ``n_fun`` for
@@ -111,13 +117,14 @@ def minimize(
             of tensors), returned detached in ``result.aux`` and ``info.aux``.
             Default: ``False``
         manifold (Manifold, optional): keeps ``x`` on a manifold such as
-            :class:`piazzi.SE3`; see :func:`piazzi.lbfgs`. Not supported with
-            :class:`torch.optim.Optimizer` methods. Default: ``None``
+            :class:`piazzi.SE3`; see :func:`piazzi.lbfgs`. A :class:`torch.optim.Optimizer` and the
+            pytorch-minimize methods work in a chart fixed at ``x0``. Default: ``None``
         x_scale (float or Tensor, optional): the characteristic size of each variable, as in
             :func:`scipy.optimize.least_squares`; see :func:`piazzi.lbfgs`.
-            Only ``method="lbfgs"``, ``"bfgs"`` and ``"hzcg"`` support it; it does not combine with ``bounds``.
-            Other methods and ``torch.optim`` optimisers raise a :class:`ValueError` (scale the variables in ``fun``
-            instead). Default: ``None``
+            Supported by every method that takes the keyword: the native ``"lbfgs"``, ``"bfgs"``
+            and ``"hzcg"``, the pytorch-minimize methods and :class:`torch.optim.Optimizer` methods
+            (the last two by an exact change of variables, or in the chart with a manifold).
+            It does not combine with ``bounds``. Default: ``None``
         bounds (tuple or Tensor, optional): as in :func:`piazzi.lbfgs`: ``(lb, ub)``, an ``(n, 2)`` tensor or a
             :class:`scipy.optimize.Bounds`, to
             minimise subject to ``lb <= x <= ub``. Only ``method="lbfgs"`` supports it (L-BFGS-B, see
@@ -153,13 +160,11 @@ def minimize(
     """
     callback = with_progress(callback, verbose)  # here, so that every method prints the same way
     if isinstance(method, type) and issubclass(method, torch.optim.Optimizer):
-        if manifold is not None:
-            raise ValueError("manifold= is not supported with torch.optim optimisers; use method='lbfgs'")
         if bounds is not None:
             raise ValueError("bounds= is not supported with torch.optim optimisers; use method='lbfgs'")
-        if x_scale is not None:
-            raise ValueError("x_scale= is not supported with torch.optim optimisers; use method='lbfgs'")
-        return torch_optimizer(fun, x0, method, has_aux=has_aux, callback=callback, **(options or {}))
+        return torch_optimizer(
+            fun, x0, method, has_aux=has_aux, callback=callback, manifold=manifold, x_scale=x_scale, **(options or {})
+        )
     if not isinstance(method, str):
         raise TypeError(
             f"method must be a name from {sorted(MINIMIZE_METHODS)} or a torch.optim.Optimizer subclass"
@@ -174,8 +179,9 @@ def minimize(
         raise ValueError(f"method must be one of {sorted(MINIMIZE_METHODS)}, got {method!r}")
     extra: dict[str, Any] = {} if manifold is None else {"manifold": manifold}  # methods need not know manifolds
     if x_scale is not None:
-        if key not in ("lbfgs", "bfgs", "hzcg"):
-            raise ValueError(f"x_scale= is only supported with method='lbfgs', 'bfgs' or 'hzcg', got {method!r}")
+        # A method supports x_scale if it takes the keyword: the native ones and those of the backends do.
+        if "x_scale" not in inspect.signature(MINIMIZE_METHODS[key]).parameters:
+            raise ValueError(f"x_scale= is not supported with method={method!r}")
         extra["x_scale"] = x_scale
     if bounds is not None:
         if key != "lbfgs":

@@ -383,3 +383,79 @@ def test_a_non_finite_cg_result_gives_the_scaled_gradient_step():
     d = step(model, damping)
     diag_h = torch.diagonal(J.T @ J) + damping
     torch.testing.assert_close(d, -(J.T @ r) / diag_h)
+
+
+@NEEDS_CG
+@pytest.mark.parametrize("kind", ["uniform", "per-variable"])
+def test_schur_jacobi_uses_the_reduced_diagonal_blocks(kind):
+    J, r = arrow_jacobian()
+    H = J.T @ J
+    damping = damping_of(kind)
+    V = H[N_R:, N_R:] + torch.diag(damping[N_R:])
+    cross = H[:N_R, N_R:]
+    reduced = H[:N_R, :N_R] + torch.diag(damping[:N_R]) - cross @ torch.linalg.solve(V, cross.T)
+    step = iterative(tol=1e-10, preconditioner="schur-jacobi", preconditioner_block_size=CAM_DOF)
+    actual_cg = step.linear_cg
+
+    def spy(matmul, rhs, **kwargs):
+        indices = range(0, N_R, CAM_DOF)
+        blocks = torch.block_diag(*(reduced[i : i + CAM_DOF, i : i + CAM_DOF] for i in indices))
+        expected = torch.linalg.solve(blocks, rhs)
+        torch.testing.assert_close(kwargs["preconditioner"](rhs), expected)
+        return actual_cg(matmul, rhs, **kwargs)
+
+    step.linear_cg = spy
+    solution = step(model_of(H.to_sparse_coo(), J, r), damping)
+    torch.testing.assert_close(solution, piazzi.dense_solver(model_of(H, J, r), damping), rtol=1e-8, atol=1e-10)
+
+
+@NEEDS_CG
+def test_schur_model_preconditioner_sees_retained_damping_separately():
+    J, r = arrow_jacobian()
+    H = J.T @ J
+    damping = damping_of("per-variable")
+    V = H[N_R:, N_R:] + torch.diag(damping[N_R:])
+    cross = H[:N_R, N_R:]
+    reduced = H[:N_R, :N_R] - cross @ torch.linalg.solve(V, cross.T)
+
+    class Preconditioner:
+        requires = frozenset({"matvec", "diag"})
+
+        def prepare(self, model, dc):
+            assert "H" not in model.capabilities
+            torch.testing.assert_close(dc, damping[:N_R])
+            torch.testing.assert_close(model.diag(), reduced.diagonal())
+            scale = 1.0 / (model.diag() + dc)
+            torch.testing.assert_close(model.matvec(scale), reduced @ scale)
+            return lambda v: torch.full_like(v, float("nan"))
+
+    solver = iterative(preconditioner=Preconditioner())
+    model = model_of(H.to_sparse_coo(), J, r)
+    counted = []
+    solution = model._solve(damping, solver, report_iterations=counted.append)
+    torch.testing.assert_close(solution, -(J.T @ r) / (H.diagonal() + damping))
+    assert counted == [0]
+
+
+@NEEDS_CG
+def test_schur_jacobi_replaces_a_block_that_is_rounding_noise():
+    # H = J^T J with J = [I, w I] is singular: its Schur complement S = I - w I (w^2 I)^-1 w I is exactly zero, and
+    # only rounding leaves a positive diagonal near eps. Factorising that block would make the preconditioner about
+    # 1/eps; the guard uses diag(U) + damping instead, as scalar Jacobi does.
+    w = 1 - 2.0**-53
+    J = torch.cat([torch.eye(2, dtype=torch.float64), w * torch.eye(2, dtype=torch.float64)], dim=1)
+    H, r = J.T @ J, torch.tensor([1.0, -1.0], dtype=torch.float64)
+    step = piazzi.iterative_schur_solver(
+        n_eliminate=2, block_size=2, preconditioner="schur-jacobi", preconditioner_block_size=2
+    )
+    actual_cg = step.linear_cg
+    applied = []
+
+    def spy(matmul, rhs, **kwargs):
+        applied.append(kwargs["preconditioner"](torch.ones(2, dtype=torch.float64)))
+        return actual_cg(matmul, rhs, **kwargs)
+
+    step.linear_cg = spy
+    step(model_of(H.to_sparse_coo(), J, r), torch.zeros(4, dtype=torch.float64))
+    assert len(applied) == 1
+    torch.testing.assert_close(applied[0], torch.ones(2, dtype=torch.float64))

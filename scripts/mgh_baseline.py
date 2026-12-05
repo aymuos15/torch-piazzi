@@ -2,10 +2,11 @@
 
 Usage: uv run python scripts/mgh_baseline.py
 
-Runs every solver of tests/mgh_benchmark.py on the 35 problems from the paper's three starts (about a minute), writes
-the baseline, and prints what changed compared with the previous one. Review the changes before committing: a run that
-is no longer solved (BROKEN) is a regression to explain in the commit message, and a confirmed improvement (FIXED, more
-digits, fewer evaluations) is to be recorded by committing the new baseline (see AGENTS.md).
+Runs every solver of tests/mgh_benchmark.py on the 35 problems from the paper's three starts, and the bounded solvers
+on Gay's ten bounded problems (about a minute), writes the baseline, and prints what changed compared with the previous
+one. Review the changes before committing: a run that is no longer solved (BROKEN) is a regression to explain in the
+commit message, and a confirmed improvement (FIXED, more digits, fewer evaluations) is to be recorded by committing the
+new baseline (see AGENTS.md).
 """
 
 from __future__ import annotations
@@ -20,12 +21,10 @@ import mgh_benchmark as bench
 
 def main() -> int:
     old = bench.read_baseline()
-    new = {
-        bench.key(solver, problem, start): bench.run(solver, problem, start)
-        for solver in bench.SOLVERS
-        for problem in bench.PROBLEMS
-        for start in bench.STARTS
-    }
+    new = {}
+    for k in bench.all_keys():
+        solver, problem, start = k.split("|")
+        new[k] = bench.run(solver, problem, int(start) - 1)
     changes = 0
     for k in sorted(new):
         before, after = old.get(k), new[k]

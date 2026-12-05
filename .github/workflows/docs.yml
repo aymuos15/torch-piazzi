@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
       # CPU-only torch wheels keep the job small.
@@ -28,7 +28,7 @@ jobs:
       - run: uv pip install -e . --group docs
       # Warnings are errors, as for the tests and notebooks. The notebooks are rendered from their stored outputs.
       - run: uv run --no-sync sphinx-build -W --keep-going docs docs/_build/html
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         if: github.event_name != 'pull_request'
         with:
           path: docs/_build/html
@@ -45,4 +45,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

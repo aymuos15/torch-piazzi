@@ -201,10 +201,14 @@ def detach_tree(aux, *, clone=False):
     return aux
 
 
-def check_x0(x0: torch.Tensor) -> tuple[torch.Tensor, torch.Size]:
+def check_x0(x0: torch.Tensor, manifold=None) -> tuple[torch.Tensor, torch.Size]:
+    """An owned flat copy of ``x0`` and its shape; on a manifold, ``x0`` moved onto it with ``manifold.project``."""
     if not isinstance(x0, torch.Tensor) or not x0.is_floating_point():
         raise TypeError("x0 must be a floating-point tensor")
-    return x0.detach().reshape(-1).clone(), x0.shape
+    x = x0.detach().reshape(-1).clone()
+    if manifold is not None:
+        x = manifold.project(x).reshape(-1)
+    return x, x0.shape
 
 
 def transfer(t: torch.Tensor, device, dtype: torch.dtype) -> torch.Tensor:

@@ -81,9 +81,11 @@ def test_inconsistent_shape():
 
 def test_bounds_need_trf_and_no_manifold():
     """SciPy: test_bounds_not_supported (method='lm')."""
-    for method in ("lm", "gn", "dogleg"):
+    for method in ("lm", "gn"):
         with pytest.raises(ValueError, match="trf"):
             piazzi.least_squares(fun_trivial, t(2.0), method=method, bounds=(-3.0, 3.0))
+    with pytest.raises(ValueError, match="region='box'"):
+        piazzi.least_squares(fun_trivial, t(2.0), method="dogleg", bounds=(-3.0, 3.0))
     with pytest.raises(ValueError, match="manifold"):
         run(fun_trivial, t(2.0), (-3.0, 3.0), manifold=piazzi.Euclidean())
     with pytest.raises(ValueError, match="tr_solver"):
@@ -194,6 +196,197 @@ def test_unbounded_rosenbrock_converges(tr_solver, damping):
     res = run(fun_rosenbrock, t(-1.2, 1.0), tr_solver=tr_solver, damping=damping)
     assert res.converged, res.message
     assert torch.allclose(res.x, torch.ones(2, dtype=torch.float64), atol=1e-6)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("tr_solver", ["exact", "subspace"])
+@pytest.mark.parametrize("first_trial", ["system", "value"])
+def test_trf_fits_a_pose_in_tangent_coordinates(dtype, tr_solver, first_trial):
+    manifold = piazzi.SE3()
+    x0 = torch.eye(4, dtype=dtype)
+    target = manifold.plus(x0.flatten(), x0.new_tensor([0.2, -0.1, 0.3, 0.1, 0.05, -0.2])).reshape_as(x0)
+    system_points, trial_points, infos = [], [], []
+
+    def residual(x):
+        assert x.shape == x0.shape and x.dtype == dtype
+        return (x - target).flatten(), x
+
+    model = piazzi.residual_model(residual, has_aux=True, manifold=manifold)
+
+    def system(x):
+        system_points.append(x.clone())
+        return model(x)
+
+    def value(x):
+        trial_points.append(x.clone())
+        return 0.5 * residual(x)[0].square().sum()
+
+    options = {"manifold": manifold, "has_aux": True}
+    result = piazzi.trf(
+        system,
+        x0,
+        tr_solver=tr_solver,
+        first_trial=first_trial,
+        value_fun=value if first_trial == "value" else None,
+        callback=infos.append,
+        **options,
+    )
+    assert result.converged, result.message
+    assert result.n_system == infos[-1].n_system == len(system_points)
+    assert result.n_fun == infos[-1].n_fun == len(trial_points)
+    assert all(info.x.shape == x0.shape for info in infos)
+    torch.testing.assert_close(result.aux, result.x)
+    tolerance = 2e-5 if dtype == torch.float32 else 1e-7
+    for method in ("trf", "dogleg", "lm"):
+        reference = piazzi.least_squares(residual, x0, method=method, **options)
+        torch.testing.assert_close(reference.x, result.x, rtol=0, atol=tolerance)
+    reference = piazzi.least_squares_system(model, x0, method="trf", **options)
+    torch.testing.assert_close(reference.x, result.x, rtol=0, atol=tolerance)
+    torch.testing.assert_close(result.x, target, rtol=0, atol=tolerance)
+
+
+@pytest.mark.parametrize("full_trial_loss", [math.inf, math.nan, 3.0])
+def test_trf_manifold_checks_the_full_loss_after_a_value_only_trial(full_trial_loss):
+    x0 = t(2.0, 5.0)
+    infos = []
+
+    def system(x):
+        loss = 0.5 * x[0].square() if torch.equal(x, x0) else x.new_tensor(full_trial_loss)
+        return loss, x[:1], x.new_ones((1, 1))
+
+    def callback(info):
+        infos.append(info)
+        return True
+
+    result = piazzi.trf(
+        system,
+        x0,
+        manifold=piazzi.Subset(2, [1]),
+        value_fun=lambda x: 0.5 * x[0].square(),
+        first_trial="value",
+        callback=callback,
+    )
+    assert not result.converged and not infos[0].accepted
+    assert result.message == "stopped by callback"
+    assert (result.n_system, result.n_fun) == (infos[0].n_system, infos[0].n_fun) == (2, 1)
+    torch.testing.assert_close(result.x, x0)
+    assert result.fun.item() == 2.0
+
+
+def test_trf_projects_x0_onto_the_manifold():
+    """An x0 slightly off SE(3) is moved onto it, as by the other solvers, before the first evaluation."""
+    manifold = piazzi.SE3()
+    x0 = torch.eye(4, dtype=torch.float64)
+    x0[:3, :3] *= 1.01
+    seen = []
+
+    def residual(x):
+        seen.append(x.clone())
+        return (x - x0).flatten()
+
+    result = piazzi.least_squares(residual, x0, method="trf", manifold=manifold)
+    eye = torch.eye(3, dtype=torch.float64)
+    torch.testing.assert_close(seen[0][:3, :3].T @ seen[0][:3, :3], eye)
+    torch.testing.assert_close(result.x[:3, :3].T @ result.x[:3, :3], eye)
+    reference = piazzi.least_squares(residual, x0, method="dogleg", manifold=manifold)
+    torch.testing.assert_close(result.x, reference.x)
+    torch.testing.assert_close(result.fun, reference.fun)
+
+
+@pytest.mark.parametrize(("ulps", "accepted"), [(4, True), (16, False)])
+def test_trf_manifold_accepts_a_full_loss_within_rounding_noise(ulps, accepted):
+    """value_fun measures a decrease; the system's loss may be higher by the rounding noise 8 eps |f|, not more."""
+    x0 = t(2.0, 5.0)
+    f0 = 0.5 * 2.0**2
+    full_trial_loss = f0 * (1 + ulps * torch.finfo(torch.float64).eps)
+    infos = []
+
+    def system(x):
+        loss = 0.5 * x[0].square() if torch.equal(x, x0) else x.new_tensor(full_trial_loss)
+        return loss, x[:1], x.new_ones((1, 1))
+
+    def callback(info):
+        infos.append(info)
+        return True
+
+    result = piazzi.trf(
+        system,
+        x0,
+        manifold=piazzi.Subset(2, [1]),
+        value_fun=lambda x: 0.5 * x[0].square(),
+        first_trial="value",
+        callback=callback,
+    )
+    assert infos[0].accepted is accepted
+    assert (result.n_system, result.n_fun) == (2, 1)
+    assert result.fun.item() == (full_trial_loss if accepted else f0)
+
+
+class _UnitStep(piazzi.Euclidean):
+    """Any nonzero step moves each entry by exactly one, so a shrunk step lands on the point just rejected."""
+
+    def plus(self, x, delta):
+        return x + torch.sign(delta.reshape(x.shape))
+
+
+def test_trf_manifold_does_not_evaluate_a_rejected_point_again():
+    x0 = t(2.0)
+    points = []
+
+    def system(x):
+        points.append(x.clone())
+        loss = 0.5 * x.square().sum() if torch.equal(x, x0) else x.new_tensor(3.0)
+        return loss, x.clone(), x.new_ones((1, 1))
+
+    result = piazzi.trf(system, x0, manifold=_UnitStep(), max_rejections=5)
+    assert result.message == "too many rejected steps in a row"
+    assert result.n_iter == 5
+    assert result.n_system == len(points) == 2  # x0 and the one trial point, x0 - 1
+    torch.testing.assert_close(points[1], t(1.0))
+    torch.testing.assert_close(result.x, x0)
+
+
+@pytest.mark.parametrize("first_trial", ["system", "value"])
+def test_trf_user_functions_and_callbacks_get_their_own_copy(first_trial):
+    """A system, value_fun or callback that writes into its argument does not change the run."""
+
+    def run(clobber):
+        def system(x):
+            out = piazzi.residual_model(fun_rosenbrock)(x)
+            if clobber:
+                x.add_(100.0)
+            return out
+
+        def value(x):
+            loss = 0.5 * fun_rosenbrock(x).square().sum()
+            if clobber:
+                x.add_(100.0)
+            return loss
+
+        def callback(info):
+            if clobber:
+                info.x.add_(100.0)
+
+        return piazzi.trf(
+            system,
+            t(2.0, 2.0),
+            value_fun=value,
+            first_trial=first_trial,
+            callback=callback,
+        )
+
+    clean, clobbered = run(False), run(True)
+    torch.testing.assert_close(clobbered.x, clean.x)
+    assert (clobbered.n_iter, clobbered.n_system, clobbered.n_fun) == (clean.n_iter, clean.n_system, clean.n_fun)
+    assert clean.converged
+
+
+def test_trf_manifold_bounds_raise_before_evaluation():
+    def system(_):
+        pytest.fail("a manifold with bounds must be rejected before evaluation")
+
+    with pytest.raises(ValueError, match="bounds with a manifold"):
+        piazzi.trf(system, t(0.0), manifold=piazzi.Euclidean(), bounds=(-1.0, 1.0))
 
 
 def test_exact_and_subspace_agree_on_a_bounded_fit():

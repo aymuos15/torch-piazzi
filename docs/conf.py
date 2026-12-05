@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import shutil
+from html import escape
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from docutils import nodes
+from sphinx.util.docutils import SphinxDirective
 
 import piazzi
 
@@ -56,6 +62,73 @@ def _copy_notebooks() -> None:
 
 _copy_notebooks()
 
+
+class BenchmarkReports(SphinxDirective):
+    """Read archived runs at build time and embed them in the themed page."""
+
+    def run(self):
+        from piazzi.benchmark._report import render_report
+
+        archive = DOCS / "benchmarks"
+        self.env.note_dependency(archive)
+        reports = []
+        for directory in sorted(path for path in archive.glob("*") if path.is_dir()):
+            self.env.note_dependency(directory)
+            for source in sorted(directory.glob("*.json")):
+                self.env.note_dependency(source)
+                reports.append((directory.name, json.loads(source.read_text(encoding="utf-8"))))
+        if not reports:
+            from piazzi.benchmark._cli import main
+
+            with TemporaryDirectory(dir=self.env.doctreedir) as temp:
+                sample = Path(temp) / "smoke.json"
+                # The CLI reports a bad run with argparse's exit; say instead which directive needed the sample.
+                try:
+                    status = main(["run", "--smoke", "--runner", "Offline smoke sample", "--out", str(sample)])
+                except SystemExit as err:
+                    status = err.code
+                if status != 0:
+                    raise self.error(
+                        f"no report in {archive} and the smoke sample run failed (status {status}): "
+                        "run `python -m piazzi.benchmark run --smoke --out smoke.json` to see why"
+                    )
+                reports.append(("Smoke sample", json.loads(sample.read_text(encoding="utf-8"))))
+
+        panels = []
+        presets = {"mgh_settings": "MGH", "bal_settings": "BAL", "nist_settings": "NIST"}
+        for version_label, report in reports:
+            # One machine can archive several presets: name each report by its runner and its preset.
+            preset = next((name for key, name in presets.items() if report["run"].get(key)), None)
+            runner = escape(report["run"]["runner"] + (f" · {preset}" if preset else ""))
+            version_label = escape(version_label)
+            panels.append(
+                f'<section data-version="{version_label}" data-runner="{runner}">'
+                f"<h2>{version_label} — {runner}</h2>{render_report(report, themed=True)}</section>"
+            )
+        html = (
+            "<div data-benchmark-reports><div data-benchmark-selectors hidden>"
+            "<label>piazzi version <select data-benchmark-version></select></label> "
+            "<label>Runner and problems <select data-benchmark-runner></select></label></div>"
+            + "\n".join(panels)
+            + "</div>"
+        )
+        return [nodes.raw("", html, format="html")]
+
+
+def _benchmark_assets(app, pagename, templatename, context, doctree):
+    """Load the report's script and stylesheet (shared with the standalone report) on the Benchmarks page only."""
+    if pagename == "benchmark-reports":
+        app.add_css_file("report.css")
+        app.add_js_file("report.js", loading_method="defer")
+        app.add_js_file("benchmark-reports.js", loading_method="defer")
+
+
+def setup(app):
+    """Register the benchmark report renderer."""
+    app.add_directive("benchmark-reports", BenchmarkReports)
+    app.connect("html-page-context", _benchmark_assets)
+
+
 # -- API reference --------------------------------------------------------------------
 autodoc_member_order = "bysource"
 # The docstrings give each argument's type, PyTorch style, so autodoc doesn't repeat the annotations.
@@ -75,6 +148,7 @@ napoleon_type_aliases = {
     "BenchmarkProblem": ":class:`piazzi.benchmark.BenchmarkProblem`",
     "OptimizeResult": ":class:`piazzi.OptimizeResult`",
     "LinearSolver": ":data:`piazzi.LinearSolver`",
+    "ModelPreconditioner": ":class:`piazzi.ModelPreconditioner`",
     "torch.dtype": ":class:`torch.dtype`",
     "torch.device": ":class:`torch.device`",
     "array_like": ":term:`numpy:array_like`",
@@ -107,7 +181,7 @@ _GITHUB_MARK = (
 
 html_theme = "furo"
 html_title = f"piazzi {release}"
-html_static_path = ["_static"]
+html_static_path = ["_static", "../src/piazzi/benchmark/_assets"]  # report.js and report.css
 html_css_files = ["tables.css"]  # alternating rows in tables, including notebook outputs
 # api.html redirects old links (the API reference moved to api/).
 html_extra_path = ["_extra"]

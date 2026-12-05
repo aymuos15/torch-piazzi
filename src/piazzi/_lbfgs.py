@@ -45,6 +45,11 @@ __all__ = ["bfgs", "lbfgs", "quasi_newton"]
 # below sqrt(eps) (~2900 ulps in float32), which admitted full steps of 0.35 at |x| ~ 1000.
 NEAR_ULPS = 16 * RESOLUTION_ULPS
 
+# The fraction of the curvature that a backtracked step's failed first trial implies below which its curvature
+# pair is taken as rounding noise and skipped. Noise-made pairs at a float32 noise floor measured 3 to 5 % of
+# the bound, sound pairs 70 % and more; 0.25 skipped sound pairs on the NIST benchmark.
+NOISY_CURVATURE = 0.1
+
 
 def feasible_step(x: torch.Tensor, d: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor) -> float:
     """The largest ``t`` with ``lb <= x + t d <= ub`` (``inf`` if ``d`` never reaches a bound)."""
@@ -190,7 +195,7 @@ def quasi_newton(
         raise ValueError(f"hager_zhang needs c1 < 1/2 and hz_epsilon >= 0, got c1={c1!r}, hz_epsilon={hz_epsilon!r}")
     check_tolerances(ftol, gtol, xtol)
     callback = with_progress(callback, verbose)
-    x, shape = check_x0(x0)
+    x, shape = check_x0(x0, manifold)
     if x_scale is not None and bounds is not None:
         raise ValueError("x_scale does not combine with bounds")
     manifold = scaled_manifold(manifold, x_scale)
@@ -343,6 +348,7 @@ def quasi_newton(
         pred, step0 = -t * gtd, t * d_max
         step0_small = step0 < step_tol or (xtol > 0 and relative_step_small(xtol, x, retract(manifold, x, t * d)))
 
+        t0 = t
         # ---- line search ----
         reference = None if tracker is None else tracker.reference
         if backtracking:
@@ -410,6 +416,10 @@ def quasi_newton(
             # L-BFGS memory gives the verdict; steepest-descent attempts, whose unscaled step and
             # prediction say nothing about the distance to the minimiser, keep the verdict of the
             # last such failure, even across a steepest-descent step that succeeded on noise.
+            # A failure from the memory whose last trial is below step_tol and whose full step barely
+            # moved x (within NEAR_ULPS) is the accepted-step rule below with the Armijo test lost to
+            # rounding: near a zero residual the loss's noise is absolute, so a trial that leaves the
+            # loss unchanged can miss a sufficient decrease smaller than an ulp of the loss (#131).
             noise = 8 * torch.finfo(f.dtype).eps * abs(f_val)
             verdict = None
             if first_unmoved:
@@ -417,10 +427,18 @@ def quasi_newton(
             else:
                 f_new_value = f_new.item()
                 if math.isfinite(f_new_value) and f_new_value <= f_val + noise:
+                    last_small = (step_tol > 0 and t * d_max < step_tol) or relative_step_small(xtol, x, x_new)
                     if step0_small:
                         verdict = "step below step_tol"
                     elif pred <= noise:
                         verdict = "predicted decrease below rounding noise"
+                    elif (
+                        used_memory
+                        and last_small
+                        and x_first is not None
+                        and within(manifold, x, x_first, NEAR_ULPS * torch.finfo(x.dtype).eps)
+                    ):
+                        verdict = "step below step_tol"
             if used_memory or stalled is None:
                 stalled, x_stalled = verdict, x
             if fails >= 2 or not used_memory:
@@ -472,7 +490,18 @@ def quasi_newton(
         # not guarantee it, nor does a strong Wolfe search that ended on Armijo alone (budget
         # spent, or step capped by max_step).
         sy = torch.dot(s_vec, y_vec).item()
-        if sy > eps * (torch.linalg.vector_norm(s_vec) * torch.linalg.vector_norm(y_vec)).item():
+        # A backtracked step's failed (finite) first trial bounds the curvature along d from below (on a quadratic,
+        # sy >= 2 (1 - c1) |g.d| t^2 / t0). A pair far below that bound has a gradient change made of rounding
+        # noise, as at a float32 noise floor, and would inflate the inverse Hessian: the next step would be
+        # thousands of ulps long, fail, and end the run unrecognised (#131).
+        noisy = (
+            backtracking
+            and not bounded
+            and x_first is not None  # a non-finite first trial bounds nothing
+            and t < t0
+            and sy < NOISY_CURVATURE * 2 * (1 - c1) * -gtd * t * t / t0
+        )
+        if not noisy and sy > eps * (torch.linalg.vector_norm(s_vec) * torch.linalg.vector_norm(y_vec)).item():
             mem.update(s_vec, y_vec)
         g = g_new
         stop = notify(it, f_start, True)
@@ -486,7 +515,8 @@ def quasi_newton(
         # the Armijo bound can round to the loss itself, so a step that changes nothing passes).
         if used_memory:
             step_small = (step_tol > 0 and s_vec.abs().max().item() < step_tol) or relative_step_small(xtol, x_prev, x)
-            if step_small and (step0_small or within(manifold, x_prev, x_first, NEAR_ULPS * torch.finfo(x.dtype).eps)):
+            near = x_first is not None and within(manifold, x_prev, x_first, NEAR_ULPS * torch.finfo(x.dtype).eps)
+            if step_small and (step0_small or near):
                 return mk_result(it + 1, True, "step below step_tol")
             if step_small or ftol > 0:
                 f_start_value, f_value = f_start.item(), f.item()
@@ -606,18 +636,25 @@ def lbfgs(
     ``converged=False``, and ``message`` ends with
     ``"at the last iterate, which is not the best accepted point"``.
 
-    **Convergence** (every line search): curvature pairs with ``s·y ≤ 0`` are skipped
-    (the strong Wolfe curvature condition rules them out when it holds). If no sufficient
-    decrease is found, the memory is reset and the iterate does not move; the run retries
-    once with steepest descent. It stops after two failures in a row, after one failure of a
-    steepest-descent step, or once a step is below ``step_tol`` (max-norm). The stop counts
-    as convergence when the last failed search from the L-BFGS memory showed a minimiser to
-    working precision: its step left ``x`` unmoved (every entry within 64 units in the last
-    place of its scale, ``|x|`` or the manifold's :meth:`~piazzi.Manifold.entry_scale`, at a
-    finite value), or the loss did not measurably go up (by more than ``8 * eps * |loss|``)
-    while that step was below ``step_tol`` or predicted a decrease below rounding noise. A
-    trial point with a non-finite value never passes the line search, and a non-finite value
-    at ``x0`` stops the run at once.
+    **Convergence** (every line search): curvature pairs with ``s·y ≤ 0`` are skipped (the strong
+    Wolfe curvature condition rules them out when it holds). With a backtracking search and no
+    bounds, so is the pair of a backtracked step whose curvature is below a tenth of what the
+    rejected first trial implies when that trial is finite (``s·y < 0.2 (1 - c1) |g·d| t^2 / t0``
+    for a step ``t`` cut back from ``t0`` along ``d``): its gradient change is rounding noise, as at
+    a float32 noise floor. If no sufficient decrease is found, the memory is reset and the iterate
+    does not move; the run retries once with steepest descent. It stops after two failures in a row,
+    after one failure of a steepest-descent step, or once a step is below ``step_tol`` (max-norm).
+    The stop counts as convergence when the last failed search from the L-BFGS memory showed a
+    minimiser to working precision: its step left ``x`` unmoved (every entry within 64 units in the
+    last place of its scale, ``|x|`` or the manifold's :meth:`~piazzi.Manifold.entry_scale`, at a
+    finite value), or the loss did not measurably go up (by more than ``8 * eps * |loss|``) at its
+    last trial while that step was below ``step_tol``, or predicted a decrease below rounding noise,
+    or its last trial was below ``step_tol`` and its full step, at a finite value, barely moved
+    ``x`` (1024 units in the last place of each entry's scale: the rule for a backtracked step under
+    ``step_tol``, met by a search whose sufficient decrease is below an ulp of the loss, as at a
+    float32 noise floor near a zero residual; message ``step below step_tol``). A trial point with a
+    non-finite value never passes the line search, and a non-finite value at ``x0`` stops the run at
+    once.
 
     Args:
         fun (Callable): ``fun(x) -> loss``, or ``(loss, aux)`` with ``has_aux=True``, where
@@ -697,9 +734,9 @@ def lbfgs(
             L-BFGS memory has a max-norm below this. A step shortened by backtracking counts
             only if the full step was below it too, or if the step made no measurable progress
             (at a minimiser the line search may accept a step that changes nothing), or if the
-            full step barely moved ``x`` (1024 units in the last place of each entry's scale),
-            as at a float32 noise floor.
-            Default: ``1e-5``
+            full step, at a finite value, barely moved ``x`` (1024 units in the last place of each
+            entry's scale), as at a float32 noise floor. A failed search from the memory counts likewise (see
+            Convergence). Default: ``1e-5``
         ftol (float, optional): stop, as converged, after an accepted step that changes the loss by
             at most ``ftol * max(|f_old|, |f_new|)`` (Ceres's ``function_tolerance``). Only a step
             from the L-BFGS memory counts, not the unscaled steepest-descent step that starts a run
@@ -816,11 +853,11 @@ def bfgs(
     6-variable X-ray registration example, where a run takes about 25 iterations). For more than a few hundred
     variables, use :func:`piazzi.lbfgs`.
 
-    The line searches, the evaluation counts, the
-    treatment of non-finite values, the curvature-pair test (pairs with ``s^T y <= 0`` are skipped), the reset to
-    steepest descent after a failed line search (which also discards the matrix), the stopping rules and the
-    messages are those of :func:`piazzi.lbfgs`, which documents them. There are no bounds. The matrix is kept on the
-    device and in the dtype of ``x0`` (in tangent coordinates with a ``manifold``, without vector transport).
+    The line searches, the evaluation counts, the treatment of non-finite values, the curvature-pair tests
+    (pairs with ``s^T y <= 0``, or made of rounding noise, are skipped), the reset to steepest descent after a
+    failed line search (which also discards the matrix), the stopping rules and the messages are those of
+    :func:`piazzi.lbfgs`, which documents them. There are no bounds. The matrix is kept on the device
+    and in the dtype of ``x0`` (in tangent coordinates with a ``manifold``, without vector transport).
 
     Args:
         fun (Callable): ``fun(x) -> loss``, or ``(loss, aux)`` with ``has_aux=True``, where

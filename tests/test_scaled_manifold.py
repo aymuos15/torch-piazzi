@@ -188,7 +188,7 @@ def test_callbacks_and_the_objective_see_x_in_its_own_units():
     [
         (lambda: piazzi.least_squares(lambda x: x, torch.ones(2), method="trf", x_scale=2.0), "trf"),
         (lambda: piazzi.lbfgs(lambda x: x.sum(), torch.ones(2), x_scale=2.0, bounds=(0.0, 3.0)), "bounds"),
-        (lambda: piazzi.minimize(lambda x: x.sum(), torch.ones(2), torch.optim.Adam, x_scale=2.0), "torch.optim"),
+        (lambda: piazzi.minimize(lambda x: x.sum(), torch.ones(2), torch.optim.Adam, x_scale=-1.0), "positive"),
         (lambda: piazzi.lbfgs(lambda x: x.sum(), torch.ones(2), x_scale=[1.0, 2.0, 3.0]), "3 entries"),
         (lambda: piazzi.lbfgs(lambda x: x.sum(), torch.ones(2), x_scale=-1.0), "positive"),
     ],
