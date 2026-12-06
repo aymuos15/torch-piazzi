@@ -72,6 +72,32 @@ def test_is_finite_and_diag_and_matvec_dense_and_sparse():
     )._is_finite()
 
 
+@pytest.mark.parametrize("layout", ["dense", "sparse"])
+def test_the_diagonal_of_h_is_computed_once_per_model(layout, monkeypatch):
+    """Levenberg-Marquardt reads diag(H) several times per iteration; for a sparse H each read is a pass over it."""
+    import piazzi._local_quadratic_model as lqm
+
+    calls, diagonal = [], lqm.diagonal
+
+    def counting_diagonal(H):
+        calls.append(H)
+        return diagonal(H)
+
+    monkeypatch.setattr(lqm, "diagonal", counting_diagonal)
+
+    def system(x):
+        loss, g, H = quadratic_system(x)
+        return piazzi.LocalQuadraticModel.from_normal(loss, g, H.to_sparse_coo() if layout == "sparse" else H)
+
+    m = system(torch.tensor([3.0, 3.0], dtype=torch.float64))
+    assert m.diag() is m.diag() and len(calls) == 1
+    calls.clear()
+    res = piazzi.gauss_newton(
+        system, torch.tensor([3.0, 3.0], dtype=torch.float64), damping="marquardt", linear_solver=piazzi.dense_solver
+    )
+    assert res.converged and 0 < len(calls) <= res.n_system
+
+
 def test_to_changes_dtype():
     m = piazzi.LocalQuadraticModel.from_normal(torch.tensor(0.0), torch.ones(2), torch.eye(2))
     m64 = m._to("cpu", torch.float64)
@@ -162,3 +188,33 @@ def test_a_tuple_system_that_reuses_its_buffers_is_safe_and_a_model_system_needs
 
     res = piazzi.gauss_newton(fresh_model, x0, method=method)
     assert torch.equal(res.x, reference.x) and res.n_system == reference.n_system
+
+
+@pytest.mark.parametrize("layout", ["dense", "sparse"])
+def test_dense_solver_leaves_the_model_unchanged(layout):
+    H = torch.tensor([[2.0, 0.5], [0.5, 1.0]], dtype=torch.float64)
+    g = torch.tensor([1.0, -1.0], dtype=torch.float64)
+    m = piazzi.LocalQuadraticModel.from_normal(torch.tensor(0.0), g, H.to_sparse_coo() if layout == "sparse" else H)
+    before = m.H.to_dense().clone() if layout == "sparse" else m.H.clone()
+    damping = torch.tensor([0.3, 0.7], dtype=torch.float64)
+    step = piazzi.dense_solver(m, damping)
+    assert torch.allclose(step, torch.linalg.solve(H + torch.diag(damping), -g))
+    after = m.H.to_dense() if layout == "sparse" else m.H
+    assert torch.equal(after, before)
+
+
+@pytest.mark.parametrize("method", ["lm", "gn", "dogleg", "trf"])
+def test_least_squares_in_float32_converges_on_a_quadratic(method):
+    """The loss of the current point is kept between iterations and the damping is added in place."""
+
+    def system(x):
+        loss, g, H = quadratic_system(x)
+        return piazzi.LocalQuadraticModel.from_normal(loss, g, H)
+
+    solver = {"lm": piazzi.gauss_newton, "gn": piazzi.gauss_newton, "dogleg": piazzi.dogleg, "trf": piazzi.trf}[method]
+    kwargs = {"method": method} if method in ("lm", "gn") else {}
+    res = solver(system, torch.tensor([3.0, 3.0]), **kwargs)
+    assert res.converged
+    expected = torch.linalg.solve(torch.tensor([[2.0, 0.5], [0.5, 1.0]]), torch.tensor([1.0, -1.0]))
+    assert torch.allclose(res.x, expected, atol=1e-4)
+    assert res.fun == pytest.approx(0.0, abs=1e-6) or res.fun < 1e-6
