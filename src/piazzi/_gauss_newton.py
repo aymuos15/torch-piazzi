@@ -742,7 +742,7 @@ def gauss_newton(
             nu *= 2.0
             rejections += 1
             if first_x is not None and math.isfinite(fn):
-                if first_unmoved is None:
+                if first_unmoved is None:  # x is unchanged since the first trial
                     first_unmoved = unmoved(manifold, x, first_x)
                 if first_unmoved:
                     if gn_checked is None:

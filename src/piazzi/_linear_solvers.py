@@ -191,8 +191,8 @@ def dense_solver(model: LocalQuadraticModel, damping: torch.Tensor) -> torch.Ten
     Returns:
         Tensor: the step ``d`` of shape ``(n,)`` that solves ``(H + diag(damping)) d = -g``.
     """
-    H = model.H.to_dense() if is_sparse(model.H) else model.H
-    M = H.clone()  # one n x n temporary, not two (torch.diag(damping), then the sum)
+    # One (n, n) temporary, not two (torch.diag(damping), then the sum); to_dense is already a fresh copy.
+    M = model.H.to_dense() if is_sparse(model.H) else model.H.clone()
     M.diagonal().add_(damping)
     return torch.linalg.solve(M, -model.g)
 
