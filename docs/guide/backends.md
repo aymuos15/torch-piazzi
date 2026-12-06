@@ -3,7 +3,7 @@
 piazzi also has thin wrappers around third-party solvers, so you can compare backends on the same problem. Each wrapper takes PyTorch functions (converting to the backend's arrays where it needs them) and returns the same {class}`~piazzi.OptimizeResult` as the native solvers. The backends are optional dependencies, and `import piazzi` does not load them.
 
 ```bash
-pip install "piazzi[scipy,torchmin]"
+pip install "piazzi[scipy,torchmin,nlopt]"
 ```
 
 ```python
@@ -16,6 +16,10 @@ import piazzi.torchmin
 
 res = piazzi.torchmin.minimize(cost, x0, "trust-exact")
 res = piazzi.minimize(cost, x0, method="torchmin-trust-exact")  # the same, by name
+
+import piazzi.nlopt
+
+res = piazzi.nlopt.minimize(cost, x0, "LN_BOBYQA", options={"maxeval": 500})
 ```
 
 ## SciPy
@@ -95,3 +99,28 @@ PyPose's Gauss-Newton and Levenberg-Marquardt are the same algorithms as {func}`
 - `result.converged` is torchmin's `success` and a finite value, plus a check of the gradient at the result (at most `options["gtol"]`, or torchmin's default for the method, or 1e-3 of the gradient at `x0`). BFGS, L-BFGS, Newton-CG and Newton-exact also report success when a step or a decrease falls below `xtol`; a stall at a large gradient is reported as not converged, and `message` says so. They stop before moving to the last trial point, so `x` can then differ from the last `info.x` the callback saw.
 
 Things to know about torchmin 0.1.0 itself: the trust-region methods compute the gradient and Hessian at every trial point, rejected ones included; Newton-CG and Newton-exact evaluate the point their line search accepts a second time; `trust-krylov` raises `RuntimeError("reducible T matrix encountered.")` when its Lanczos process breaks down, which it does on Rosenbrock; and its tolerance options differ per method (`gtol` for the quasi-Newton, conjugate-gradient and trust-region methods, `xtol` for the Newton ones). `torchmin.least_squares` is not wrapped: it has no callback, supports only a one-dimensional `x`, and evaluates the residual twice at every accepted point; use {func}`piazzi.least_squares`.
+
+## NLopt
+
+{func}`piazzi.nlopt.minimize` wraps [NLopt](https://nlopt.readthedocs.io/) through its Python bindings (`pip install "piazzi[nlopt]"`), for its derivative-free algorithms (BOBYQA, COBYLA, NEWUOA, Nelder-Mead, Sbplx, PRAXIS), its gradient-based ones (L-BFGS, MMA, CCSA, SLSQP, truncated Newton) and its global ones (DIRECT, CRS, ISRES, ESCH, MLSL, StoGO). It has the calling convention of {func}`piazzi.scipy.minimize`; `method` is the name of an NLopt algorithm (`"LN_BOBYQA"` by default), and `options` holds NLopt's settings by the names of its setters without `set_` (`maxeval`, which defaults to 1000, `xtol_rel`, `ftol_rel`, `initial_step`, ...).
+
+- Algorithms named `LD_*` and `GD_*` get the value and its autograd gradient, counted in `n_fun_grad`; `LN_*` and `GN_*` get value-only evaluations under `torch.no_grad()`, counted in `n_fun`. `fun` runs in the dtype and on the device of `x0`; NLopt works in float64 on the CPU.
+- NLopt has no iterations: an iteration here is an evaluation that lowers the best value so far. `callback(info)` is called at those, and can stop the run by returning `True`. The result is the best point evaluated.
+- A non-finite value or gradient stops the run (NLopt cannot step back from one) and returns the best finite point, unconverged. `message` gives NLopt's reason for stopping, and `converged` is described below.
+- `bounds` are NLopt's own, in the forms {func}`piazzi.lbfgs` takes; an `x0` outside the box is projected onto it. `LN_NEWUOA` would ignore them, so it refuses them (use `LN_BOBYQA`), and the global algorithms need finite bounds on every variable. Prefer `LN_BOBYQA` to `LN_NEWUOA_BOUND` too: in NLopt 2.11, `LN_NEWUOA_BOUND` loops forever inside NLopt on the NIST problem Hahn1, where nothing can interrupt it.
+- NLopt has neither `x_scale` nor manifolds of its own: as for {func}`piazzi.scipy.minimize`, `x_scale=` alone is the exact change of variables `y = x / x_scale` (`bounds` are converted by the same map), and `manifold=` a chart fixed at `x0`, which does not combine with `bounds`. In both cases `initial_step` defaults to one `x_scale` (within what the bounds allow), rather than NLopt's own `abs(y0)`, which would undo the scaling: COBYLA and BOBYQA rescale their variables by the initial step.
+
+### When is an NLopt run converged?
+
+By default, `converged` is NLopt's own claim: `True` when NLopt stops on `ftol_*` (`FTOL_REACHED`) or `xtol_*` (`XTOL_REACHED`). It costs nothing, but it is not a check that a minimiser was reached. These tolerances only say that the last step changed the value or the point very little, and a search that stalls meets them too. On the NIST problems, 103 of the 272 runs of NLopt's local algorithms that NLopt reported as converged had a wrong answer.
+
+Pass `final_poll=True` for a claim that the objective itself backs. When NLopt reports that the search has settled, the wrapper evaluates `fun` a small step either side of the final point along each variable, as a pattern search polls its mesh:
+
+- **The step** is `eps ** (1/3)` of the size of each variable: 6e-6 in float64, 5e-3 in float32. The size is `max(abs(x_i), x_scale_i)`, with `x_scale` 1 by default. With `manifold=`, the variables are the tangent coordinates of the chart fixed at `x0`, and the size is `max(abs(delta_i), 1)` in units of `x_scale`. The points stay inside the box.
+- **The test:** if a point is lower than the final value by more than its rounding noise (`8 * eps * abs(fun)`), the run did not reach a minimiser to working precision. That lower point is returned, with `converged=False` and a message that says so. Otherwise `converged=True`. A non-finite value counts as a higher one.
+- **The cost:** up to `2 n` value-only evaluations, counted in `n_fun`, once, at the end of a run that NLopt reports as settled. The poll stops at the first lower point, and a run stopped by a limit is not polled. They come on top of `maxeval`: NLopt has already stopped, so a run can end with up to `2 n` more evaluations than `maxeval`.
+- **`ROUNDOFF_LIMITED`**, which BOBYQA reports at an exact minimiser (a quadratic solved to the last bit), is polled too, and converges if the poll passes. Without the poll it is never converged.
+
+With the poll, the NIST runs reported as converged at a wrong answer fell from 103 of 272 to 47 of 217, and on the MGH problems from 183 of 804 to 104 of 713. Some solved runs lose their claim, because the poll found a slightly lower point next to where NLopt stopped. The remaining wrong claims are mostly runs that settled at another local minimum, or in a narrow valley that runs at an angle to the variables, which a poll along the variables cannot see.
+
+`SUCCESS`, the generic stop of the gradient-based algorithms, is never converged, polled or not. On the NIST problems it also came on plateaus where the model saturates (DanWood, BoxBOD) and in ill-conditioned valleys (Lanczos), where the poll sees no lower point: 32 of its 70 runs would have passed the poll at a wrong answer. The benchmark runs NLopt with `final_poll=True` (see {doc}`benchmark`).
