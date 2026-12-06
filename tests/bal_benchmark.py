@@ -99,6 +99,12 @@ DEFAULT = Config()
 # by Config.name: a failure is an xfail, not a regression, as PLATFORM_SENSITIVE in mgh_benchmark.py. Found by
 # repeating the run: do not loosen the slack for every run instead.
 PLATFORM_SENSITIVE = {
+    # The default configuration (CPU, float64). Two runs whose final cost is the best known cost of their problem
+    # (BEST_KNOWN_COSTS): both stop at max_iter, unconverged, so their digits only measure how exactly a 100-iteration
+    # path is reproduced. trf on Venice 52 (12 digits in the baseline): from x0 scaled by 1 +- 1e-13, the same code
+    # ends at 3.9 and 2.7 digits on an M2 Pro, its costs parting by 1e-9 relative from the eighth iteration. dogleg on
+    # Ladybug 138 (11.3 digits): 4.9 digits on an M2 Pro with unchanged code.
+    "": {"trf|bal.venice_52|1", "dogleg|bal.ladybug_138|1"},
     # lm on Ladybug 73: 23 to 49 evaluations over twelve runs of the same code, with converged=True or False (5.1 to
     # 7.0 digits). lm on Trafalgar 50: 13 to 19 evaluations over twelve runs (baseline 13), and 22 in one run of the
     # benchmark, above its limit of 21.
