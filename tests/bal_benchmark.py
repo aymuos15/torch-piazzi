@@ -108,7 +108,10 @@ PLATFORM_SENSITIVE = {
     # lm on Ladybug 73: 23 to 49 evaluations over twelve runs of the same code, with converged=True or False (5.1 to
     # 7.0 digits). lm on Trafalgar 50: 13 to 19 evaluations over twelve runs (baseline 13), and 22 in one run of the
     # benchmark, above its limit of 21.
-    "mps-float32": {"lm|bal.ladybug_73|1", "lm|bal.trafalgar_50|1"},
+    # dogleg on Trafalgar 50: 19 to 46 evaluations over three runs of the same code (baseline 24, limit 30).
+    "mps-float32": {"lm|bal.ladybug_73|1", "lm|bal.trafalgar_50|1", "dogleg|bal.trafalgar_50|1"},
+    # lm on Dubrovnik 16: 12 to 17 evaluations over three runs of the same code (baseline 12, limit 15).
+    "mps-float32-device-solve": {"lm|bal.dubrovnik_16|1"},
 }
 
 
