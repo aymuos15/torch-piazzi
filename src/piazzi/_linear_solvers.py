@@ -681,7 +681,7 @@ def _cluster_cameras(
     A cluster grows from the unassigned camera of the largest weighted degree, then adds the unassigned neighbour
     with the largest total weight to the cluster, ties going to the lowest index: deterministic.
     """
-    ends = torch.bincount(i, minlength=n_cameras).cumsum(0).tolist()  # (i, j) are sorted
+    ends = torch.searchsorted(i, torch.arange(1, n_cameras + 1, device=i.device)).tolist()  # (i, j) are sorted
     js, ws = j.tolist(), w.tolist()
     neighbours = [list(zip(ws[a:b], js[a:b], strict=True)) for a, b in zip([0, *ends[:-1]], ends, strict=True)]
     degree = [sum(wk for wk, _ in nbrs) for nbrs in neighbours]
@@ -1004,14 +1004,19 @@ class _IterativeSchurSolver:
         def local(v):  # the position of the retained variable v in the block of its cluster
             return cam_rank[v // size] * size + v % size
 
-        order = torch.argsort(cam_cluster[retained // size], stable=True)  # keeps the order of the points
-        pair_split = torch.bincount(cam_cluster[retained // size], minlength=n_clusters).tolist()
+        # torch.bincount is slow on MPS (0.5 s for 1.8 million entries): the sizes come from the sorted ids instead.
+        bounds = torch.arange(n_clusters + 1, device=device)
+
+        def sort_by_cluster(camera):  # the order that groups entries by the cluster of their camera, and the sizes
+            ids, order = torch.sort(cam_cluster[camera], stable=True)  # stable: keeps the order of the points
+            return order, torch.diff(torch.searchsorted(ids, bounds)).tolist()
+
+        order, pair_split = sort_by_cluster(retained // size)
         pair_cross, pair_point, pair_local = cross[order], point[order], local(retained)[order]
         rows, cols = U.indices()
         same = cam_cluster[rows // size] == cam_cluster[cols // size]
         rows, cols, values = rows[same], cols[same], U.values()[same]
-        u_order = torch.argsort(cam_cluster[rows // size], stable=True)
-        u_split = torch.bincount(cam_cluster[rows // size], minlength=n_clusters).tolist()
+        u_order, u_split = sort_by_cluster(rows // size)
         u_rows, u_cols, u_values = local(rows)[u_order], local(cols)[u_order], values[u_order]
         structure = []
         pa = ua = 0
