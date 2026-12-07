@@ -614,3 +614,79 @@ def test_cluster_jacobi_float32():
     d = step(model_of((J.T @ J).to_sparse_coo(), J, r), damping)
     assert d.dtype == torch.float32
     torch.testing.assert_close(d, expected, rtol=1e-3, atol=1e-4)
+
+
+def _graph_of(point, retained, size, n_cameras):
+    i, j, w = piazzi._linear_solvers._camera_graph(point, retained, size, n_cameras)
+    return {(a, b): c for a, b, c in zip(i.tolist(), j.tolist(), w.tolist(), strict=True)}
+
+
+def test_the_camera_graph_counts_the_points_two_cameras_share():
+    # point 0 is seen by cameras 0, 1, 2; point 1 by cameras 1, 2
+    point = torch.tensor([0, 0, 0, 1, 1])
+    retained = torch.tensor([0, 2, 4, 3, 5])  # camera = retained // 2
+    graph = _graph_of(point, retained, 2, 3)
+    assert graph == {(0, 1): 1, (1, 0): 1, (0, 2): 1, (2, 0): 1, (1, 2): 2, (2, 1): 2}
+
+
+def test_the_camera_graph_does_not_depend_on_the_scratch_budget(monkeypatch):
+    gen = torch.Generator().manual_seed(1)
+    n_cameras, n_points = 12, 30
+    point, retained = [], []
+    for p in range(n_points):
+        seen = torch.randperm(n_cameras, generator=gen)[: 2 + p % 7].sort().values
+        point += [p] * len(seen)
+        retained += (seen * 2).tolist()
+    point, retained = torch.tensor(point), torch.tensor(retained)
+    expected = _graph_of(point, retained, 2, n_cameras)
+    for budget in (1, 5, 40):  # a point's clique is split into tiles, and the chunks are merged as they grow
+        monkeypatch.setattr(piazzi._linear_solvers, "_SCHUR_SCRATCH_ENTRIES", budget)
+        assert _graph_of(point, retained, 2, n_cameras) == expected
+
+
+def test_clusters_hold_at_most_cluster_size_cameras_and_cover_every_camera():
+    n = 10  # a chain: camera k shares points with k + 1
+    edges = [(a, b) for a in range(n) for b in (a - 1, a + 1) if 0 <= b < n]  # sorted by (a, b)
+    i, j = torch.tensor([a for a, _ in edges]), torch.tensor([b for _, b in edges])
+    w = torch.ones_like(i)
+    clusters = piazzi._linear_solvers._cluster_cameras(i, j, w, n, 3)
+    assert max(len(c) for c in clusters) <= 3
+    assert sorted(c for cluster in clusters for c in cluster.tolist()) == list(range(n))
+
+
+@NEEDS_CG
+def test_cluster_jacobi_refuses_a_block_size_that_does_not_divide_the_cameras():
+    J, r = arrow_jacobian()
+    step = iterative(preconditioner="cluster-jacobi", preconditioner_block_size=5, cluster_size=2)
+    with pytest.raises(ValueError, match="divisible"):
+        step(model_of((J.T @ J).to_sparse_coo(), J, r), damping_of("uniform"))
+
+
+@NEEDS_CG
+def test_cluster_jacobi_falls_back_to_scalar_jacobi_if_a_cluster_does_not_factor(monkeypatch):
+    J, r = arrow_jacobian()
+    H = (J.T @ J).to_sparse_coo()
+    damping = damping_of("uniform")
+    options = {"tol": 1e-12}
+    expected = iterative(preconditioner="jacobi", **options)(model_of(H, J, r), damping)
+    monkeypatch.setattr(piazzi._linear_solvers, "_factor_blocks", lambda *args, **kwargs: None)
+    step = iterative(preconditioner="cluster-jacobi", preconditioner_block_size=CAM_DOF, cluster_size=2, **options)
+    torch.testing.assert_close(step(model_of(H, J, r), damping), expected, rtol=1e-8, atol=1e-10)
+
+
+@NEEDS_CG
+def test_cluster_jacobi_reuses_the_clusters_of_an_unchanged_structure():
+    J, r = arrow_jacobian()
+    H = (J.T @ J).to_sparse_coo()
+    step = iterative(preconditioner="cluster-jacobi", preconditioner_block_size=CAM_DOF, cluster_size=2)
+    step(model_of(H, J, r), damping_of("uniform"))
+    memo = step._memo
+    step(model_of(H, 1.5 * J, r), damping_of("uniform"))  # a new model, the same sparsity
+    assert step._memo is memo
+
+
+def test_cluster_size_needs_cluster_jacobi():
+    with pytest.raises(ValueError, match="cluster_size"):
+        iterative(preconditioner="jacobi", cluster_size=4)
+    with pytest.raises(ValueError, match="cluster_size"):
+        iterative(preconditioner="schur-jacobi", preconditioner_block_size=CAM_DOF, cluster_size=4)
