@@ -906,6 +906,7 @@ class _IterativeSchurSolver:
                 diag=lambda: schur_diagonal(diag_U),
             )
             precond = _checked_preconditioner(self.preconditioner.prepare(reduced, d_c_damp))
+        # An invalid preconditioner and a breakdown take the same fallback below: the flag is not needed.
         d_c, _ = _run_cg(self.linear_cg, S, rhs, self.tol, self.max_iter, precond, report_iterations, tolerance)
         if d_c is None or not torch.isfinite(d_c).all():
             # CG broke down or gave a non-finite step: the Jacobi-scaled gradient step, a descent direction.

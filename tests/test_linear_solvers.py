@@ -290,3 +290,42 @@ def test_diagonal_falls_back_to_the_conversion_for_block_layouts(layout):
     H = spd(8)
     Hs = H.to_sparse_bsr((2, 2)) if layout == "bsr" else H.to_sparse_bsc((2, 2))
     torch.testing.assert_close(diagonal(Hs), H.diagonal())
+
+
+def test_run_cg_reports_breakdown_and_invalid_preconditioner():
+    from piazzi._linear_solvers import _InvalidPreconditioner, _run_cg
+
+    def failing(error):
+        def linear_cg(matmul, rhs, **kwargs):
+            matmul(rhs)  # the initial residual, then one product of an iteration
+            matmul(rhs)
+            raise error
+
+        return linear_cg
+
+    rhs = torch.ones(2)
+    for error, invalid in ((RuntimeError("CG breakdown"), False), (_InvalidPreconditioner(), True)):
+        reported = []
+        step, flag = _run_cg(failing(error), lambda v: v, rhs, 1e-6, 10, None, reported.append, None)
+        assert step is None and flag is invalid
+        assert reported == [1]  # the products made, less the initial residual
+    with pytest.raises(RuntimeError, match="other"):
+        _run_cg(failing(RuntimeError("other")), lambda v: v, rhs, 1e-6, 10, None, None, None)
+
+
+def test_run_cg_loosens_the_tolerance_and_reports_iterations():
+    from piazzi._linear_solvers import _run_cg
+
+    seen = {}
+
+    class Info:
+        iterations = 3
+
+    def linear_cg(matmul, rhs, tolerance, return_info, **kwargs):
+        seen["tolerance"] = tolerance
+        return (rhs, Info()) if return_info else rhs
+
+    reported = []
+    step, flag = _run_cg(linear_cg, lambda v: v, torch.ones(2), 1e-6, 10, None, reported.append, 1e-3)
+    assert flag is False and torch.equal(step, torch.ones(2))
+    assert seen["tolerance"] == 1e-3 and reported == [3]

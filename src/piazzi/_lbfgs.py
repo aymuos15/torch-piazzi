@@ -454,7 +454,8 @@ def quasi_newton(
             notify(it, f_start, True)
             return mk_result(it + 1, False, "gradient is not finite")
         # The tangent step (x - x_prev without a manifold); in the box, the step taken after keeping x inside it.
-        s_vec, y_vec = x - x_prev if bounded else t * d, g_new - g
+        s_vec = x - x_prev if bounded else t * d
+        y_vec = g_new - g
         # Keep only pairs with positive curvature, relative to the scale of s and y. Armijo does
         # not guarantee it, nor does a strong Wolfe search that ended on Armijo alone (budget
         # spent, or step capped by max_step).
