@@ -1,5 +1,7 @@
 """The scaled manifold behind ``x_scale=``, and ``x_scale=`` itself (#61)."""
 
+import importlib.util
+
 import pytest
 import torch
 
@@ -7,6 +9,9 @@ import piazzi
 from piazzi._common import quiet_jvp_warnings
 from piazzi._manifolds import Scaled
 
+NEEDS_CG = pytest.mark.skipif(
+    importlib.util.find_spec("torchsparsegradutils") is None, reason="needs torchsparsegradutils (piazzi[sparse])"
+)
 D = torch.float64
 SCALE6 = torch.tensor([100.0] * 3 + [1.0] * 3)
 
@@ -254,9 +259,191 @@ def test_python_number_scales_keep_float64_precision():
     )
 
 
-def test_a_string_scale_points_to_marquardt_damping():
-    with pytest.raises(ValueError, match="damping='marquardt'"):
-        piazzi.least_squares(lambda x: x, torch.ones(2), x_scale="jac")
+def test_a_string_scale_other_than_jac_is_refused():
+    with pytest.raises(ValueError, match="x_scale must be a number"):
+        piazzi.least_squares(lambda x: x, torch.ones(2), x_scale="auto")
+    with pytest.raises(ValueError, match="x_scale must be a number"):
+        piazzi.lbfgs(torch.sum, torch.ones(2), x_scale="jac")  # no Jacobian: only the least-squares solvers have it
+
+
+# x_scale="jac": the scale of SciPy's least_squares, from the Jacobian's column norms (#138)
+
+T_DATA = torch.linspace(0, 1, 30, dtype=D)
+Y_DATA = 2 * torch.exp(-3 * T_DATA) + 0.01 * torch.sin(40 * T_DATA)
+
+
+def exponential(p, unit=None):
+    """``p[0] * exp(-p[1] t) - y`` with the variables in units: ``p = x / unit``, so ``x = unit * p``."""
+    q = p if unit is None else p * unit
+    return q[0] * torch.exp(-q[1] * T_DATA) - Y_DATA
+
+
+@pytest.mark.parametrize("method", ["lm", "gn", "dogleg"])
+def test_jac_scale_matches_scipys_solution(method):
+    scipy_optimize = pytest.importorskip("scipy.optimize")
+    res = piazzi.least_squares(exponential, torch.tensor([1.0, 1.0], dtype=D), method=method, x_scale="jac")
+    reference = scipy_optimize.least_squares(
+        lambda p: exponential(torch.as_tensor(p)).numpy(), [1.0, 1.0], method="lm", x_scale="jac", xtol=1e-12
+    )
+    assert res.converged
+    assert torch.allclose(res.x, torch.as_tensor(reference.x), atol=1e-6)
+
+
+@pytest.mark.parametrize("method", ["lm", "gn", "dogleg"])
+def test_jac_scale_makes_the_run_independent_of_the_units_of_the_variables(method):
+    # With x = unit * p, the columns of J change by 1 / unit: the Jacobian scale undoes it, so the run takes the same
+    # steps, in the same number of iterations and evaluations, whatever the units.
+    runs = []
+    for unit in (torch.ones(2, dtype=D), torch.tensor([1e4, 1e-3], dtype=D)):
+        start = torch.tensor([1.0, 1.0], dtype=D) / unit
+        res = piazzi.least_squares(lambda p, u=unit: exponential(p, u), start, method=method, x_scale="jac")
+        assert res.converged
+        runs.append((res.x * unit, res.n_iter, res.n_system, res.n_fun))
+    assert runs[0][1:] == runs[1][1:]
+    assert torch.allclose(runs[0][0], runs[1][0], rtol=1e-6)
+
+
+def test_jac_scale_adds_no_evaluations():
+    plain = piazzi.least_squares(exponential, torch.tensor([1.0, 1.0], dtype=D), x_scale=1.0)
+    scaled = piazzi.least_squares(exponential, torch.tensor([1.0, 1.0], dtype=D), x_scale="jac")
+    # A different path may take another iteration, but every evaluation is of a kind that the solver counts: one
+    # system evaluation at x0, and one per accepted step, the rest value-only (``value_fun``).
+    assert scaled.n_system == scaled.n_iter + 1
+    assert plain.n_system == plain.n_iter + 1
+    assert scaled.n_system <= plain.n_system + 1
+
+
+def test_jacobian_scaled_manifold_only_grows_and_follows_the_point():
+    class Model:  # the model at a point: only its diagonal is looked at
+        def __init__(self, norms):
+            self._d = torch.tensor(norms, dtype=D) ** 2
+
+        def diag(self):
+            return self._d
+
+    M = piazzi._manifolds.JacobianScaled(piazzi.Euclidean())
+    x0, x1, x2 = (torch.full((2,), v, dtype=D) for v in (0.0, 1.0, 2.0))
+    step = torch.ones(2, dtype=D)
+    # the first point: scale = 1 / norm, a zero column counting as 1
+    assert torch.equal(M.observe(x0, Model([4.0, 0.0])), torch.tensor([0.25, 1.0], dtype=D))
+    assert torch.equal(M.plus(x0, step), x0 + torch.tensor([0.25, 1.0], dtype=D))
+    # a trial from x0 that is rejected: its scale is never used for a step from x0
+    M.observe(x1, Model([8.0, 0.5]))  # grows the first, the second stays 1
+    assert torch.equal(M.plus(x0, step), x0 + torch.tensor([0.25, 1.0], dtype=D))
+    # a trial that is accepted: steps from it use its scale, which never shrinks
+    assert torch.equal(M.plus(x1, step), x1 + torch.tensor([0.125, 1.0], dtype=D))
+    M.observe(x2, Model([2.0, 3.0]))
+    assert torch.equal(M.plus(x2, step), x2 + torch.tensor([0.125, 1 / 3], dtype=D))
+
+
+def test_jacobian_scaled_manifold_keeps_the_current_point_through_many_trials():
+    class Model:
+        def __init__(self, norm):
+            self._d = torch.full((2,), norm**2, dtype=D)
+
+        def diag(self):
+            return self._d
+
+    M = piazzi._manifolds.JacobianScaled(piazzi.Euclidean())
+    x0 = torch.zeros(2, dtype=D)
+    step = torch.ones(2, dtype=D)
+    M.observe(x0, Model(4.0))
+    assert torch.equal(M.plus(x0, step), x0 + 0.25)  # the solver moves from x0 ...
+    for k in range(1, 9):  # ... and evaluates many trials that it rejects (no value_fun), each with a larger scale
+        M.observe(torch.full((2,), float(k), dtype=D), Model(4.0 * (k + 1)))
+        assert torch.equal(M.plus(x0, step), x0 + 0.25)  # still the scale of x0, not that of the last trial
+    # minus is a query: it does not move the reference of the next evaluation
+    M.minus(torch.full((2,), 8.0, dtype=D), torch.full((2,), 8.0, dtype=D))
+    assert torch.equal(M.observe(torch.full((2,), 9.0, dtype=D), Model(1.0)), torch.full((2,), 0.25, dtype=D))
+    with pytest.raises(ValueError, match="not evaluated"):
+        M.plus(torch.full((2,), 100.0, dtype=D), step)
+
+
+def test_jac_scale_with_many_rejected_trials_and_no_value_fun():
+    # least_squares_system has no value_fun unless given one, so every rejected trial is a full evaluation of the
+    # system: a start that takes many of them in a row must still step in the coordinates of its current point.
+    unit = torch.tensor([1e4, 1e-3], dtype=D)
+    runs = []
+    for u in (torch.ones(2, dtype=D), unit):
+        streak = longest = 0
+
+        def count(info):
+            nonlocal streak, longest
+            streak = 0 if info.accepted else streak + 1
+            longest = max(longest, streak)
+
+        system = piazzi.residual_model(lambda p, u=u: exponential(p, u))
+        start = torch.tensor([0.1, 20.0], dtype=D) / u
+        res = piazzi.least_squares_system(system, start, x_scale="jac", tau=1e-14, max_iter=200, callback=count)
+        assert res.converged
+        runs.append((res.x * u, res.n_iter, res.n_system, longest))
+    assert runs[0][1:] == runs[1][1:]
+    assert runs[0][3] >= 5  # more rejected trials in a row than the manifold remembers points
+    assert torch.allclose(runs[0][0], runs[1][0], rtol=1e-6)
+
+
+def test_jac_scale_on_a_manifold():
+    _, residual, T_true = registration_problem(D)
+    for method in ("lm", "gn", "dogleg"):
+        res = piazzi.least_squares(
+            residual, torch.eye(4, dtype=D), method=method, manifold=piazzi.SE3(), x_scale="jac", max_iter=200
+        )
+        assert res.converged, method
+        assert torch.allclose(res.x, T_true, atol=1e-6), method
+
+
+def test_jac_scale_with_least_squares_system_and_a_given_jacobian():
+    unit = torch.tensor([1e4, 1e-3], dtype=D)
+
+    def jac(p):
+        return torch.autograd.functional.jacobian(lambda q: exponential(q, unit), p)
+
+    start = torch.tensor([1.0, 1.0], dtype=D) / unit
+    by_jac = piazzi.least_squares(lambda p: exponential(p, unit), start, x_scale="jac", jac=jac)
+    by_autodiff = piazzi.least_squares(lambda p: exponential(p, unit), start, x_scale="jac")
+    by_system = piazzi.least_squares_system(piazzi.residual_model(lambda p: exponential(p, unit)), start, x_scale="jac")
+    for res in (by_jac, by_system):
+        assert res.converged
+        assert torch.allclose(res.x, by_autodiff.x, rtol=1e-8)
+        assert res.n_iter == by_autodiff.n_iter
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"method": "trf"}, "not supported by method='trf'"),
+        ({"method": "dogleg", "region": "box", "bounds": (torch.zeros(2), torch.ones(2))}, "region='box'"),
+        ({"method": "lm", "damping": "marquardt"}, "does not combine with damping='marquardt'"),
+        ({"method": "gn", "damping": "marquardt"}, "does not combine with damping='marquardt'"),
+        ({"method": "dogleg", "damping": "marquardt"}, "does not combine with damping='marquardt'"),
+    ],
+)
+def test_jac_scale_refuses_what_it_does_not_define(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        piazzi.least_squares(exponential, torch.ones(2, dtype=D), x_scale="jac", **kwargs)
+
+
+@NEEDS_CG  # a matrix-free model solves with CG by default
+def test_jac_scale_refuses_a_matrix_free_model_without_a_diagonal():
+    A = torch.tensor([[1.0, 0.0], [1.0, 1.0], [1.0, 2.0]], dtype=D)
+    b = torch.tensor([1.0, 2.0, 2.5], dtype=D)
+
+    def system(x):
+        r = A @ x - b
+        return piazzi.LocalQuadraticModel.from_operator(0.5 * r @ r, A.T @ r, lambda v: A.T @ (A @ v))
+
+    with pytest.raises(ValueError, match="no diagonal"):
+        piazzi.least_squares_system(system, torch.zeros(2, dtype=D), x_scale="jac")
+
+    def with_diag(x):
+        r = A @ x - b
+        return piazzi.LocalQuadraticModel.from_operator(
+            0.5 * r @ r, A.T @ r, lambda v: A.T @ (A @ v), diag=(A * A).sum(0)
+        )
+
+    res = piazzi.least_squares_system(with_diag, torch.zeros(2, dtype=D), x_scale="jac")
+    assert res.converged
+    assert torch.allclose(res.x, torch.tensor([1.0833, 0.75], dtype=D), atol=1e-3)
 
 
 def test_gtol_is_measured_in_the_scaled_coordinates():
