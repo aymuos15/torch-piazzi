@@ -246,6 +246,50 @@ class _QRSolver:
         return torch.linalg.solve_triangular(R2, (Q.T @ b)[:, None], upper=True)[:, 0]
 
 
+def _run_cg(
+    linear_cg, matmul, rhs, tol, max_iter, precond, report_iterations, tolerance
+) -> tuple[torch.Tensor | None, bool]:
+    """Solve ``matmul(x) = rhs`` with the CG of torchsparsegradutils.
+
+    Returns ``(step, False)``, or ``(None, invalid)`` if CG breaks down (``invalid``: because the preconditioner was
+    not positive definite, see :func:`_checked_preconditioner`). ``tolerance`` (of ``inexact_linear``) loosens
+    ``tol``; the iterations made go to ``report_iterations`` if given.
+    """
+    products = 0  # operator products so far: the first is the initial residual, each other one an iteration
+
+    def counted(v):
+        nonlocal products
+        products += 1
+        return matmul(v)
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "CG terminated", UserWarning)
+        try:
+            result = linear_cg(
+                counted,
+                rhs,
+                tolerance=tol if tolerance is None else max(tol, tolerance),
+                max_iter=max_iter,
+                max_tridiag_iter=min(max_iter, 20),
+                preconditioner=precond,
+                return_info=report_iterations is not None,
+            )
+        except RuntimeError as err:
+            invalid = isinstance(err, _InvalidPreconditioner)
+            if not invalid and "breakdown" not in str(err):
+                raise
+            if report_iterations is not None:
+                # The backend returns no statistics when it raises: the products it made are the work done.
+                report_iterations(max(products - 1, 0))
+            return None, invalid
+    if report_iterations is None:
+        return cast(torch.Tensor, result), False
+    # return_info=True with the default n_tridiag=0 gives (step, info).
+    step, info = cast("tuple[torch.Tensor, CGInfo]", result)
+    report_iterations(info.iterations)
+    return step, False
+
+
 def cg_solver(
     tol: float = 1e-6,
     max_iter: int = 500,
@@ -336,45 +380,20 @@ def cg_solver(
             assert callable(preconditioner)
             precond = preconditioner(model.H, damping)
 
-        products = [0]  # operator products so far: the first is the initial residual, each other one an iteration
-
         def matmul(v):
-            products[0] += 1
             if v.dim() == 1:
                 return model.matvec(v) + damping * v
             # (n, k): one product for each column (k is 1 for CG), or one matrix product with an explicit H
             hv = model.H @ v if not model._matrix_free else torch.stack([model.matvec(c) for c in v.unbind(1)], 1)
             return hv + damping[:, None] * v
 
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", "CG terminated", UserWarning)
-            try:
-                result = linear_cg(
-                    matmul,
-                    -g,
-                    tolerance=tol if tolerance is None else max(tol, tolerance),
-                    max_iter=max_iter,
-                    max_tridiag_iter=min(max_iter, 20),
-                    preconditioner=precond,
-                    return_info=report_iterations is not None,
-                )
-                if report_iterations is not None:
-                    # return_info=True with the default n_tridiag=0 gives (step, info).
-                    step, info = cast("tuple[torch.Tensor, CGInfo]", result)
-                    report_iterations(info.iterations)
-                    return step
-                return cast(torch.Tensor, result)
-            except RuntimeError as err:
-                invalid_preconditioner = isinstance(err, _InvalidPreconditioner)
-                if not invalid_preconditioner and "breakdown" not in str(err):
-                    raise
-                if report_iterations is not None:
-                    # The backend returns no statistics when it raises: the products it made are the work done.
-                    report_iterations(max(products[0] - 1, 0))
-                if invalid_preconditioner:
-                    return _scaled_gradient_step(model, damping)
-                d = -(precond(g) if precond is not None else g)
-                return d if torch.isfinite(d).all() else -g
+        step, invalid = _run_cg(linear_cg, matmul, -g, tol, max_iter, precond, report_iterations, tolerance)
+        if step is not None:
+            return step
+        if invalid:
+            return _scaled_gradient_step(model, damping)
+        d = -(precond(g) if precond is not None else g)
+        return d if torch.isfinite(d).all() else -g
 
     if isinstance(preconditioner, ModelPreconditioner):
         needs = {"matvec", *preconditioner.requires}
@@ -486,6 +505,23 @@ class _LSMRSolver:
         return y if scale is None else y / scale
 
 
+def _check_arrow(n_eliminate: int, block_size: int) -> None:
+    """Raise a :class:`ValueError` unless ``n_eliminate`` is a positive multiple of a positive ``block_size``."""
+    if block_size < 1:
+        raise ValueError(f"block_size must be at least 1, got {block_size!r}")
+    if n_eliminate < block_size or n_eliminate % block_size:
+        raise ValueError(f"n_eliminate must be a positive multiple of block_size={block_size}, got {n_eliminate!r}")
+
+
+def _damped_block_inverse(V: torch.Tensor, damping: torch.Tensor) -> torch.Tensor:
+    """The inverses of the blocks ``V`` ``(n_p, b, b)`` with ``damping`` ``(n_p * b,)`` added to their diagonals."""
+    n_p, b = V.shape[0], V.shape[1]
+    V = V.clone()
+    idx = torch.arange(b, device=V.device)
+    V[:, idx, idx] += damping.reshape(n_p, b)
+    return torch.linalg.inv(V)
+
+
 def _read_arrow(H: torch.Tensor, n_e: int, b: int):
     """The entries of an arrow-shaped ``H`` as stored, the number of kept variables and the blocks ``V`` (summed).
 
@@ -558,10 +594,7 @@ def schur_solver(n_eliminate: int, block_size: int = 3) -> LinearSolver:
         >>> torch.allclose(step, exact)
         True
     """
-    if block_size < 1:
-        raise ValueError(f"block_size must be at least 1, got {block_size!r}")
-    if n_eliminate < block_size or n_eliminate % block_size:
-        raise ValueError(f"n_eliminate must be a positive multiple of block_size={block_size}, got {n_eliminate!r}")
+    _check_arrow(n_eliminate, block_size)
     return _SchurSolver(n_eliminate, block_size)
 
 
@@ -664,10 +697,7 @@ class _SchurSolver:
         n_r, n_p, b = U0.shape[0], V0.shape[0], self.block_size
         g_c, g_p = model.g[:n_r], model.g[n_r:]
         U = U0 + torch.diag(damping[:n_r])
-        V = V0.clone()
-        diagonal_of_blocks = torch.arange(b, device=V.device)
-        V[:, diagonal_of_blocks, diagonal_of_blocks] += damping[n_r:].reshape(n_p, b)
-        V_inv = torch.linalg.inv(V)  # n_p small blocks at once
+        V_inv = _damped_block_inverse(V0, damping[n_r:])  # n_p small blocks at once
         # Subtract once: individually subtracting many small terms from U loses them in float32.
         S = torch.zeros_like(U)
         _point_contributions(S, V_inv, cross, retained, groups)
@@ -752,10 +782,7 @@ def iterative_schur_solver(
 
     .. _torchsparsegradutils: https://github.com/cai4cai/torchsparsegradutils
     """
-    if block_size < 1:
-        raise ValueError(f"block_size must be at least 1, got {block_size!r}")
-    if n_eliminate < block_size or n_eliminate % block_size:
-        raise ValueError(f"n_eliminate must be a positive multiple of block_size={block_size}, got {n_eliminate!r}")
+    _check_arrow(n_eliminate, block_size)
     if not tol > 0:
         raise ValueError(f"tol must be positive, got {tol!r}")
     if isinstance(preconditioner, ModelPreconditioner):
@@ -839,10 +866,7 @@ class _IterativeSchurSolver:
         n_r, n_p, b = U.shape[0], V0.shape[0], self.block_size
         g_c, g_p = model.g[:n_r], model.g[n_r:]
         d_c_damp = damping[:n_r]
-        V = V0.clone()
-        idx = torch.arange(b, device=V.device)
-        V[:, idx, idx] += damping[n_r:].reshape(n_p, b)
-        V_inv = torch.linalg.inv(V)
+        V_inv = _damped_block_inverse(V0, damping[n_r:])
 
         def v_inv(x):  # V^-1 x for x of shape (n_e,) or (n_e, k)
             y = x.reshape(n_p, b, -1)
@@ -851,10 +875,7 @@ class _IterativeSchurSolver:
         def mm(A, x):  # sparse @ dense for 1D or 2D x
             return torch.sparse.mm(A, x[:, None])[:, 0] if x.dim() == 1 else torch.sparse.mm(A, x)
 
-        products = [0]  # operator products so far: the first is the initial residual, each other one an iteration
-
         def S(x):
-            products[0] += 1
             d = d_c_damp if x.dim() == 1 else d_c_damp[:, None]
             return mm(U, x) + d * x - mm(W, v_inv(mm(Wt, x)))
 
@@ -885,31 +906,8 @@ class _IterativeSchurSolver:
                 diag=lambda: schur_diagonal(diag_U),
             )
             precond = _checked_preconditioner(self.preconditioner.prepare(reduced, d_c_damp))
-
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", "CG terminated", UserWarning)
-            try:
-                result = self.linear_cg(
-                    S,
-                    rhs,
-                    tolerance=self.tol if tolerance is None else max(self.tol, tolerance),
-                    max_iter=self.max_iter,
-                    max_tridiag_iter=min(self.max_iter, 20),
-                    preconditioner=precond,
-                    return_info=report_iterations is not None,
-                )
-                if report_iterations is not None:
-                    d_c, info = result
-                    report_iterations(info.iterations)
-                else:
-                    d_c = cast(torch.Tensor, result)
-            except RuntimeError as err:
-                if not isinstance(err, _InvalidPreconditioner) and "breakdown" not in str(err):
-                    raise
-                if report_iterations is not None:
-                    # The backend returns no statistics when it raises: the products it made are the work done.
-                    report_iterations(max(products[0] - 1, 0))
-                d_c = None
+        # An invalid preconditioner and a breakdown take the same fallback below: the flag is not needed.
+        d_c, _ = _run_cg(self.linear_cg, S, rhs, self.tol, self.max_iter, precond, report_iterations, tolerance)
         if d_c is None or not torch.isfinite(d_c).all():
             # CG broke down or gave a non-finite step: the Jacobi-scaled gradient step, a descent direction.
             diag_H = torch.cat([diag_U, torch.diagonal(V0, dim1=1, dim2=2).reshape(-1)]) + damping
