@@ -359,6 +359,15 @@ def test_the_iterative_solver_checks_the_structure_of_h():
         ({"n_eliminate": 6, "block_size": 0}, "block_size"),
         ({"n_eliminate": 6, "tol": 0.0}, "tol"),
         ({"n_eliminate": 6, "preconditioner": "ilu"}, "preconditioner"),
+        ({"n_eliminate": 6, "preconditioner": "cluster-jacobi"}, "preconditioner_block_size"),
+        (
+            {"n_eliminate": 6, "preconditioner": "cluster-jacobi", "preconditioner_block_size": 0},
+            "preconditioner_block_size",
+        ),
+        (
+            {"n_eliminate": 6, "preconditioner": "cluster-jacobi", "preconditioner_block_size": 2, "cluster_size": 0},
+            "cluster_size",
+        ),
     ],
 )
 def test_invalid_iterative_arguments_are_refused(kwargs, match):
@@ -474,3 +483,134 @@ def test_schur_jacobi_replaces_a_block_that_is_rounding_noise():
     step(model_of(H.to_sparse_coo(), J, r), torch.zeros(4, dtype=torch.float64))
     assert len(applied) == 1
     torch.testing.assert_close(applied[0], torch.ones(2, dtype=torch.float64))
+
+
+@NEEDS_CG
+@pytest.mark.parametrize("kind", ["uniform", "per-variable"])
+def test_cluster_jacobi_uses_the_reduced_cluster_blocks(kind):
+    """One cluster holds every camera, so the preconditioner is the exact inverse of the reduced matrix."""
+    J, r = arrow_jacobian()
+    H = J.T @ J
+    damping = damping_of(kind)
+    V = H[N_R:, N_R:] + torch.diag(damping[N_R:])
+    cross = H[:N_R, N_R:]
+    reduced = H[:N_R, :N_R] + torch.diag(damping[:N_R]) - cross @ torch.linalg.solve(V, cross.T)
+    step = iterative(tol=1e-10, preconditioner="cluster-jacobi", preconditioner_block_size=CAM_DOF, cluster_size=N_CAM)
+    actual_cg = step.linear_cg
+
+    def spy(matmul, rhs, **kwargs):
+        torch.testing.assert_close(kwargs["preconditioner"](rhs), torch.linalg.solve(reduced, rhs))
+        return actual_cg(matmul, rhs, **kwargs)
+
+    step.linear_cg = spy
+    solution = step(model_of(H.to_sparse_coo(), J, r), damping)
+    torch.testing.assert_close(solution, piazzi.dense_solver(model_of(H, J, r), damping), rtol=1e-8, atol=1e-10)
+
+
+@NEEDS_CG
+def test_cluster_jacobi_groups_cameras_by_the_points_they_share():
+    """Two groups of cameras that see no point in common are never put in the same cluster."""
+    gen = torch.Generator().manual_seed(0)
+    rows = []
+    for p in range(N_PT):
+        for c in (0, 1) if p < N_PT // 2 else (2,):  # camera 2 shares no point with 0 and 1
+            block = torch.zeros(3, N_R + N_E, dtype=torch.float64)
+            block[:, c * CAM_DOF : (c + 1) * CAM_DOF] = torch.randn(3, CAM_DOF, generator=gen, dtype=torch.float64)
+            block[:, N_R + p * PT_DOF : N_R + (p + 1) * PT_DOF] = torch.randn(
+                3, PT_DOF, generator=gen, dtype=torch.float64
+            )
+            rows.append(block)
+    J = torch.cat(rows)
+    r = torch.randn(J.shape[0], generator=gen, dtype=torch.float64)
+    step = iterative(preconditioner="cluster-jacobi", preconditioner_block_size=CAM_DOF, cluster_size=2)
+    model = model_of((J.T @ J).to_sparse_coo(), J, r)
+    step(model, damping_of("uniform"))
+    structure = model._cache[f"cluster-jacobi:{N_E}:{PT_DOF}:{CAM_DOF}:2"]
+    cameras = [sorted(set((idx // CAM_DOF).tolist())) for idx, *_ in structure]
+    assert cameras == [[0, 1], [2]]
+
+
+@NEEDS_CG
+def test_cluster_jacobi_is_deterministic():
+    J, r = arrow_jacobian()
+    H = (J.T @ J).to_sparse_coo()
+    clusters = []
+    for _ in range(2):  # a fresh model each time, so the cached structure of the first does not answer the second
+        model = model_of(H, J, r)
+        iterative(preconditioner="cluster-jacobi", preconditioner_block_size=CAM_DOF, cluster_size=2)(
+            model, damping_of("uniform")
+        )
+        clusters.append([idx for idx, *_ in model._cache[f"cluster-jacobi:{N_E}:{PT_DOF}:{CAM_DOF}:2"]])
+    assert all(torch.equal(a, b) for a, b in zip(clusters[0], clusters[1], strict=True))
+
+
+@NEEDS_CG
+def test_the_clusters_are_kept_with_the_model():
+    J, r = arrow_jacobian()
+    model = model_of((J.T @ J).to_sparse_coo(), J, r)
+    step = iterative(preconditioner="cluster-jacobi", preconditioner_block_size=CAM_DOF, cluster_size=2)
+    step(model, damping_of("uniform"))
+    key = f"cluster-jacobi:{N_E}:{PT_DOF}:{CAM_DOF}:2"
+    cached = model._cache[key]
+    step(model, damping_of("per-variable"))
+    assert model._cache[key] is cached
+
+
+@NEEDS_CG
+def test_cluster_jacobi_is_closer_to_the_exact_step_than_jacobi_with_few_iterations():
+    J, r = arrow_jacobian()
+    model = model_of((J.T @ J).to_sparse_coo(), J, r)
+    damping = damping_of("per-variable")
+    exact = solver()(model, damping)
+    errors = {}
+    for p in ("jacobi", "cluster-jacobi"):
+        options = {"preconditioner_block_size": CAM_DOF, "cluster_size": 2} if p == "cluster-jacobi" else {}
+        d = iterative(tol=1e-12, max_iter=3, preconditioner=p, **options)(model, damping)
+        errors[p] = (d - exact).norm() / exact.norm()
+    assert errors["cluster-jacobi"] < errors["jacobi"]
+
+
+@NEEDS_CG
+def test_cluster_jacobi_replaces_a_block_that_is_rounding_noise():
+    # As test_schur_jacobi_replaces_a_block_that_is_rounding_noise, with every camera in one cluster.
+    w = 1 - 2.0**-53
+    J = torch.cat([torch.eye(2, dtype=torch.float64), w * torch.eye(2, dtype=torch.float64)], dim=1)
+    H, r = J.T @ J, torch.tensor([1.0, -1.0], dtype=torch.float64)
+    step = piazzi.iterative_schur_solver(
+        n_eliminate=2, block_size=2, preconditioner="cluster-jacobi", preconditioner_block_size=2, cluster_size=2
+    )
+    actual_cg = step.linear_cg
+    applied = []
+
+    def spy(matmul, rhs, **kwargs):
+        applied.append(kwargs["preconditioner"](torch.ones(2, dtype=torch.float64)))
+        return actual_cg(matmul, rhs, **kwargs)
+
+    step.linear_cg = spy
+    step(model_of(H.to_sparse_coo(), J, r), torch.zeros(4, dtype=torch.float64))
+    assert len(applied) == 1
+    torch.testing.assert_close(applied[0], torch.ones(2, dtype=torch.float64))
+
+
+@NEEDS_CG
+def test_cluster_jacobi_without_any_point_coupling():
+    """No point couples to a camera: the visibility graph has no edges, so every camera is its own cluster."""
+    J, r = arrow_jacobian()
+    J[:, N_R:] = 0  # the points have no Jacobian: W is empty
+    damping = damping_of("uniform")
+    model = model_of((J.T @ J).to_sparse_coo(), J, r)
+    step = iterative(preconditioner="cluster-jacobi", preconditioner_block_size=CAM_DOF, cluster_size=2)
+    d = step(model, damping)
+    torch.testing.assert_close(d, piazzi.dense_solver(model_of(J.T @ J, J, r), damping), rtol=1e-8, atol=1e-10)
+    assert len(model._cache[f"cluster-jacobi:{N_E}:{PT_DOF}:{CAM_DOF}:2"]) == N_CAM
+
+
+@NEEDS_CG
+def test_cluster_jacobi_float32():
+    J, r = arrow_jacobian(dtype=torch.float32)
+    damping = damping_of("uniform", torch.float32)
+    expected = piazzi.dense_solver(model_of(J.T @ J, J, r), damping)
+    step = iterative(tol=1e-6, preconditioner="cluster-jacobi", preconditioner_block_size=CAM_DOF, cluster_size=2)
+    d = step(model_of((J.T @ J).to_sparse_coo(), J, r), damping)
+    assert d.dtype == torch.float32
+    torch.testing.assert_close(d, expected, rtol=1e-3, atol=1e-4)

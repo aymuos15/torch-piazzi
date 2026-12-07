@@ -628,6 +628,78 @@ def _group_by_degree(point: torch.Tensor):
     return groups
 
 
+def _camera_graph(
+    point: torch.Tensor, retained: torch.Tensor, size: int, n_cameras: int, dtype: torch.dtype
+) -> torch.Tensor:
+    """The weighted adjacency of the cameras: how many points each pair of cameras sees together.
+
+    ``point`` and ``retained`` are the pairs of :func:`_point_couplings`, and a retained variable belongs to the
+    camera ``retained // size``. Each point adds a clique of its cameras: the memory is that of the squared number of
+    cameras per point, as the point products of the Schur solvers are.
+    """
+    keys = torch.unique(point * n_cameras + retained // size)
+    camera = keys % n_cameras
+    rows, cols = [], []
+    for _, slots in _group_by_degree(keys // n_cameras):
+        members = camera[slots]  # (points, degree)
+        rows.append(members[:, :, None].expand(-1, -1, members.shape[1]).reshape(-1))
+        cols.append(members[:, None, :].expand(-1, members.shape[1], -1).reshape(-1))
+    if not rows:  # no camera sees a point: every camera is a cluster of its own
+        return torch.sparse_coo_tensor(
+            torch.empty((2, 0), dtype=torch.int64, device=point.device),
+            torch.empty(0, dtype=dtype, device=point.device),
+            (n_cameras, n_cameras),
+            check_invariants=False,
+        )
+    i, j = torch.cat(rows), torch.cat(cols)
+    ones = torch.ones(i.numel(), dtype=dtype, device=i.device)
+    return torch.sparse_coo_tensor(torch.stack([i, j]), ones, (n_cameras, n_cameras), check_invariants=False).coalesce()
+
+
+def _cluster_cameras(adj: torch.Tensor, n_cameras: int, cluster_size: int) -> list[torch.Tensor]:
+    """Greedy clusters of at most ``cluster_size`` cameras from their weighted adjacency.
+
+    A cluster grows from the unassigned camera of the largest weighted degree, then adds the unassigned neighbour
+    with the largest total weight to the cluster, ties going to the lowest index: deterministic.
+    """
+    rows, cols = adj.indices()
+    neighbours: list[list[tuple[float, int]]] = [[] for _ in range(n_cameras)]
+    for i, j, w in zip(rows.tolist(), cols.tolist(), adj.values().tolist(), strict=True):
+        if i != j:
+            neighbours[i].append((w, j))
+    for nbrs in neighbours:
+        nbrs.sort(key=lambda wj: (-wj[0], wj[1]))
+    degree = [sum(w for w, _ in nbrs) for nbrs in neighbours]
+    assigned = [-1] * n_cameras
+    clusters = []
+    for seed in sorted(range(n_cameras), key=lambda i: (-degree[i], i)):
+        if assigned[seed] >= 0:
+            continue
+        cluster = [seed]
+        assigned[seed] = len(clusters)
+        gain: dict[int, float] = {}
+        for w, j in neighbours[seed]:
+            if assigned[j] < 0:
+                gain[j] = gain.get(j, 0.0) + w
+        while len(cluster) < cluster_size and gain:
+            j = min(gain, key=lambda k: (-gain[k], k))
+            del gain[j]
+            cluster.append(j)
+            assigned[j] = len(clusters)
+            for w, k in neighbours[j]:
+                if assigned[k] < 0:
+                    gain[k] = gain.get(k, 0.0) + w
+        clusters.append(torch.tensor(sorted(cluster), dtype=torch.int64, device=adj.device))
+    return clusters
+
+
+def _positions(idx: torch.Tensor, values: torch.Tensor):
+    """The positions of ``values`` in the sorted ``idx``, and which of them are in it."""
+    position = torch.searchsorted(idx, values)
+    inside = (position < idx.numel()) & (idx[position.clamp(max=idx.numel() - 1)] == values)
+    return position, inside
+
+
 def _small_product(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """``a @ b.mT`` for ``a`` of shape ``(k, m, s)`` and ``b`` of shape ``(k, n, s)`` with a small ``s``."""
     out = a[:, :, None, 0] * b[:, None, :, 0]
@@ -719,6 +791,7 @@ def iterative_schur_solver(
     preconditioner: str | ModelPreconditioner | None = "jacobi",
     *,
     preconditioner_block_size: int | None = None,
+    cluster_size: int = 8,
 ) -> LinearSolver:
     """Make a solver that runs conjugate gradients on the reduced (Schur) system of an arrow-shaped ``H``.
 
@@ -746,14 +819,21 @@ def iterative_schur_solver(
             ``"schur-jacobi"`` applies the inverse of each diagonal block of ``S`` and falls back to
             scalar Jacobi if its block factorisation fails; a block with a diagonal entry within rounding of
             ``eps * (diag(U) + damping)`` is replaced by that diagonal, as scalar Jacobi does entry by entry.
-            A :class:`piazzi.ModelPreconditioner` gets
+            ``"cluster-jacobi"`` groups the blocks into clusters of cameras that see the same points, and
+            applies the inverse of each cluster's block of ``S``, Ceres Solver's ``CLUSTER_JACOBI``; it falls
+            back to scalar Jacobi in the same cases. A :class:`piazzi.ModelPreconditioner` gets
             a matrix-free reduced model (with the effects of eliminated-variable damping already
             included) and the retained-variable damping separately. ``None`` disables preconditioning.
             Default: ``"jacobi"``
 
     Keyword Args:
         preconditioner_block_size (int, optional): size of each consecutive block of retained variables
-            for ``"schur-jacobi"``. Must divide the number of retained variables. Default: ``None``
+            for ``"schur-jacobi"`` and ``"cluster-jacobi"`` (a whole camera for a bundle adjustment: 9
+            variables for ``bal.*``). Must divide the number of retained variables. Default: ``None``
+        cluster_size (int, optional): the largest number of preconditioner blocks in a cluster for
+            ``"cluster-jacobi"``: each cluster's dense block then has at most
+            ``cluster_size * preconditioner_block_size`` variables. Larger clusters trade a setup that
+            grows cubically for fewer CG iterations. Default: ``8``
 
     Returns:
         LinearSolver: ``solver(model, damping) -> d``, for the ``linear_solver`` argument of
@@ -788,13 +868,15 @@ def iterative_schur_solver(
     if isinstance(preconditioner, ModelPreconditioner):
         if not preconditioner.requires <= {"matvec", "diag"}:
             raise ValueError("a reduced Schur preconditioner can only require 'matvec' and 'diag'")
-    elif preconditioner is not None and preconditioner not in ("jacobi", "schur-jacobi"):
+    elif preconditioner is not None and preconditioner not in ("jacobi", "schur-jacobi", "cluster-jacobi"):
         raise ValueError(f"unknown Schur preconditioner {preconditioner!r}")
-    if preconditioner == "schur-jacobi":
+    if preconditioner in ("schur-jacobi", "cluster-jacobi"):
         if preconditioner_block_size is None or preconditioner_block_size < 1:
-            raise ValueError("'schur-jacobi' requires a positive preconditioner_block_size")
+            raise ValueError(f"{preconditioner!r} requires a positive preconditioner_block_size")
     elif preconditioner_block_size is not None:
-        raise ValueError("preconditioner_block_size is only used with 'schur-jacobi'")
+        raise ValueError("preconditioner_block_size is only used with 'schur-jacobi' or 'cluster-jacobi'")
+    if cluster_size < 1:
+        raise ValueError(f"cluster_size must be at least 1, got {cluster_size!r}")
     try:
         from torchsparsegradutils.utils import linear_cg
     except ImportError as err:
@@ -803,7 +885,14 @@ def iterative_schur_solver(
             "or pass another linear_solver (for example piazzi.schur_solver)"
         ) from err
     return _IterativeSchurSolver(
-        n_eliminate, block_size, tol, max_iter, preconditioner, preconditioner_block_size, linear_cg
+        n_eliminate,
+        block_size,
+        tol,
+        max_iter,
+        preconditioner,
+        preconditioner_block_size,
+        cluster_size,
+        linear_cg,
     )
 
 
@@ -812,10 +901,13 @@ class _IterativeSchurSolver:
 
     requires = frozenset({"H"})
 
-    def __init__(self, n_eliminate, block_size, tol, max_iter, preconditioner, preconditioner_block_size, linear_cg):
+    def __init__(
+        self, n_eliminate, block_size, tol, max_iter, preconditioner, preconditioner_block_size, cluster_size, linear_cg
+    ):
         self.n_eliminate, self.block_size, self.tol, self.max_iter = n_eliminate, block_size, tol, max_iter
         self.preconditioner, self.linear_cg = preconditioner, linear_cg
         self.preconditioner_block_size = preconditioner_block_size
+        self.cluster_size = cluster_size
 
     def _blocks(self, model: LocalQuadraticModel):
         """``(U, W, W^T, V, pairs)`` of ``H`` before damping, all sparse or small, kept with the model."""
@@ -858,6 +950,55 @@ class _IterativeSchurSolver:
         reference = (diagonal(U) + damping).clamp(min=torch.finfo(damping.dtype).tiny)
         return _factor_blocks(blocks.index_add(0, cameras, -correction), damping, reference)
 
+    def _clusters(self, model, U):
+        """The camera clusters and, per cluster, its local variables, couplings and undamped block of ``U``."""
+        size = self.preconditioner_block_size
+        assert size is not None  # 'cluster-jacobi' requires it, and iterative_schur_solver checks that
+        key = f"cluster-jacobi:{self.n_eliminate}:{self.block_size}:{size}:{self.cluster_size}"
+        cached = model._cache.get(key)
+        if cached is not None:
+            return cached
+        U, _, _, _, (cross, point, retained) = self._blocks(model)
+        if U.shape[0] % size:
+            raise ValueError(f"model size {U.shape[0]} must be divisible by preconditioner block size {size}")
+        n_cameras = U.shape[0] // size
+        adj = _camera_graph(point, retained, size, n_cameras, U.dtype)
+        structure = []
+        rows, cols = U.indices()
+        for cluster in _cluster_cameras(adj, n_cameras, self.cluster_size):
+            idx = (cluster[:, None] * size + torch.arange(size, device=U.device)).reshape(-1)
+            position, inside = _positions(idx, retained)
+            row_pos, row_inside = _positions(idx, rows)
+            col_pos, col_inside = _positions(idx, cols)
+            in_block = row_inside & col_inside
+            U_local = torch.zeros((idx.numel(), idx.numel()), dtype=U.dtype, device=U.device)
+            U_local.index_put_((row_pos[in_block], col_pos[in_block]), U.values()[in_block], accumulate=True)
+            structure.append((idx, cross[inside], position[inside], _group_by_degree(point[inside]), U_local))
+        model._cache[key] = structure
+        return structure
+
+    def _cluster_preconditioner(self, model, U, V_inv, damping):
+        structure = self._clusters(model, U)
+        actions = []
+        for idx, cross, local, groups, U_local in structure:
+            S = torch.zeros_like(U_local)
+            _point_contributions(S, V_inv, cross, local, groups)
+            S.neg_().add_(U_local)  # S = U - W V^-1 W^T
+            action = _factor_blocks(
+                S[None], damping[idx], (U_local.diagonal() + damping[idx]).clamp(min=torch.finfo(damping.dtype).tiny)
+            )
+            if action is None:
+                return None
+            actions.append((idx, action))
+
+        def apply(v):
+            out = torch.empty_like(v)
+            for idx, action in actions:
+                out[idx] = action(v[idx])
+            return out
+
+        return apply
+
     def __call__(self, model: LocalQuadraticModel, damping: torch.Tensor) -> torch.Tensor:
         return self._solve_with_options(model, damping)
 
@@ -889,7 +1030,9 @@ class _IterativeSchurSolver:
 
         if self.preconditioner == "schur-jacobi":
             precond = self._block_preconditioner(model, U, W, V_inv, d_c_damp)
-        if self.preconditioner in ("jacobi", "schur-jacobi") and precond is None:
+        elif self.preconditioner == "cluster-jacobi":
+            precond = self._cluster_preconditioner(model, U, V_inv, d_c_damp)
+        if self.preconditioner in ("jacobi", "schur-jacobi", "cluster-jacobi") and precond is None:
             base = (diag_U + d_c_damp).clamp(min=torch.finfo(diag_U.dtype).tiny)
             diag_S = schur_diagonal(base)
             # S is positive definite, but its diagonal is a difference: where rounding leaves it at (or below) the
