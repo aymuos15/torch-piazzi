@@ -237,3 +237,26 @@ def test_float32_residual_with_scalar_arithmetic():
     # A dense solve: the default for a sparse H, cg_solver, needs the optional sparse extra.
     res = piazzi.least_squares_system(blocks.system, x, linear_solver="dense")
     assert res.converged, res.message
+
+
+def test_the_blocks_manifold_takes_a_batch_of_points():
+    """The manifold of ResidualBlocks follows the contract of every manifold: plus, minus and entry_scale on a batch of
+    points, as one point at a time (it flattened a batch into one point before)."""
+    gen = torch.Generator().manual_seed(0)
+    groups = [(piazzi.SE3(), 2), (piazzi.Euclidean(3), 3)]
+    blocks = piazzi.ResidualBlocks(
+        lambda T, p: (p @ T[:3, :3].T + T[:3, 3]).reshape(-1),
+        groups=groups,
+        index=[torch.tensor([0, 1, 1]), torch.tensor([0, 1, 2])],
+        data=(),
+    )
+    M = blocks.manifold
+    one = torch.cat([torch.eye(4, dtype=torch.float64).reshape(-1)] * 2 + [torch.zeros(9, dtype=torch.float64)])
+    t = M.tangent_size(one)
+    delta = 0.3 * torch.randn(5, t, generator=gen, dtype=torch.float64)
+    x = torch.stack([M.plus(one, d) for d in delta])
+    step = 0.1 * torch.randn(5, t, generator=gen, dtype=torch.float64)
+    moved = M.plus(x, step)
+    torch.testing.assert_close(moved, torch.stack([M.plus(a, d) for a, d in zip(x, step, strict=True)]), rtol=0, atol=0)
+    torch.testing.assert_close(M.minus(moved, x), torch.stack([M.minus(b, a) for a, b in zip(x, moved, strict=True)]))
+    torch.testing.assert_close(M.entry_scale(x), torch.stack([M.entry_scale(a) for a in x]), rtol=0, atol=0)

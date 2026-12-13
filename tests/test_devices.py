@@ -531,3 +531,70 @@ def test_varpro_and_correlation(device, dtype, jacobian, jacobian_mode):
 
     res = piazzi.least_squares(corr, tensor([0.0, 1.5], device, dtype), jacobian_mode=jacobian_mode)
     assert_result(res, device, dtype, torch.tensor([0.4, 1.0]))
+
+
+@device_dtype
+@placement
+@pytest.mark.parametrize(
+    ("method", "x_scale"), [(m, xs) for m in ("lm", "gn", "dogleg") for xs in (None, "per-problem")] + [("trf", None)]
+)
+@pytest.mark.parametrize("state", ["cpu", "device"])
+def test_least_squares_batched(device, dtype, placement, method, x_scale, state):
+    """Each problem's state is on state_device (the CPU, or the device of x0); the calls run on the device of x0, and
+    the results come back to it. A problem that starts at NaN has no recorded best point: its NaN filler is stacked
+    with the other problems' results, on the state device."""
+    t = torch.linspace(0, 4, 40, dtype=dtype, device=device)
+    expected = tensor([[2.5, 1.3], [1.2, 0.7], [3.0, 2.2]], device, dtype)
+    y = expected[:, :1] * torch.exp(-expected[:, 1:] * t)
+    seen = []
+
+    def residuals(p, y):
+        seen.append(p.device.type)
+        return p[:, :1] * torch.exp(-p[:, 1:] * t) - y
+
+    def callback(info):
+        assert info.x.device.type == device and info.fun.device.type == device
+
+    x0 = tensor([[1.0, 1.0]] * 3 + [[float("nan"), 1.0]], device, dtype)
+    y = torch.cat([y, y[:1]])
+    # A float64 scale per problem, on the CPU: cast to the objective's dtype on its device (MPS has no float64).
+    scale = (
+        None if x_scale is None else torch.tensor([[1.0, 2.0], [0.5, 1.0], [2.0, 0.5], [1.0, 1.0]], dtype=torch.float64)
+    )
+    res = piazzi.least_squares_batched(
+        residuals,
+        x0,
+        args=(y,),
+        method=method,
+        callback=callback,
+        x_scale=scale,
+        state_device="cpu" if state == "cpu" else device,
+        **solve_options(placement, device, dtype),
+    )
+    assert res.converged[:3].all(), res.message
+    assert not res.converged[3] and res.recorded_best_x[3].isnan().all()
+    assert set(seen) == {device}
+    assert res.x.device.type == device and res.x.dtype == dtype and res.fun.device.type == device
+    assert res.recorded_best_x.device.type == device
+    torch.testing.assert_close(res.x[:3].cpu(), expected.cpu(), atol=atol(dtype), rtol=0)
+
+
+@device_dtype
+@pytest.mark.parametrize("state", ["cpu", "device"])
+def test_batched_x_scale_is_kept_on_the_state_device(device, dtype, state):
+    """Each problem's steps are on the state device: a scale given elsewhere is moved there once, not copied (waiting
+    on the device) for every problem and every step. A float64 scale is narrowed on MPS, which has no float64."""
+    from piazzi._batched import _with_x_scale
+
+    def system(x):
+        return x.sum(-1), x, x[..., None] * x[..., None, :]
+
+    where = torch.device("cpu" if state == "cpu" else device)
+    scales = (
+        tensor([2.0, 0.5], device, dtype),
+        tensor([[2.0, 0.5], [1.0, 1.0]], device, dtype),
+        torch.tensor([[2.0, 0.5], [1.0, 1.0]], dtype=torch.float64),
+    )
+    for x_scale in scales:
+        manifolds = _with_x_scale(x_scale, None, 2, system, None, (), where)[0]
+        assert all(m is not None and m.scale.device.type == where.type for m in manifolds)

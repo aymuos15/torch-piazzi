@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -127,25 +127,16 @@ def residual_model(
         if jac is not None:
             return _model_from_jac(x)
         shape = x.shape
-        # jacfwd passes only tensors through has_aux, so aux is split into its tensor leaves
-        # (returned through jacfwd) and the rest (kept here), and put back together below.
-        static = {}
+        aux_tensors = AuxTensors()  # jacfwd passes only tensors through has_aux
 
         def flat(xf) -> tuple[torch.Tensor, tuple[Any, ...]]:
             out = residual_fun(xf.reshape(shape))
             r = _residuals(out, has_aux)
             if has_aux:
-                aux = out[1]
-                leaves, static["spec"] = pytree.tree_flatten(aux)
-                static["leaves"] = leaves
-                tensors = [leaf for leaf in leaves if isinstance(leaf, torch.Tensor)]
-                return r.reshape(-1), (r.reshape(-1), tensors)
+                return r.reshape(-1), (r.reshape(-1), aux_tensors.split(out[1]))
             return r.reshape(-1), (r.reshape(-1),)
 
-        def rebuild(tensors):
-            it = iter(tensors)
-            leaves = [next(it) if isinstance(leaf, torch.Tensor) else leaf for leaf in static["leaves"]]
-            return pytree.tree_unflatten(leaves, static["spec"])
+        rebuild = aux_tensors.join
 
         with quiet_jvp_warnings():
             if jacobian_mode == "products":
@@ -165,13 +156,7 @@ def residual_model(
                     plus = manifold.plus
                     J, extra = torch.func.jacfwd(lambda d: flat(plus(x, d)), has_aux=True)(delta)
         r, aux = extra[0], (rebuild(extra[1]) if has_aux else None)
-        if J.dtype != r.dtype:
-            # pytorch/pytorch#207479: under jacfwd, a 0-d float32 tensor combined with a Python scalar (as in
-            # 1e4 * x[0] * x[1] - 1.0) gets a float64 tangent, so J comes out float64 for float32 residuals and the
-            # products with r fail. The float64 tangent is only more precise: cast it to the residuals' dtype.
-            # Remove when #207479 is fixed in a PyTorch release (see docs/contributing.md).
-            J = J.to(r.dtype)
-        return weighted_model(r, J, aux)
+        return weighted_model(r, jacobian_in_dtype_of(J, r), aux)
 
     def model_from_products(flat, point, rebuild):
         evaluation = torch.func.vjp(flat, point, has_aux=True)
@@ -206,9 +191,10 @@ def residual_model(
 
     def _model_from_jac(x):
         assert jac is not None
+        x_jac = x.clone()  # jac's own copy of the point, taken before residual_fun can write into x
         out = residual_fun(x)
         r = _residuals(out, has_aux).reshape(-1)
-        J = jac(x)
+        J = jac(x_jac)
         n = x.numel() if manifold is None else manifold.tangent_size(x)
         if tuple(J.shape) != (r.numel(), n):
             raise ValueError(
@@ -218,6 +204,39 @@ def residual_model(
         return weighted_model(r, J, out[1] if has_aux else None)
 
     return system
+
+
+class AuxTensors:
+    """The tensor leaves of an ``aux`` and the rest, for autodiff that passes only tensors through ``has_aux``.
+
+    :func:`torch.func.jacfwd` and :func:`torch.func.jvp` carry an auxiliary output only if it is made of tensors:
+    :meth:`split` gives them its tensor leaves and keeps the structure and the other leaves, and :meth:`join` puts the
+    tensors that come back in place (each through ``take``, which a batched Jacobian uses to keep its first rows).
+    """
+
+    def __init__(self):
+        self.leaves: list[Any] = []
+        self.spec: Any = None
+
+    def split(self, aux: Any) -> list[torch.Tensor]:
+        self.leaves, self.spec = pytree.tree_flatten(aux)
+        return [leaf for leaf in self.leaves if isinstance(leaf, torch.Tensor)]
+
+    def join(self, tensors: Sequence[torch.Tensor], take: Callable[[torch.Tensor], torch.Tensor] = lambda t: t) -> Any:
+        it = iter(tensors)
+        leaves = [take(next(it)) if isinstance(leaf, torch.Tensor) else leaf for leaf in self.leaves]
+        return pytree.tree_unflatten(leaves, self.spec)
+
+
+def jacobian_in_dtype_of(J: torch.Tensor, r: torch.Tensor) -> torch.Tensor:
+    """``J`` cast to the dtype of the residuals ``r``, where forward-mode autodiff made it wider.
+
+    pytorch/pytorch#207479: under jacfwd (and jvp), a 0-d float32 tensor combined with a Python scalar (as in
+    1e4 * x[0] * x[1] - 1.0) gets a float64 tangent, so J comes out float64 for float32 residuals and the products with
+    r fail. The float64 tangent is only more precise: cast it to the residuals' dtype. Remove when #207479 is fixed in a
+    PyTorch release (see docs/contributing.md).
+    """
+    return J if J.dtype == r.dtype else J.to(r.dtype)
 
 
 def _transposed_product(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:

@@ -50,6 +50,9 @@ class IterationInfo:
             ``zh_eta=0`` recover ordinary Armijo and report ``fun``).
             Other solvers and wrappers report ``fun`` (some SciPy methods can be non-monotone).
         n_linear_iter (int): iterations reported by built-in iterative linear solves so far.
+        problem (int or None): in a batched run (:func:`piazzi.least_squares_batched`), the row of ``x0`` of the
+            problem this iteration belongs to, whose own iteration and counts the other fields give; ``None`` for a
+            single problem.
     """
 
     iteration: int
@@ -63,6 +66,7 @@ class IterationInfo:
     n_system: int = 0
     best_fun: torch.Tensor | None = None
     n_linear_iter: int = 0
+    problem: int | None = None
 
     def __post_init__(self):
         if self.best_fun is None:
@@ -186,12 +190,16 @@ class OptimizeResult:
         return _evaluation_cost(self, fun, fun_grad, system)
 
 
-def _evaluation_cost(
-    counts: IterationInfo | OptimizeResult, fun: float, fun_grad: float, system: float | None
-) -> float:
+def _evaluation_cost(counts: Any, fun: float, fun_grad: float, system: float | None, size: int | None = None) -> Any:
+    """``fun * n_fun + fun_grad * n_fun_grad + system * n_system`` of ``counts``.
+
+    A float for one run's counts, a tensor for counts per problem. ``system=None`` is ``1 + size``, the entries of one
+    point (``x.numel()`` by default).
+    """
     if system is None:
-        system = 1.0 + counts.x.numel()
-    return float(fun * counts.n_fun + fun_grad * counts.n_fun_grad + system * counts.n_system)
+        system = 1.0 + (counts.x.numel() if size is None else size)
+    cost = fun * counts.n_fun + fun_grad * counts.n_fun_grad + system * counts.n_system
+    return cost if isinstance(cost, torch.Tensor) else float(cost)
 
 
 Callback = Callable[[IterationInfo], "bool | None"]

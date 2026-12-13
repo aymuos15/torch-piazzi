@@ -121,9 +121,18 @@ def robust_cost(r: torch.Tensor, loss: Loss = "linear", f_scale: float = 1.0) ->
         tensor(1.4000)
     """
     check_loss(loss, f_scale, curvature=None)
+    return robust_cost_rows(r.reshape(-1), loss, f_scale)
+
+
+def robust_cost_rows(r: torch.Tensor, loss: Loss, f_scale: float) -> torch.Tensor:
+    """:func:`robust_cost` of each row of ``r`` (its last dimension), without checking ``loss``.
+
+    For residuals of shape ``(m,)`` a scalar, as :func:`robust_cost` gives (which calls it on the flattened residuals),
+    and for a batch of shape ``(k, m)`` one cost per row, as a batched least-squares run needs.
+    """
     z = (r / f_scale) ** 2
     rho = loss(z) if callable(loss) else LOSSES[loss](z)[0]
-    return 0.5 * f_scale**2 * rho.sum()
+    return 0.5 * f_scale**2 * rho.sum(-1)
 
 
 def robust_weights(
@@ -188,11 +197,12 @@ def robust_terms(
     """The cost, ``rho'(z)`` and the curvature weights ``w`` of a robust loss for residuals ``r`` of shape ``(m,)``.
 
     ``rho'`` weights the gradient ``J^T (rho' * r)`` and ``w`` the curvature ``J^T diag(w) J``, as in
-    :func:`robust_weights`, which builds the weighted pair from them.
+    :func:`robust_weights`, which builds the weighted pair from them. For a batch of residuals of shape ``(k, m)``, the
+    cost is one per row (of shape ``(k,)``), as a batched least-squares run needs.
     """
     check_loss(loss, f_scale, curvature=curvature)
     z = (r / f_scale) ** 2
     rho, d1, d2 = rho_and_derivatives(z, loss)
-    cost = 0.5 * f_scale**2 * rho.sum()
+    cost = 0.5 * f_scale**2 * rho.sum(-1)
     w = d1 if curvature == "irls" else (d1 + 2 * d2 * z).clamp(min=torch.finfo(r.dtype).eps)
     return cost, d1, w

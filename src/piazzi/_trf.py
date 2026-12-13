@@ -26,6 +26,7 @@ from ._evaluation import SystemEvaluator
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._manifolds import Manifold
 from ._progress import with_progress
+from ._requests import Requests, solver
 from ._results import Callback, OptimizeResult, RunReport
 from ._sparse import all_finite, is_sparse
 from ._stopping import (
@@ -159,6 +160,7 @@ def _solve_more(lam, V, gt, radius, alpha0, rtol=0.01, max_iter=10):
         return -V @ (gt / gt.norm()) * radius, None
 
 
+@solver
 def trf(
     system: Callable,
     x0: torch.Tensor,
@@ -182,7 +184,7 @@ def trf(
     linear_solver: LinearSolver | str | None = None,
     callback: Callback | None = None,
     verbose: bool | int = False,
-) -> OptimizeResult:
+) -> Requests[OptimizeResult]:
     """Trust Region Reflective on user-supplied normal equations, with optional bound constraints.
 
     Minimises a loss given its gradient ``g`` and a curvature model ``H`` (usually ``J^T J``) at each
@@ -306,6 +308,8 @@ def trf(
         - :func:`piazzi.least_squares`: the high-level interface, which runs this method with
           ``method="trf"`` and ``bounds``.
         - :func:`piazzi.dogleg`: Powell's trust-region method, with bounds in rectangular mode.
+        - :func:`piazzi.least_squares_batched` and :func:`piazzi.least_squares_system_batched`: many independent
+          problems, each running this method, with ``method="trf"``.
 
     Example::
 
@@ -336,7 +340,7 @@ def trf(
     evaluator = SystemEvaluator(
         system, value_fun, run, has_aux=has_aux, solve_device=solve_device, solve_dtype=solve_dtype, require_h="trf"
     )
-    eval_sys, eval_trial = evaluator.system, evaluator.trial
+    eval_sys, eval_trial = evaluator.request_system, evaluator.request_trial
 
     def host(t):
         return transfer(t, solve_device, solve_dtype)
@@ -487,7 +491,7 @@ def trf(
                 return r, r_h, -r_value
             return ag, ag_h, -ag_value
 
-    f, aux, mc = eval_sys(x)
+    f, aux, mc = yield from eval_sys(x)
     if (verdict := start_verdict(f, mc.g.numel())) is not None:
         return result(0, *verdict)
     if tr_solver == "exact" and mc._is_sparse:  # the layout is only known once the system has been evaluated
@@ -533,9 +537,9 @@ def trf(
         elif manifold is not None and not torch.isfinite(x_new).all():
             f_new, mc_new = f.new_full((), math.inf), None
         elif rejections == 0 and full_first:
-            f_new, aux_new, mc_new = eval_sys(x_new)
+            f_new, aux_new, mc_new = yield from eval_sys(x_new)
         else:
-            f_new, aux_new, mc_new = eval_trial(x_new)
+            f_new, aux_new, mc_new = yield from eval_trial(x_new)
         fn = f_new.item()
         finite = math.isfinite(fn)
         short = step.abs().max().item() < step_tol
@@ -549,7 +553,7 @@ def trf(
             # A value-only trial on a manifold is checked against the system's loss before it is accepted. The system
             # computes the loss on another code path than value_fun: within the rounding noise it is the same decrease,
             # and rejecting it would throw away the evaluation of the system.
-            f_new, aux_new, mc_new = eval_sys(x_new)
+            f_new, aux_new, mc_new = yield from eval_sys(x_new)
             fn = f_new.item()
             finite = math.isfinite(fn)
             accept = finite and fn <= f_val + rounding_noise(f_val, f.dtype)
@@ -574,7 +578,7 @@ def trf(
         if accept:
             f_next = fn
             if mc_new is None:
-                f_new, aux_new, mc_new = eval_sys(x_new)
+                f_new, aux_new, mc_new = yield from eval_sys(x_new)
                 f_next = f_new.item()
             d_gn = model.distance
             converged = d_gn is not None and step_small(d_gn, x, manifold, step_tol, xtol)

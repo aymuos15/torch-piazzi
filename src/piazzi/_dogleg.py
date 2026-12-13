@@ -20,6 +20,7 @@ from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold, rescales_vectors
 from ._progress import with_progress
+from ._requests import Requests, solver
 from ._results import Callback, OptimizeResult, RunReport
 from ._sparse import all_finite, matvec
 from ._stopping import below_noise, rounding_noise, step_small, unmoved
@@ -88,6 +89,7 @@ def _traditional_step(gs, gns, alpha, radius):
     return a + beta * ba
 
 
+@solver
 def dogleg(
     system: Callable,
     x0: torch.Tensor,
@@ -115,7 +117,7 @@ def dogleg(
     linear_solver: LinearSolver | str | None = None,
     callback: Callback | None = None,
     verbose: bool | int = False,
-) -> OptimizeResult:
+) -> Requests[OptimizeResult]:
     """Powell's dog-leg trust-region method on user-supplied normal equations.
 
     Minimises a loss given its gradient ``g`` and a curvature model ``H`` (usually
@@ -323,6 +325,8 @@ def dogleg(
         - :func:`piazzi.gauss_newton`: Gauss-Newton and Levenberg-Marquardt on the same systems.
         - :func:`piazzi.least_squares`: the high-level interface, which runs this method with
           ``method="dogleg"``.
+        - :func:`piazzi.least_squares_batched` and :func:`piazzi.least_squares_system_batched`: many independent
+          problems, each running this method, with ``method="dogleg"``.
 
     Example::
 
@@ -406,6 +410,7 @@ def dogleg(
             curvature = torch.dot(u, product(u)).item()
             self.alpha = g_norm2 / curvature if curvature > 0 else math.inf
             self.gn = self.gn_pred = self.gns = None
+            self.took_gn = False  # whether the last step() returned the Gauss-Newton step
             self.mu_used = math.inf
             while mu_state[0] < MAX_MU:
                 d = solve(mc, mu_state[0] * ridge_unit)
@@ -455,6 +460,9 @@ def dogleg(
                     ss = self.subspace.step(self.gs, radius)
             if ss is None:
                 ss = _traditional_step(self.gs, self.gns, self.alpha, radius)
+            # Whether the step is the Gauss-Newton step itself (inside the region): ss / scale need not equal gn to the
+            # last bit with Marquardt damping, so this is told by identity, not by comparing the tensors.
+            self.took_gn = self.gns is not None and ss is self.gns
             return ss / self.scale, ss.norm().item()
 
         def steepest_step(self, radius):
@@ -580,25 +588,38 @@ def dogleg(
                 assert model.gn_pred is not None  # set with the Gauss-Newton step that d_gn is
                 if below_noise(model.gn_pred, fn, f_val, trial.dtype):
                     return True, (True, "predicted decrease below rounding noise")
+                # The trial was the Gauss-Newton step itself, inside the region, and that step, the estimate of the
+                # distance to the minimiser, is below step_tol: the evidence that ends a run after an accepted step,
+                # here at the current point, which is checked. Its loss changed by no more than the model's own
+                # prediction and the rounding noise, which cannot tell the two points apart. Without this, every later
+                # trial was the same point (it lies inside the shrinking radius) and the run spent max_rejections
+                # there: at a float64 minimiser whose Gauss-Newton step (1e-9) raised the loss by 2.8e-18 against a
+                # noise of 2.6e-18 and a prediction of 3.3e-18, "too many rejected steps in a row", unconverged.
+                gn_trial = not trial.clipped and model.took_gn
+                flat = fn - f_val <= rounding_noise(f_val, trial.dtype) + abs(model.gn_pred)
+                if gn_trial and flat and step_small(d_gn, x, manifold, step_tol, xtol):
+                    return True, (True, "step below step_tol")
             return True, None
 
-    return trust_region(
-        DoglegStrategy(),
-        run,
-        evaluator,
-        x,
-        manifold=manifold,
-        limits=limits,
-        projected=projected,
-        max_iter=max_iter,
-        max_rejections=max_rejections,
-        max_line_search_iter=max_line_search_iter,
-        first_trial=first_trial,
-        min_gain=min_gain,
-        step_tol=step_tol,
-        ftol=ftol,
-        gtol=gtol,
-        monotone=False,
-        solve_device=solve_device,
-        solve_dtype=solve_dtype,
+    return (
+        yield from trust_region(
+            DoglegStrategy(),
+            run,
+            evaluator,
+            x,
+            manifold=manifold,
+            limits=limits,
+            projected=projected,
+            max_iter=max_iter,
+            max_rejections=max_rejections,
+            max_line_search_iter=max_line_search_iter,
+            first_trial=first_trial,
+            min_gain=min_gain,
+            step_tol=step_tol,
+            ftol=ftol,
+            gtol=gtol,
+            monotone=False,
+            solve_device=solve_device,
+            solve_dtype=solve_dtype,
+        )
     )
