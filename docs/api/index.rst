@@ -21,6 +21,7 @@ SciPy-style entry points: give residuals or a scalar objective, choose the metho
    least_squares_batched
    least_squares_system_batched
    minimize
+   minimize_batched
    finite_difference
 
 The methods :func:`minimize` knows by name are in :data:`MINIMIZE_METHODS`.

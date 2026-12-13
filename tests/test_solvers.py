@@ -1,6 +1,5 @@
 import concurrent.futures
 import multiprocessing
-import os
 import warnings
 
 import pytest
@@ -324,29 +323,66 @@ def lbfgs_registration(seed, transform):
     return res, T_true
 
 
-def sweep_failure(case):
-    """``None`` if the run converged at the minimiser, else what went wrong."""
-    transform, seed = case
-    torch.set_num_threads(1)  # one run per process: the pool is the parallelism
+# The orders of TRANSFORMS, for a batch of poses (k, 3, 3) and (k, 3) and point sets (k, 30, 3).
+BATCHED_TRANSFORMS = {
+    "matmul": lambda P, R, t: P @ R.mT + t[:, None],
+    "einsum": lambda P, R, t: torch.einsum("kij,knj->kni", R, P) + t[:, None],
+    "transposed": lambda P, R, t: (R @ P.mT).mT + t[:, None],
+    "elementwise": lambda P, R, t: (P[:, :, None, :] * R[:, None]).sum(-1) + t[:, None],
+}
+
+
+def sweep_failures(transform, seeds=range(1000)):
+    """The runs of one order, as one batched minimisation: what went wrong in those not at the minimiser.
+
+    Each problem is ``registration(seed)``'s, but all share one pivot (``SE3`` takes one), the mean of the points
+    before the perturbation: the problems are those of the single runs up to that ulp-sized change of the pivot.
+    """
+    torch.set_num_threads(1)  # one order per process: the pool is the parallelism
+    seeds = list(seeds)
+    g = torch.Generator().manual_seed(0)
+    P0 = 5 * torch.randn(30, 3, generator=g, dtype=torch.float64) + torch.tensor([100.0, 80.0, -60.0])
+    T_true = piazzi.se3_exp(torch.tensor([3.0, -2.0, 5.0, 0.9, -1.2, 0.6], dtype=torch.float64))
+    P = torch.stack(
+        [P0.float() + 1e-5 * torch.randint(-1, 2, P0.shape, generator=torch.Generator().manual_seed(s)) for s in seeds]
+    )
+    Q = (P.double() @ T_true[:3, :3].T + T_true[:3, 3]).float()
+    apply = BATCHED_TRANSFORMS[transform]
+
+    def loss(T, P, Q):
+        r = apply(P, T[:, :3, :3], T[:, :3, 3]) - Q
+        return 0.5 * r.reshape(len(T), -1).square().sum(-1)
+
+    x0 = torch.eye(4).expand(len(P), 4, 4).clone()
     with warnings.catch_warnings():  # pytest's filterwarnings = ["error"] does not reach the workers
         warnings.simplefilter("error")
-        res, T_true = lbfgs_registration(seed, transform)
-    error = (res.x.double() - T_true).abs().max().item()
-    return None if res.converged and error <= 1e-3 else (transform, seed, res.message, f"{error:.1e}")
+        res = piazzi.minimize_batched(
+            loss,
+            x0,
+            args=(P, Q),
+            manifold=piazzi.SE3(pivot=P0.float().mean(0)),
+            options={"max_iter": 2000, "step_tol": 1e-6},
+        )
+    error = (res.x.double() - T_true).abs().amax((-2, -1))
+    bad = torch.nonzero(~(res.converged & (error <= 1e-3))).flatten().tolist()
+    return [(transform, seeds[i], res.message[i], f"{error[i]:.1e}") for i in bad]
 
 
 @pytest.mark.slow
 def test_float32_registration_sweep_converges():
-    """The rate behind #131, on any platform: 1,000 seeds for each order of computing the residual
-    (about 9 minutes of CPU, spread over at most 8 processes, each of which loads torch). Before the
-    fix, 12 of these 4,000 runs ended "line search failed" at the minimiser on macOS arm64 (at least
-    one per order), and 1 after the first half of it (the failed-search verdict, without skipping
-    noise-made curvature pairs). A converged run must also be at the minimiser."""
-    cases = [(transform, seed) for transform in TRANSFORMS for seed in range(1000)]
+    """The rate behind #131, on any platform: 1,000 seeds for each order of computing the residual, each order one
+    batched run of 1,000 problems (``minimize_batched``, about 4 minutes of CPU, one process per order, against 9 for
+    the runs one at a time). Before the fix, 12 of these 4,000 runs ended "line search failed" at the minimiser on
+    macOS arm64 when run one at a time (at least one per order), and 1 after the first half of it (the failed-search
+    verdict, without skipping noise-made curvature pairs). Batched, with both halves of the fix taken out, 15 of them
+    do on macOS arm64 (seeds 446, 496, 654 and 899 "line search failed twice in a row" at the minimiser, and 377 at
+    max_iter far from it, in three of the four orders): the batch fails other seeds than the single runs did (it shares
+    one pivot, from which each single run's differs by an ulp, and rounds its reductions in its own way), at the
+    same rate. The seed-targeted tests above keep the single-problem
+    path. A converged run must also be at the minimiser."""
     context = multiprocessing.get_context("spawn")  # fork is unsafe once torch has started its threads
-    workers = min(os.cpu_count() or 1, 8)
-    with concurrent.futures.ProcessPoolExecutor(workers, mp_context=context) as pool:
-        failures = [f for f in pool.map(sweep_failure, cases, chunksize=50) if f is not None]
+    with concurrent.futures.ProcessPoolExecutor(len(TRANSFORMS), mp_context=context) as pool:
+        failures = [f for found in pool.map(sweep_failures, TRANSFORMS) for f in found]
     assert not failures, failures
 
 

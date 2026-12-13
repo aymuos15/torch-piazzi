@@ -29,7 +29,8 @@ import torch
 from problems import SCALAR_PROBLEMS, rosen
 
 import piazzi
-from piazzi._line_search import hager_zhang_search
+from piazzi._line_search import hager_zhang_steps
+from piazzi._requests import drive
 
 DELTA, SIGMA, EPSILON = 0.1, 0.9, 1e-6
 
@@ -45,7 +46,7 @@ def search(phi, c, *, delta=DELTA, sigma=SIGMA, epsilon=EPSILON, max_ls=50, t_ma
         return torch.tensor(f, dtype=dtype), None, torch.tensor([df], dtype=dtype)
 
     f0, df0 = phi(0.0)
-    out = hager_zhang_search(
+    steps = hager_zhang_steps(
         torch.zeros(1, dtype=dtype),
         f0,
         torch.tensor([df0], dtype=dtype),
@@ -60,10 +61,9 @@ def search(phi, c, *, delta=DELTA, sigma=SIGMA, epsilon=EPSILON, max_ls=50, t_ma
         sigma,
         epsilon,
         max_ls,
-        eval_full,
         lambda _m, x, delta_x: x + delta_x,
     )
-    return out, tried, (f0, df0)
+    return drive(steps, eval_full), tried, (f0, df0)
 
 
 def is_exact_wolfe(t, f_t, df_t, f0, df0, delta=DELTA, sigma=SIGMA):

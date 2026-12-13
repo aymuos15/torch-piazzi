@@ -14,6 +14,7 @@ setting.
 .. autofunction:: least_squares_batched
 .. autofunction:: least_squares_system_batched
 .. autofunction:: minimize
+.. autofunction:: minimize_batched
 .. autofunction:: finite_difference
 
 .. py:data:: MINIMIZE_METHODS

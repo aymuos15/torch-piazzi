@@ -45,6 +45,7 @@ The Ceres tests are under this licence:
 """
 
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -52,6 +53,7 @@ from problems import SCALAR_PROBLEMS, rosen
 
 import piazzi
 from piazzi import _line_search
+from piazzi._requests import drive
 
 SEARCHES = ["armijo", "strong_wolfe", "hager_zhang"]
 OPTIONS = {"max_iter": 500, "step_tol": 1e-12}
@@ -114,8 +116,15 @@ def test_armijo_checks_first_trial_resolution_only_on_failure(
         checked.append(trial.item())
         return True
 
+    def now(f):  # an evaluation that a test answers at once, as requests that need no driver
+        def requests(*args):
+            return f(*args)
+            yield
+
+        return requests
+
     monkeypatch.setattr(_line_search, "unmoved", check_resolution)
-    *_, first_unmoved, search_ok = _line_search.armijo_search(
+    search = _line_search.armijo_search(
         x=torch.zeros(1),
         f_val=1.0,
         d=torch.ones(1),
@@ -125,13 +134,16 @@ def test_armijo_checks_first_trial_resolution_only_on_failure(
         manifold=None,
         c1=1e-4,
         max_backtracks=1,
-        eval_trial=eval_trial,
-        eval_value=eval_value,
-        accept=lambda pending: pending,
-        reject=lambda pending: None,
+        evaluator=SimpleNamespace(
+            request_trial=now(eval_trial),
+            request_value=now(eval_value),
+            request_gradient=now(lambda x, pending: pending),
+            reject=lambda pending: None,
+            has_value_fun=use_value_fun,
+        ),
         retract=lambda manifold, x, step: x + step,
-        value_fun=eval_value if use_value_fun else None,
     )
+    *_, first_unmoved, search_ok = drive(search, lambda request: None)
     assert len(trial_calls) == (1 if use_value_fun else len(losses))
     assert len(value_calls) == (len(losses) - 1 if use_value_fun else 0)
     assert search_ok is expected_ok
@@ -322,7 +334,7 @@ def test_strong_wolfe_and_armijo_both_converge_on_rosenbrock():
 def test_strong_wolfe_budget_exhausted_while_expanding_keeps_the_better_point():
     # One extra trial: the first trial (t=1) satisfies Armijo but not curvature; the expansion
     # trial goes back up. The search must return the first trial, not the worse last one.
-    from piazzi._line_search import wolfe_search
+    from piazzi._line_search import wolfe_steps
 
     def f(t):
         return -0.2 if t == 1.0 else -0.05
@@ -333,7 +345,7 @@ def test_strong_wolfe_budget_exhausted_while_expanding_keeps_the_better_point():
         return torch.tensor(f(t), dtype=torch.float64), None, torch.tensor([-0.5], dtype=torch.float64)
 
     x = torch.zeros(1, dtype=torch.float64)
-    out = wolfe_search(
+    steps = wolfe_steps(
         x,
         0.0,
         torch.tensor([-1.0], dtype=torch.float64),
@@ -347,10 +359,9 @@ def test_strong_wolfe_budget_exhausted_while_expanding_keeps_the_better_point():
         1e-4,
         0.1,
         1,
-        eval_full,
         lambda _m, x, delta: x + delta,
     )
-    x_new, f_new, _, _, t, _, _, ok = out
+    x_new, f_new, _, _, t, _, _, ok = drive(steps, eval_full)
     assert ok and t == 1.0 and f_new.item() == -0.2 and x_new.item() == 1.0
 
 
