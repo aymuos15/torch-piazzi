@@ -114,6 +114,26 @@ class SystemEvaluator:
         return self.finish_value(xv, loss)
 
 
+def tangent_leaf(
+    x: torch.Tensor, manifold: Any, shape: torch.Size, batch: int | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The variable to differentiate a scalar objective with respect to, and the point to pass to it (its own copy).
+
+    ``x`` is one problem's flat point, of shape ``(n,)``, or with ``batch=k`` the points of ``k`` problems, of shape
+    ``(k, *shape)``. The variable is the point itself or, on a manifold, the tangent step ``delta = 0`` of
+    ``manifold.plus(x, delta)`` (one batched ``plus`` for ``k`` points); the point has the shape ``shape`` (or
+    ``(k, *shape)``). Shared by single runs (:class:`ScalarEvaluator`) and batched ones, so that both take the same
+    gradient.
+    """
+    lead = () if batch is None else (batch,)
+    base = x.detach().clone().reshape(*lead, -1)
+    if manifold is None:
+        var = base.reshape(*lead, *shape).requires_grad_(True)
+        return var, var
+    var = base.new_zeros(*lead, manifold.tangent_size(base if batch is None else base[0])).requires_grad_(True)
+    return var, manifold.plus(base, var).reshape(*lead, *shape)
+
+
 class ScalarEvaluator:
     """Evaluations of a scalar objective ``fun`` (with its gradient from autograd) and of its ``value_fun``.
 
@@ -142,15 +162,6 @@ class ScalarEvaluator:
         self._has_aux = has_aux
         self._manifold = manifold
 
-    def _leaf(self, xv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """The variable to differentiate with respect to, and the point to pass to ``fun`` (its own copy)."""
-        base = xv.detach().clone()
-        if self._manifold is None:
-            var = base.reshape(self._shape).requires_grad_(True)
-            return var, var
-        var = base.new_zeros(self._manifold.tangent_size(base)).requires_grad_(True)
-        return var, self._manifold.plus(base, var).reshape(self._shape)
-
     def call(self, request: Evaluation) -> Any:
         """The raw output for ``request`` from the user's functions: the answer of a single-problem run."""
         if request.kind == GRADIENT:
@@ -161,7 +172,7 @@ class ScalarEvaluator:
             with torch.no_grad():
                 return self._value_fun(request.x.reshape(self._shape).clone())
         with torch.enable_grad():
-            var, point = self._leaf(request.x)
+            var, point = tangent_leaf(request.x, self._manifold, self._shape)
             loss, aux = split_aux(self._fun(point), self._has_aux)
             if request.kind == TRIAL:
                 return loss, aux, (loss, var)

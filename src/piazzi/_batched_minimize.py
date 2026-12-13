@@ -20,19 +20,19 @@ from ._batched import (
     BatchedOptimizeResult,
     Deferred,
     _bounds_of_problems,
-    _check_args,
+    _check_losses,
     _not_called,
-    _per_problem,
-    _row_callback,
-    _stack,
-    _to_state,
-    run_batched,
+    _ProblemScales,
+    _scales_of_problems,
+    _solve_batch,
+    _start_batch,
+    _value_replies,
 )
+from ._evaluation import tangent_leaf
 from ._hzcg import hzcg
 from ._lbfgs import bfgs, lbfgs
-from ._manifolds import Euclidean, Manifold, Scaled, XScale
-from ._progress import start_batched_run, with_progress
-from ._requests import FUN_GRAD, TRIAL, VALUE, requests_of
+from ._manifolds import Manifold, XScale
+from ._requests import FUN_GRAD, TRIAL, VALUE
 from ._results import Callback
 from ._tensors import detach_tree, split_aux, transfer
 
@@ -43,23 +43,15 @@ BATCHED_MINIMIZE_METHODS = ("lbfgs", "bfgs", "hzcg")
 _SOLVERS = {"lbfgs": lbfgs, "bfgs": bfgs, "hzcg": hzcg}
 
 
-def _losses(out: Any, has_aux: bool, k: int) -> tuple[torch.Tensor, Any]:
-    """The losses of a call, of shape ``(k,)``, and its auxiliary output."""
-    loss, aux = split_aux(out, has_aux)
-    if not isinstance(loss, torch.Tensor) or loss.shape != (k,):
-        shape = tuple(loss.shape) if isinstance(loss, torch.Tensor) else type(loss).__name__
-        raise ValueError(f"fun called on {k} points must return losses of shape ({k},), not {shape}")
-    return loss, aux
-
-
 class _ScalarAnswer:
     """The answers of a batched minimisation: values and gradients, trials with deferred gradients, and value_fun.
 
     ``fun`` and ``value_fun`` run on the device of ``x0``; the losses, gradients and auxiliary outputs of a call are
     split into one reply per row, the losses and gradients moved to ``state_device`` (where the problems' states are)
     in one transfer each. The gradient is taken with respect to the points, or on a manifold with respect to tangent
-    steps from them (zero) through one batched ``plus``, and multiplied by each problem's ``x_scale``: the gradient in
-    the scaled coordinates that each problem's solver works in.
+    steps from them (zero) through one batched ``plus`` (:func:`~piazzi._evaluation.tangent_leaf`, as single runs),
+    and multiplied by each problem's ``x_scale``: the gradient in the scaled coordinates that each problem's solver
+    works in.
     """
 
     def __init__(
@@ -70,43 +62,22 @@ class _ScalarAnswer:
         has_aux: bool,
         manifold: Manifold | None,
         shape: torch.Size,
-        scale: torch.Tensor | None,
-        per_problem_scale: bool,
-        state_device: torch.device | str,
+        scales: _ProblemScales | None,
+        state_device: torch.device,
     ):
         self.fun = fun
         self.value_fun = value_fun
         self.has_aux = has_aux
         self.manifold = manifold
         self.shape = shape
-        self.scale = scale
-        self.per_problem_scale = per_problem_scale
+        self.scales = scales
         self.state_device = state_device
-
-    def _split_args(self, chunk_args: tuple) -> tuple[tuple, torch.Tensor | None]:
-        if self.per_problem_scale:
-            return chunk_args[:-1], chunk_args[-1]
-        return chunk_args, self.scale
-
-    def _leaf(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        k = x.shape[0]
-        if self.manifold is None:
-            var = x.detach().clone().requires_grad_(True)
-            return var, var
-        flat = x.detach().reshape(k, -1)
-        var = flat.new_zeros(k, self.manifold.tangent_size(flat[0])).requires_grad_(True)
-        return var, self.manifold.plus(flat, var).reshape(k, *self.shape)
 
     def _gradients(self, grad: torch.Tensor, scale: torch.Tensor | None) -> list[torch.Tensor]:
         g = grad.detach().reshape(grad.shape[0], -1)
         if scale is not None:
             g = g * transfer(scale, g.device, g.dtype)  # a scalar, (n,) shared, or (k, n) for the call's problems
         return list(g.to(self.state_device, copy=True).unbind())
-
-    def _host(self, loss: torch.Tensor) -> list[torch.Tensor]:
-        # Copied: the losses stay in their dtype, on the side of the problems' states, and a function may reuse its
-        # output buffer.
-        return list(loss.detach().to(self.state_device, copy=True).unbind())
 
     def _aux_rows(self, aux: Any, k: int) -> list[Any]:
         if not self.has_aux:
@@ -116,35 +87,35 @@ class _ScalarAnswer:
 
     def __call__(self, kind: str, x: torch.Tensor, chunk_args: tuple) -> tuple[list[Any], Deferred | None]:
         k = x.shape[0]
-        user_args, scale = self._split_args(chunk_args)
+        user_args, scale = (chunk_args, None) if self.scales is None else self.scales.split(chunk_args)
         if kind == VALUE:
             assert self.value_fun is not None  # a value request is only made with a value_fun
             with torch.no_grad():
-                out = self.value_fun(x, *user_args)
-            loss = out[0] if isinstance(out, tuple) else out
-            if not isinstance(loss, torch.Tensor) or loss.shape != (k,):
-                shape = tuple(loss.shape) if isinstance(loss, torch.Tensor) else type(loss).__name__
-                raise ValueError(
-                    f"a batched value_fun called on {k} points must return losses of shape ({k},), not {shape}"
-                )
-            return self._host(loss), None
+                return _value_replies(self.value_fun(x, *user_args), k, self.state_device), None
         assert kind in (FUN_GRAD, TRIAL), kind
         with torch.enable_grad():
-            var, point = self._leaf(x)
-            loss, aux = _losses(self.fun(point, *user_args), self.has_aux, k)
+            var, point = tangent_leaf(x, self.manifold, self.shape, k)
+            loss, aux = split_aux(self.fun(point, *user_args), self.has_aux)
+            loss = _check_losses(loss, k, "fun")
             grad = torch.autograd.grad(loss.sum(), var)[0] if kind == FUN_GRAD else None
-        losses, auxes = self._host(loss), self._aux_rows(aux, k)
+        # Copied: the losses stay in their dtype, on the side of the problems' states, and a function may reuse its
+        # output buffer.
+        losses = list(loss.detach().to(self.state_device, copy=True).unbind())
+        auxes = self._aux_rows(aux, k)
         if grad is not None:
             return list(zip(losses, auxes, self._gradients(grad, scale), strict=True)), None
         call = object()  # marks the trials of this call: their gradients come from its graph, before the next call
         replies = [(losses[j], auxes[j], (call, j)) for j in range(k)]
 
-        def deferred(positions: list[int]) -> list[torch.Tensor]:
+        def deferred(handles: list[Any]) -> list[torch.Tensor]:
+            if any(handle[0] is not call for handle in handles):
+                raise RuntimeError("a gradient request must come right after its trial, in the same call")
+            positions = [handle[1] for handle in handles]
             with torch.enable_grad():
                 (grad,) = torch.autograd.grad(loss[positions].sum(), var)
-            rows = grad[positions]
-            row_scale = scale[positions] if self.per_problem_scale and scale is not None else scale
-            return self._gradients(rows, row_scale)
+            per_problem = self.scales is not None and self.scales.per_problem
+            row_scale = scale[positions] if per_problem and scale is not None else scale
+            return self._gradients(grad[positions], row_scale)
 
         return replies, deferred
 
@@ -255,12 +226,6 @@ def minimize_batched(
     """
     if method not in BATCHED_MINIMIZE_METHODS:
         raise ValueError(f"method must be one of {BATCHED_MINIMIZE_METHODS} in a batched run, not {method!r}")
-    if not isinstance(x0, torch.Tensor) or not x0.is_floating_point() or x0.dim() < 1:
-        raise TypeError("x0 must be a floating-point tensor of shape (B, *shape), one starting point per row")
-    if x0.shape[0] == 0:
-        raise ValueError("x0 must hold at least one problem (B >= 1)")
-    if max_batch is not None and not (isinstance(max_batch, int) and max_batch >= 1):
-        raise ValueError("max_batch must be a positive integer or None")
     options = dict(options or {})
     for name in ("fun", "x0", "args", "has_aux", "manifold", "x_scale", "bounds", "callback", "verbose"):
         if name in options:
@@ -270,67 +235,42 @@ def minimize_batched(
         raise ValueError("hzcg does not take a value_fun")
     if bounds is not None and method != "lbfgs":
         raise ValueError(f"bounds need method='lbfgs' (L-BFGS-B), not {method!r}")
-    # One printer for the whole batch, so that its header comes once; each problem's rows carry info.problem.
-    callback = with_progress(callback, verbose)
-    start_batched_run(callback)  # a printer reused from an earlier run prints this run's header
-    batch, shape, device = x0.shape[0], x0.shape[1:], x0.device
-    state_device = torch.device(state_device)
-    if state_device.type == "mps" and x0.dtype == torch.float64:
-        raise ValueError("state_device is MPS, which has no float64: pass x0 in float32, or keep the state elsewhere")
-    args = _check_args(args, batch)
-    problem_bounds = _bounds_of_problems(bounds, batch, shape, state_device)
+    callback, args, state_device = _start_batch(x0, args, max_batch, callback, verbose, state_device)
+    batch, shape = x0.shape[0], x0.shape[1:]
     # Per-problem scales go to each problem's solver, which builds its own scaled manifold as a single run does, and
     # travel with args (as their last entry) so that a call's gradients are rescaled with its problems' scales.
-    scales: list[Any] = [x_scale] * batch
-    scale: torch.Tensor | None = None
-    per_problem_scale = False
-    if x_scale is not None:
-        if isinstance(x_scale, (list, tuple)):  # a sequence of numbers, or of rows of numbers (one per problem)
-            x_scale = torch.as_tensor(x_scale, dtype=torch.float64)  # float64, as Scaled keeps a float's precision
-        if isinstance(x_scale, torch.Tensor):
-            # On the state device, once, as in least_squares_system_batched: a scale left elsewhere would be copied
-            # for every problem and every step, waiting on the device each time. MPS has no float64: float32 there.
-            x_scale = _to_state(x_scale, state_device)
-        base = Euclidean() if manifold is None else manifold
-        rows_of_scale = _per_problem(x_scale, batch, 1, "x_scale")  # a scale is a vector of tangent coordinates
-        if rows_of_scale is not None:
-            scales = list(rows_of_scale)
-            scale = torch.stack([Scaled(base, row).scale for row in rows_of_scale])  # validates each row
-            per_problem_scale = True
-            args = (*args, scale)
-        else:
-            scales = [x_scale] * batch
-            scale = Scaled(base, x_scale).scale  # validates the scale once
-    host = x0.detach().to(state_device)
-    solver = requests_of(_SOLVERS[method])
-    extra: dict[str, Any] = {}
+    scales = None if x_scale is None else _scales_of_problems(x_scale, manifold, batch, state_device)
+    if scales is not None:
+        args = scales.with_args(args)
+    problem_bounds = _bounds_of_problems(bounds, batch, shape, state_device)
     if value_fun is not None:
-        extra["value_fun"] = _not_called
-    rows = []
-    for i in range(batch):
+        options["value_fun"] = _not_called
+
+    def row_options(i: int) -> dict[str, Any]:
+        row: dict[str, Any] = {"x_scale": None if scales is None else scales.rows[i]}
         if bounds is not None:
-            extra["bounds"] = problem_bounds[i]
-        rows.append(
-            solver(
-                _not_called,
-                host[i],
-                has_aux=has_aux,
-                manifold=manifold,
-                x_scale=scales[i],
-                callback=_row_callback(callback, i, device),
-                **extra,
-                **options,
-            )
-        )
+            row["bounds"] = problem_bounds[i]
+        return row
+
     answer = _ScalarAnswer(
         fun,
         value_fun,
         has_aux=has_aux,
         manifold=manifold,
         shape=shape,
-        scale=scale,
-        per_problem_scale=per_problem_scale,
+        scales=scales,
         state_device=state_device,
     )
-    results = run_batched(rows, answer, args=args, shape=shape, device=device, max_batch=max_batch)
-    return _stack(results, device, state_device, shape, x0.dtype)
+    return _solve_batch(
+        _SOLVERS[method],
+        x0,
+        answer,
+        row_options,
+        args=args,
+        callback=callback,
+        max_batch=max_batch,
+        state_device=state_device,
+        has_aux=has_aux,
+        manifold=manifold,
+        **options,
+    )
