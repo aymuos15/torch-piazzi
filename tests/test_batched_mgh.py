@@ -10,8 +10,9 @@ row of a least-squares batch differs from its single run only by the batched red
 equations: a few runs that depend abruptly on rounding (``PLATFORM_SENSITIVE``, and ``BATCH_SENSITIVE`` below) may end
 elsewhere, and are an ``xfail`` when they do. The objective of a scalar batch is the benchmark's, row by row, and its
 gradients come from one backward of their sum, which gives each row its own backward: those rows take their single
-paths. A few lm and lbfgs batches (``DEFAULT_BATCHES``), whose three runs are all in the fast MGH test, are in the
-default run too; the others are marked slow.
+paths. ``lm`` runs each unbounded batch twice: in its generators and in the vectorised phases
+(``vectorised=True``), which hold to the same rules. A few lm and lbfgs batches (``DEFAULT_BATCHES``), whose three runs
+are all in the fast MGH test, are in the default run too; the others are marked slow.
 """
 
 from __future__ import annotations
@@ -69,7 +70,10 @@ def cases():
             # its single runs' (trf|mgh.pb12|2 took 75 evaluations instead of 30 with the lowest supported PyTorch in
             # CI, converging where the baseline did not). The others, and every batch of the other methods, are slow.
             fast = f"{method}|{problem}" in DEFAULT_BATCHES
-            yield pytest.param(method, problem, id=f"{method}|{problem}", marks=[] if fast else [pytest.mark.slow])
+            marks = [] if fast else [pytest.mark.slow]
+            yield pytest.param(method, problem, False, id=f"{method}|{problem}", marks=marks)
+            if method == "lm" and problem in bench.PROBLEMS:  # and in the vectorised phases (no bounds)
+                yield pytest.param(method, problem, True, id=f"{method}+phases|{problem}", marks=marks)
 
 
 def check(run_key: str, after: dict) -> str | None:
@@ -86,8 +90,8 @@ def check(run_key: str, after: dict) -> str | None:
     return None
 
 
-@pytest.mark.parametrize(("method", "problem"), list(cases()))
-def test_batched_runs_keep_the_single_problem_baseline(method, problem):
+@pytest.mark.parametrize(("method", "problem", "vectorised"), list(cases()))
+def test_batched_runs_keep_the_single_problem_baseline(method, problem, vectorised):
     pb, starts = bench.problem_and_starts(problem)
     assert pb.fun is not None
 
@@ -111,7 +115,12 @@ def test_batched_runs_keep_the_single_problem_baseline(method, problem):
                 )
             else:
                 res = piazzi.least_squares_batched(
-                    residuals, torch.stack(starts), method=method, bounds=pb.bounds, max_iter=BUDGET
+                    residuals,
+                    torch.stack(starts),
+                    method=method,
+                    bounds=pb.bounds,
+                    max_iter=BUDGET,
+                    vectorised=vectorised,
                 )
         except torch.linalg.LinAlgError:  # a singular solve that the single runs record as an error
             assert any("error" in BASELINE[bench.key(method, problem, s)] for s in bench.STARTS)
