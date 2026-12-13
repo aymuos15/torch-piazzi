@@ -44,7 +44,7 @@ res = piazzi.minimize_batched(fun, torch.zeros(3, 2, dtype=torch.float64), "lbfg
 res.x, res.converged, res.n_fun_grad  # 9, 8 and 8 evaluations: each problem's own
 ```
 
-- **The gradients of a call come from one backward on the sum of its losses.** Because the rows are independent, that gives each row its own gradient. On a manifold, they are taken through one batched `plus` of tangent steps from the points (see {class}`~piazzi.Manifold`). Through {func}`piazzi.minimize` on the same batched function called on one row (`lambda x: fun(x[None], *rows)[0]`), a problem takes the same path as in the batch, bit for bit, since the reductions are those of the batched function either way.
+- **The gradients of a call come from one backward on the sum of its losses.** Because the rows are independent, that gives each row its own gradient. On a manifold, they are taken through one batched `plus` of tangent steps from the points (see {class}`~piazzi.Manifold`). Through {func}`piazzi.minimize` on the same batched function called on one row (`lambda x: fun(x[None], *rows)[0]`), a Euclidean problem takes the same path as in the batch, bit for bit, since the reductions are those of the batched function either way. On a manifold, the batched `plus` can round differently from a single point's, depending on the PyTorch version, so a row can end a few ulps from its single run.
 - **Armijo searches defer their gradients.** With `line_search="armijo"`, `"gll"` or `"zh_average"` (the default of `lbfgs` and `bfgs`), each trial is evaluated with its autograd graph kept, as in a single run. After a call of trials, the problems that accept theirs get their gradients from one backward through that call's graph, which is then let go, before the next call. A backward for some rows of a call costs about as much as one for all of them, so when the problems of a call are out of step (some accept, others reject and backtrack), the batch pays for backward passes that a loop would skip; the counts are those of single runs (a rejected trial is one `n_fun`, an accepted one `n_fun_grad`). The strong Wolfe and Hager-Zhang searches need the gradient of every trial, and have no such cost.
 - `value_fun` goes in `options`, batched like `fun`. `bounds` (L-BFGS-B, `method="lbfgs"`) and `x_scale` are shared or given one row per problem, as for least squares. `callback`, `verbose` and `max_batch` work as above.
 - `state_device` works as for least squares (below): each problem's solver state (its point, gradient and curvature history) stays on the CPU by default (see the timings below).
@@ -85,3 +85,26 @@ The float32 rigid registrations of the slow test `test_float32_registration_swee
 | `lm` | MPS | 45.4 to 49.0 | 1.37 to 1.47 | 30.8 to 34.5 | none, either way |
 | `trf` | CPU | 27.2 to 28.7 | 2.87 to 3.08 | 9.2 to 9.7 | none, either way |
 | `trf` | MPS | 73.8 to 75.9 | 2.84 to 2.96 | 25.3 to 26.4 | none, either way |
+
+### Scalar objectives
+
+The same float32 registrations with {func}`piazzi.minimize_batched` (`lbfgs`, Armijo, `max_iter=2000`, `step_tol=1e-6`, the gradient from autograd), one call of 1,000 problems per order against a loop of {func}`piazzi.minimize`, one CPU thread, the same machine. On MPS, with the problems' states on the CPU (the default) or on the device (`state_device="mps"`). The loops ran 100 problems per order on the CPU and 20 of one order on MPS; MPS was timed on one order.
+
+| Device | States | Loop (ms per problem) | Batched (ms per problem) | Speed-up | Problems not at the minimiser |
+|---|---|---:|---:|---:|---|
+| CPU | CPU | 126 to 131 | 55.8 to 56.7 | 2.2 to 2.3 | none, either way |
+| MPS | CPU | 1,801 | 125.5 | 14.4 | none, either way |
+| MPS | MPS | 1,801 | 930.4 | 1.9 | none, either way |
+
+A registration takes about 200 L-BFGS iterations, and the per-problem work of its rules (the two-loop recursion, the trial points on SE(3), the stopping tests) is about 0.28 ms per iteration whatever the batch: on the CPU that is most of the batched time, so the batch gains less than with `lm`, whose runs are a few iterations long. With the states on MPS, every scalar decision of every problem waits on the device.
+
+A problem with many variables: TV-regularised denoising of 8 images (`0.5 |x - y|^2 + 0.1 sum(sqrt(0.01 + |grad x|^2))`), 100 L-BFGS iterations with Armijo, float32, medians of three runs after a warm-up.
+
+| Device | Variables per problem | Loop (s) | Batched, states on the CPU (s) | Batched, states on the device (s) |
+|---|---:|---:|---:|---:|
+| CPU | 65,536 | 0.83 | 1.00 | |
+| CPU | 1,048,576 | 13.66 | 19.22 | |
+| MPS | 65,536 | 4.65 | 1.59 | 3.18 |
+| MPS | 1,048,576 | 8.05 | 6.28 | 6.55 |
+
+Keeping the states on the CPU was the faster placement on every workload measured, even at a million variables per problem, where each gradient crosses to the CPU and each problem's history is applied there: the device saves those transfers but waits on every scalar decision. On the CPU, the batch is slower than the loop for these large problems. The Armijo trials of a call defer their gradients, and the problems of a call are out of step: a backward through the call's graph computes every row's gradient while only those that accepted need it (with 262,144 variables, 2.4 s of backward passes against 0.6 s in the loop). With strong Wolfe or Hager-Zhang every trial needs its gradient and there is no such waste; on MPS, the batch still wins.
