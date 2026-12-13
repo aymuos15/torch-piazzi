@@ -894,8 +894,8 @@ def least_squares_batched(
             rows). Default: ``None``
         **kwargs: other keyword arguments of :func:`piazzi.least_squares_system_batched` (``x_scale``, shared or
             per problem: the Jacobian is taken in the variables ``x`` and the normal equations rescaled, which a
-            single run does with ``jac``; ``verbose``, ``state_device``, ``solve_dtype``, ...) and of the method's
-            solver (``max_iter``, ``step_tol``, ``tau``, ``damping``, ...).
+            single run does with ``jac``; ``verbose``, ``state_device``, ``vectorised``, ``solve_dtype``, ...) and of
+            the method's solver (``max_iter``, ``step_tol``, ``tau``, ``damping``, ...).
 
     Returns:
         BatchedOptimizeResult: the result of each problem, stacked.
