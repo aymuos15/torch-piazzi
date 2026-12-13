@@ -23,7 +23,8 @@ import torch.utils._pytree as pytree
 from ._batch import _slice_tree
 from ._dogleg import dogleg
 from ._gauss_newton import gauss_newton
-from ._losses import Loss, check_loss, rho_and_derivatives
+from ._least_squares import AuxTensors, _check_x_scale, jacobian_in_dtype_of
+from ._losses import Loss, check_loss, robust_cost_rows, robust_terms
 from ._manifolds import Euclidean, Manifold, Scaled, XScale
 from ._progress import start_batched_run, with_progress
 from ._requests import SYSTEM, Requests, requests_of
@@ -448,8 +449,7 @@ def least_squares_system_batched(
     """
     if method not in BATCHED_METHODS:
         raise ValueError(f"method must be one of {BATCHED_METHODS} in a batched run, not {method!r}")
-    if method == "trf" and x_scale is not None:
-        raise ValueError("x_scale is not supported by method='trf'; it scales its variables itself (see damping)")
+    _check_x_scale(x_scale, method, kwargs.get("damping"))  # the refusals of single runs, with their messages
     if not isinstance(x0, torch.Tensor) or not x0.is_floating_point() or x0.dim() < 1:
         raise TypeError("x0 must be a floating-point tensor of shape (B, *shape), one starting point per row")
     if x0.shape[0] == 0:
@@ -606,17 +606,14 @@ def least_squares_batched(
     point_shape = x0.shape[1:] if isinstance(x0, torch.Tensor) else torch.Size()
 
     def normal_equations(r: torch.Tensor, J: torch.Tensor):
+        """The loss, ``g`` and ``H`` of each row of a call, from residuals ``(k, m)`` and Jacobians ``(k, m, n)``."""
         if not robust:
             return 0.5 * (r * r).sum(-1), (J.mT @ r[..., None])[..., 0], J.mT @ J
-        z = (r / f_scale) ** 2
-        rho, d1, d2 = rho_and_derivatives(z, loss)
-        w = d1 if curvature == "irls" else (d1 + 2 * d2 * z).clamp(min=torch.finfo(r.dtype).eps)
-        return 0.5 * f_scale**2 * rho.sum(-1), (J.mT @ (d1 * r)[..., None])[..., 0], J.mT @ (w[..., None] * J)
+        loss_value, d1, w = robust_terms(r, loss, f_scale, curvature)  # one cost per row; g and H as residual_model
+        return loss_value, (J.mT @ (d1 * r)[..., None])[..., 0], J.mT @ (w[..., None] * J)
 
     def cost(r: torch.Tensor) -> torch.Tensor:
-        if not robust:
-            return 0.5 * (r * r).sum(-1)
-        return 0.5 * f_scale**2 * rho_and_derivatives((r / f_scale) ** 2, loss)[0].sum(-1)
+        return 0.5 * (r * r).sum(-1) if not robust else robust_cost_rows(r, loss, f_scale)
 
     def forward_jacobian(x: torch.Tensor, chunk_args: tuple):
         k = x.shape[0]
@@ -638,29 +635,20 @@ def least_squares_batched(
         def at(p):
             return (p if manifold is None else manifold.plus(repeated, p)).reshape(n * k, *point_shape)
 
-        # jvp carries only tensors through has_aux: aux is split into its tensor leaves and the rest, kept here.
-        static: dict[str, Any] = {}
+        aux_tensors = AuxTensors()  # jvp passes only tensors through has_aux
 
         def residuals(p):
             r, aux = _batched_residuals(fun(at(p), *rep_args), has_aux, n * k)
-            leaves, static["spec"] = pytree.tree_flatten(aux)
-            static["leaves"] = leaves
-            return r, [leaf for leaf in leaves if isinstance(leaf, torch.Tensor)]
+            return r, aux_tensors.split(aux)
 
         with quiet_jvp_warnings():
             evaluation = torch.func.jvp(residuals, (primal,), (tangent,), has_aux=True)
         assert len(evaluation) == 3  # jvp includes the auxiliary output when has_aux=True
         r_rep, jr, tensors = evaluation
-        m = r_rep.shape[1]
-        J = jr.reshape(n, k, m).permute(1, 2, 0)
         r = r_rep[:k]
-        if J.dtype != r.dtype:  # pytorch/pytorch#207479, as in piazzi.residual_model (see docs/contributing.md)
-            J = J.to(r.dtype)
-        aux = None
-        if has_aux:  # the first block's rows: the problems of the call at their own points
-            it = iter(tensors)
-            leaves = [next(it)[:k] if isinstance(leaf, torch.Tensor) else leaf for leaf in static["leaves"]]
-            aux = pytree.tree_unflatten(leaves, static["spec"])
+        J = jacobian_in_dtype_of(jr.reshape(n, k, r_rep.shape[1]).permute(1, 2, 0), r)
+        # The first block's rows of aux: the problems of the call at their own points.
+        aux = aux_tensors.join(tensors, lambda t: t[:k]) if has_aux else None
         return J, r, aux
 
     def system(x, *chunk_args):

@@ -9,9 +9,10 @@ outcomes and counts; this checks paths: for every run, every residual evaluation
 for an evaluation under forward-mode autodiff), every callback snapshot (iteration, point, loss, acceptance, counts) and
 the result (point, loss, counts, convergence, message, recorded best point), bit for bit.
 
-The runs (1,741, about a minute and a half): ``lm`` (identity and Marquardt damping, ``tau=1e-14``), ``gn`` (Armijo and
+The runs (2,371, about two minutes): ``lm`` (identity and Marquardt damping, ``tau=1e-14``), ``gn`` (Armijo and
 GLL), ``dogleg`` (traditional and subspace), ``trf`` (exact and subspace, Marquardt damping, ``first_trial="system"``)
-and ``lm`` and ``trf`` in float32 on the 35 MGH problems from their three starts; ``lm``, ``gn``, ``dogleg`` and ``trf``
+``lm`` and ``trf`` in float32, robust losses (both curvatures), an auxiliary output and ``jacobian_mode="products"``
+on the 35 MGH problems from their three starts; ``lm``, ``gn``, ``dogleg`` and ``trf``
 on the ten problems with Gay's bounds; and every least-squares and generic solver on rigid registrations on SE(3)
 (both sides and retractions, a pivot), SO(3) and a product manifold, in float32 and float64, with ``x_scale`` too.
 ``docs/contributing.md`` says when to run it.
@@ -41,6 +42,13 @@ LEAST_SQUARES = {
     "trf-marquardt": {"method": "trf", "damping": "marquardt"},
     "trf-system": {"method": "trf", "first_trial": "system"},
 }
+# Robust losses (both curvatures), an auxiliary output (tensors and other leaves) and residual_model's products mode.
+ROBUST = {
+    "lm-soft_l1": {"method": "lm", "loss": "soft_l1", "f_scale": 0.1},
+    "lm-cauchy-scipy": {"method": "lm", "loss": "cauchy", "f_scale": 0.1, "curvature": "scipy"},
+    "trf-arctan": {"method": "trf", "loss": "arctan", "f_scale": 0.5},
+    "dogleg-huber": {"method": "dogleg", "loss": "huber", "f_scale": 0.5},
+}
 FLOAT32 = ("lm", "trf")
 BOUNDED = ("lm", "gn", "dogleg", "trf")
 BOUNDED_PROBLEMS = (3, 4, 5, 7, 9, 11, 12, 14, 16, 18)
@@ -51,8 +59,9 @@ def _residual_trace(fun, log):
 
     def traced(x):
         r = fun(x)
+        values = r[0] if isinstance(r, tuple) else r  # (r, aux) with has_aux
         try:
-            log.append(("r", x.tolist(), r.detach().tolist()))
+            log.append(("r", x.tolist(), values.detach().tolist()))
         except Exception:  # a functorch wrapper, under jacfwd, has no values to read
             log.append(("J",))
         return r
@@ -150,6 +159,19 @@ def record() -> dict:
         for s in range(3):
             for name, options in LEAST_SQUARES.items():
                 out[("mgh", k, s, name)] = _least_squares(pb.fun, pb.starts[s].clone(), {**options, "max_iter": 200})
+            for name, options in ROBUST.items():
+                out[("robust", k, s, name)] = _least_squares(pb.fun, pb.starts[s].clone(), {**options, "max_iter": 200})
+
+            def with_aux(x, fun=pb.fun):
+                r = fun(x)
+                return r, {"max": r.abs().max(), "label": "residuals", "pair": (r[:1], 3)}
+
+            out[("aux", k, s, "lm")] = _least_squares(
+                with_aux, pb.starts[s].clone(), {"method": "lm", "max_iter": 200}, has_aux=True
+            )
+            out[("products", k, s, "lm")] = _least_squares(
+                pb.fun, pb.starts[s].clone(), {"method": "lm", "max_iter": 200}, jacobian_mode="products"
+            )
             for name in FLOAT32:
                 out[("mgh32", k, s, name)] = _least_squares(
                     pb32.fun, pb32.starts[s].clone(), {**LEAST_SQUARES[name], "max_iter": 200}
