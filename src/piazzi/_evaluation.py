@@ -144,7 +144,7 @@ class ScalarEvaluator:
     - :meth:`request_fun_grad`: ``(loss, aux, g)``, one ``n_fun_grad``.
     - :meth:`request_trial`: ``(loss, aux, pending)``, the loss with its autograd graph kept (``pending``), so that the
       solver can ask for the gradient with :meth:`request_gradient` if it accepts the point (one ``n_fun_grad`` then),
-      and counts a rejected trial itself.
+      or count it as rejected with :meth:`reject` (one ``n_fun``).
     - :meth:`request_value`: the loss from ``value_fun``, one ``n_fun``.
 
     The gradient is taken with respect to ``x``, or on a manifold with respect to the tangent vector ``delta`` of
@@ -177,6 +177,19 @@ class ScalarEvaluator:
             if request.kind == TRIAL:
                 return loss, aux, (loss, var)
             return loss, aux, torch.autograd.grad(loss, var)[0]
+
+    @property
+    def has_value_fun(self) -> bool:
+        """Whether the solver has a ``value_fun`` for the trials that are only compared."""
+        return self._value_fun is not None
+
+    def reject(self, pending: Any) -> None:
+        """Count a rejected trial whose handle is ``pending`` (one ``n_fun``).
+
+        ``pending`` is ``None`` for a ``value_fun`` evaluation, already counted when it was made.
+        """
+        if pending is not None:
+            self._counts.n_fun += 1
 
     def finish_fun_grad(self, xv: torch.Tensor, out: Any) -> tuple[torch.Tensor, Any, torch.Tensor]:
         """``(loss, aux, g)`` from the raw output ``out`` at ``xv``, counted and recorded."""

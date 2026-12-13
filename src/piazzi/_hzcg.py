@@ -11,7 +11,7 @@ import torch
 
 from ._arguments import check_choice, check_tolerances
 from ._evaluation import ScalarEvaluator
-from ._line_search import hager_zhang_steps, wolfe_steps
+from ._line_search import curvature_steps
 from ._manifolds import Manifold, XScale, scaled_manifold
 from ._progress import with_progress
 from ._requests import Requests, relay, solver
@@ -285,11 +285,7 @@ def hzcg(
         next_point = None
         if length > 0:  # Scaling lr or max_step can underflow: neither search accepts a zero initial length.
             args = (x, f_val, g, aux, d, length, cap, slope, False, manifold, c1, c2)
-            if line_search == "hager_zhang":
-                steps = hager_zhang_steps(*args, hz_epsilon, max_backtracks, retract)
-            else:
-                steps = wolfe_steps(*args, max_backtracks, retract)
-            trial = yield from relay(steps, evaluate)
+            trial = yield from relay(curvature_steps(line_search, args, hz_epsilon, max_backtracks, retract), evaluate)
             x_new, f_new, aux_new, g_new, length, _, _, ok = trial
             if ok:
                 new_key = x_new.detach().cpu()

@@ -16,8 +16,7 @@ from ._line_search import (
     NonmonotoneTracker,
     armijo_search,
     check_nonmonotone,
-    hager_zhang_steps,
-    wolfe_steps,
+    curvature_steps,
 )
 from ._manifolds import Manifold, XScale, coordinate_scale, rescales_vectors, scaled_manifold
 from ._progress import with_progress
@@ -214,15 +213,10 @@ def quasi_newton(
             scale = coordinate_scale(manifold, x, x.reshape(-1))
             scale_h = transfer(scale, "cpu", torch.float64)
     run = RunReport(shape, callback)
-    counts = run.counts
     # The evaluations, as requests: the value and gradient; a trial's value with its graph kept, whose gradient
     # (the deferred backward pass) is requested only if the trial is accepted; and value_fun's loss.
     evaluator = ScalarEvaluator(fun, value_fun, run, has_aux=has_aux, manifold=manifold)
     eval_full = evaluator.request_fun_grad
-
-    def reject(pending):
-        if pending is not None:  # a value_fun evaluation was counted when it was made
-            counts.n_fun += 1
 
     tracker: NonmonotoneTracker | None = None
 
@@ -311,20 +305,13 @@ def quasi_newton(
                 manifold,
                 c1,
                 max_backtracks,
-                evaluator.request_trial,
-                evaluator.request_value,
-                evaluator.request_gradient,
-                reject,
+                evaluator,
                 retract_ls,
-                value_fun,
                 f_ref=reference,
             )
         else:
             args = (x, f_val, g, aux, d, t, t_cap, gtd, used_memory, manifold, c1, c2)
-            if line_search == "hager_zhang":
-                steps = hager_zhang_steps(*args, hz_epsilon, max_backtracks, retract_ls)
-            else:
-                steps = wolfe_steps(*args, max_backtracks, retract_ls)
+            steps = curvature_steps(line_search, args, hz_epsilon, max_backtracks, retract_ls)
             trial = yield from relay(steps, eval_full)
             x_new, f_new, aux_new, g_new, t, x_first, first_unmoved, search_ok = trial
 

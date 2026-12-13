@@ -2,22 +2,22 @@
 
 Provides:
 
-- :func:`cubic_interp`: cubic Hermite minimiser used by :func:`wolfe_search`.
+- :func:`cubic_interp`: cubic Hermite minimiser used by :func:`wolfe_steps`.
 - :func:`backtrack_steps` (run by :func:`backtrack`) and :func:`quadratic_step`: the backtracking loop of the Armijo
   searches, here and in :func:`piazzi.gauss_newton` and :func:`piazzi.dogleg`, and its quadratic interpolation;
   :func:`ceres_step`, the interpolation of Ceres Solver's Armijo search, which the projected search of
   :func:`piazzi.dogleg` uses.
 - :func:`armijo_search`: cheap Armijo backtracking (one forward pass per rejected trial), a generator of evaluation
   requests that relays :func:`backtrack_steps`.
-- :func:`wolfe_steps` (run by :func:`wolfe_search`): strong Wolfe bracketing and zoom with cubic interpolation.
-- :func:`hager_zhang_steps` (run by :func:`hager_zhang_search`): the Hager-Zhang search of CG_DESCENT, with
-  approximate Wolfe conditions.
+- :func:`wolfe_steps`: strong Wolfe bracketing and zoom with cubic interpolation.
+- :func:`hager_zhang_steps`: the Hager-Zhang search of CG_DESCENT, with approximate Wolfe conditions.
+- :func:`curvature_steps`: one of the two, by name.
 
-Evaluation counting and graph management stay in the solver: :func:`armijo_search` takes the solver's evaluations as
-generators of requests, and :func:`wolfe_steps` and :func:`hager_zhang_steps` are generators of plain steps (each
-trial point, answered with its value, aux and gradient), which a solver relays inside its requests
-(:func:`piazzi._requests.relay`) and :func:`wolfe_search` and :func:`hager_zhang_search` run with a function. The
-common return tuple is::
+Evaluation counting and graph management stay in the solver: :func:`armijo_search` takes the solver's
+:class:`~piazzi._evaluation.ScalarEvaluator`, whose evaluations are generators of requests, and :func:`wolfe_steps` and
+:func:`hager_zhang_steps` are generators of plain steps (each trial point, answered with its value, aux and gradient),
+which a solver relays inside its requests (:func:`piazzi._requests.relay`) and a test drives with a function
+(:func:`piazzi._requests.drive`). The common return tuple is::
 
     (x_new, f_new, aux_new, g_new_or_None, t_accepted, x_first, first_unmoved, search_ok)
 
@@ -47,10 +47,11 @@ from ._tensors import detach_tree, host_scalars
 
 if TYPE_CHECKING:
     from ._bounds import Box
+    from ._evaluation import ScalarEvaluator
 
 __all__: list[str] = []  # private module; nothing exported directly
 
-# :func:`hager_zhang_search` is a port of LineSearches.jl's ``HagerZhang`` (src/hagerzhang.jl), which
+# :func:`hager_zhang_steps` is a port of LineSearches.jl's ``HagerZhang`` (src/hagerzhang.jl), which
 # is licensed under the MIT licence:
 #
 # Copyright (c) 2012: John Myles White and other contributors (Optim.jl).
@@ -367,22 +368,18 @@ def armijo_search(
     manifold,
     c1: float,
     max_backtracks: int,
-    eval_trial: Callable[[torch.Tensor], Requests[tuple[torch.Tensor, Any, Any]]],
-    eval_value: Callable[[torch.Tensor], Requests[torch.Tensor]],
-    accept: Callable[[torch.Tensor, Any], Requests[torch.Tensor]],
-    reject: Callable[[Any], None],
+    evaluator: ScalarEvaluator,
     retract,
-    value_fun,
     *,
     f_ref: float | None = None,
 ) -> Requests[tuple]:
     """Armijo backtracking line search, as a generator of evaluation requests (:mod:`piazzi._requests`).
 
-    Each trial that fails the sufficient-decrease condition costs one forward pass (via
-    ``eval_trial`` or ``eval_value``); the backward pass runs only once a point is accepted
-    (via ``accept``), as the request right after that point's evaluation.  When the accepted point came from a
-    ``value_fun`` evaluation the returned ``g_new`` is ``None``; the caller must call its full evaluator. The loop is
-    :func:`backtrack_steps`, relayed.
+    Each trial that fails the sufficient-decrease condition costs one forward pass (a trial of ``evaluator``, or its
+    ``value_fun`` when it has one); the backward pass runs only once a point is accepted, as the request right after
+    that point's evaluation. The evaluator counts every evaluation, a rejected trial included. When the accepted point
+    came from a ``value_fun`` evaluation the returned ``g_new`` is ``None``; the caller must call its full evaluator.
+    The loop is :func:`backtrack_steps`, relayed.
 
     Args:
         x (Tensor): current flat iterate.
@@ -394,12 +391,11 @@ def armijo_search(
         manifold: manifold object or ``None``.
         c1 (float): Armijo sufficient-decrease constant.
         max_backtracks (int): maximum number of step reductions.
-        eval_trial: ``eval_trial(xv)``, the requests of ``(f, aux, pending)``.
-        eval_value: ``eval_value(xv)``, the requests of ``f`` (no-grad, only called when ``value_fun`` is set).
-        accept: ``accept(xv, pending)``, the requests of ``g``: the deferred backward pass, counted.
-        reject: ``reject(pending)``; counts the rejected forward pass.
+        evaluator (ScalarEvaluator): the solver's evaluations: ``request_trial(xv)``, the requests of
+            ``(f, aux, pending)``; ``request_value(xv)``, those of ``f`` (no-grad, used when ``has_value_fun``);
+            ``request_gradient(xv, pending)``, those of ``g``, the deferred backward pass; and ``reject(pending)``,
+            which counts a rejected trial.
         retract: ``retract(manifold, x, delta)`` → ``x_new``.
-        value_fun: the value-only callable, or ``None``.
         f_ref (float, optional): reference loss for sufficient decrease. Interpolation still uses
             the current loss ``f_val``. Default: ``None``, which uses ``f_val``.
 
@@ -408,20 +404,20 @@ def armijo_search(
             ``first_unmoved`` is ``False`` on success and only checked on failure.
     """
     x_new = retract(manifold, x, t * d)
-    f_new, aux_new, pending = yield from eval_trial(x_new)
+    f_new, aux_new, pending = yield from evaluator.request_trial(x_new)
     first_value = f_new.item()
     x_first = x_new if math.isfinite(first_value) else None
     reference = f_val if f_ref is None else f_ref
 
     def evaluate(t_next: float) -> Requests[float]:
         nonlocal x_new, f_new, aux_new, pending
-        reject(pending)
+        evaluator.reject(pending)
         pending = None  # free the rejected trial's graph before the next forward pass
         x_new = retract(manifold, x, t_next * d)
-        if value_fun is None:
-            f_new, aux_new, pending = yield from eval_trial(x_new)
+        if not evaluator.has_value_fun:
+            f_new, aux_new, pending = yield from evaluator.request_trial(x_new)
         else:
-            f_new, pending = (yield from eval_value(x_new)), None
+            f_new, pending = (yield from evaluator.request_value(x_new)), None
         return f_new.item()
 
     steps = backtrack_steps(
@@ -434,11 +430,11 @@ def armijo_search(
     t, _, ok = yield from relay(steps, evaluate)
     if not ok:  # no sufficient decrease found
         first_unmoved = used_memory and x_first is not None and unmoved(manifold, x, x_first)
-        reject(pending)
+        evaluator.reject(pending)
         return x_new, f_new, aux_new, None, t, x_first, first_unmoved, False
     # Accepted.  Resolve the deferred backward pass, or flag that the caller must re-evaluate.
     # pending is None when the accepted point came from a value_fun evaluation (no graph kept).
-    g_new = None if pending is None else (yield from accept(x_new, pending))
+    g_new = None if pending is None else (yield from evaluator.request_gradient(x_new, pending))
     return x_new, f_new, aux_new, g_new, t, x_first, False, True
 
 
@@ -461,7 +457,7 @@ def wolfe_steps(
     """Strong Wolfe line search: bracketing phase then zoom with cubic interpolation.
 
     A generator of plain steps: it yields each trial point and receives ``(f, aux, g)`` there, the value-and-gradient
-    evaluation that the caller counts. :func:`wolfe_search` runs it with a function; a solver relays it
+    evaluation that the caller counts. A test drives it with a function; a solver relays it
     (:func:`piazzi._requests.relay`) inside its requests.
 
     Implements Nocedal and Wright (2006) Algorithms 3.5 and 3.6.  Every trial point requires
@@ -675,28 +671,6 @@ def wolfe_steps(
     return x_new, f_new, aux_new, g_new_v, t, x_first, first_unmoved, search_ok
 
 
-def wolfe_search(
-    x: torch.Tensor,
-    f_val: float,
-    g: torch.Tensor,
-    aux,
-    d: torch.Tensor,
-    t_init: float,
-    t_max: float,
-    gtd: float,
-    used_memory: bool,
-    manifold,
-    c1: float,
-    c2: float,
-    max_ls: int,
-    eval_full,
-    retract,
-):
-    """:func:`wolfe_steps` with ``eval_full(xv) -> (f, aux, g)`` evaluating each trial point."""
-    steps = wolfe_steps(x, f_val, g, aux, d, t_init, t_max, gtd, used_memory, manifold, c1, c2, max_ls, retract)
-    return drive(steps, eval_full)
-
-
 class _SearchEnded(Exception):
     """Ends the Hager-Zhang search early; the search then falls back to its best point.
 
@@ -725,7 +699,7 @@ def hager_zhang_steps(
     """Hager-Zhang line search: bracketing, secant steps and bisection with approximate Wolfe conditions.
 
     A generator of plain steps, as :func:`wolfe_steps`: it yields each trial point and receives ``(f, aux, g)`` there.
-    :func:`hager_zhang_search` runs it with a function; a solver relays it inside its requests.
+    A test drives it with a function; a solver relays it inside its requests.
 
     Implements Algorithm 851 (CG_DESCENT) of Hager and Zhang (2006), in the form of
     ``LineSearches.jl::HagerZhang`` (MIT licence, itself from Optim.jl): bracket (stages B0-B3),
@@ -949,26 +923,20 @@ def hager_zhang_steps(
     return result(best if best is not None else min(1, len(alphas) - 1))
 
 
-def hager_zhang_search(
-    x: torch.Tensor,
-    f_val: float,
-    g: torch.Tensor,
-    aux,
-    d: torch.Tensor,
-    t_init: float,
-    t_max: float,
-    gtd: float,
-    used_memory: bool,
-    manifold,
-    c1: float,
-    c2: float,
-    epsilon: float,
+def curvature_steps(
+    line_search: str,
+    args: tuple,
+    hz_epsilon: float,
     max_ls: int,
-    eval_full,
     retract,
-):
-    """:func:`hager_zhang_steps` with ``eval_full(xv) -> (f, aux, g)`` evaluating each trial point."""
-    steps = hager_zhang_steps(
-        x, f_val, g, aux, d, t_init, t_max, gtd, used_memory, manifold, c1, c2, epsilon, max_ls, retract
-    )
-    return drive(steps, eval_full)
+) -> Generator[torch.Tensor, tuple[torch.Tensor, Any, torch.Tensor], tuple]:
+    """The steps of the search that needs a gradient at every trial: :func:`hager_zhang_steps` or :func:`wolfe_steps`.
+
+    ``line_search`` is ``"hager_zhang"`` or ``"strong_wolfe"``, and ``args`` the arguments that both take first,
+    ``(x, f_val, g, aux, d, t_init, t_max, gtd, used_memory, manifold, c1, c2)``; ``hz_epsilon`` is ignored by strong
+    Wolfe. A solver relays the steps inside its requests (:func:`piazzi._requests.relay`), and a test drives them with a
+    function (:func:`piazzi._requests.drive`).
+    """
+    if line_search == "hager_zhang":
+        return hager_zhang_steps(*args, epsilon=hz_epsilon, max_ls=max_ls, retract=retract)
+    return wolfe_steps(*args, max_ls=max_ls, retract=retract)
