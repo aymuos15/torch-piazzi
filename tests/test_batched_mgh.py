@@ -6,8 +6,9 @@ as well as they do: each problem's three starts (``tests/mgh_benchmark.py``) for
 ``tests/test_mgh_benchmark.py`` against the baseline entry of the same run (``tests/mgh_baseline.json``). The residuals
 of a batch are those of the benchmark problem, point by point, so a row differs from its single run only by the batched
 reductions of the loss and the normal equations: a few runs that depend abruptly on rounding (``PLATFORM_SENSITIVE``,
-and ``BATCH_SENSITIVE`` below) may end elsewhere, and are an ``xfail`` when they do. The lm batches whose three runs are
-all in the fast MGH test are in the default run too; the others are marked slow.
+and ``BATCH_SENSITIVE`` below) may end elsewhere, and are an ``xfail`` when they do. A few lm batches
+(``DEFAULT_BATCHES``), whose three runs are all in the fast MGH test, are in the default run too; the others are marked
+slow.
 """
 
 from __future__ import annotations
@@ -36,14 +37,26 @@ BATCH_SENSITIVE = {
 }
 
 
+# Unbounded and bounded, small and larger problems: the batched paths that CI checks against the baseline (about 1 s).
+DEFAULT_BATCHES = ("lm|mgh.pb3", "lm|mgh.pb28", "lm|mgh.pb5:bounded", "lm|mgh.pb12:bounded")
+
+
+def test_the_default_batches_are_in_the_fast_mgh_test():
+    """A default batch must not depend on rounding: its three runs are in the fast part of the MGH regression test."""
+    for batch in DEFAULT_BATCHES:
+        method, problem = batch.split("|")
+        keys = [bench.key(method, problem, s) for s in bench.STARTS]
+        assert all(bench.in_default_run(k, BASELINE[k]) for k in keys), batch
+
+
 def cases():
     for method in METHODS:
         for problem in bench.PROBLEMS + bench.BOUNDED_PROBLEMS:
-            keys = [bench.key(method, problem, s) for s in bench.STARTS]
-            # Only lm's batches run by default (and in CI): the batched reductions round differently with other
-            # PyTorch versions, and a trf batch's path can then part from its single runs' (trf|mgh.pb12|2 took 75
-            # evaluations instead of 30 with the lowest supported PyTorch in CI, converging where the baseline did not).
-            fast = method == "lm" and all(bench.in_default_run(k, BASELINE[k]) for k in keys)
+            # A few lm batches run by default (and in CI), among those whose three runs are in the fast MGH test: the
+            # batched reductions round differently with other PyTorch versions, and a batch's path can then part from
+            # its single runs' (trf|mgh.pb12|2 took 75 evaluations instead of 30 with the lowest supported PyTorch in
+            # CI, converging where the baseline did not). The others, and every batch of the other methods, are slow.
+            fast = f"{method}|{problem}" in DEFAULT_BATCHES
             yield pytest.param(method, problem, id=f"{method}|{problem}", marks=[] if fast else [pytest.mark.slow])
 
 
