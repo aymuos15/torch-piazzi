@@ -568,3 +568,17 @@ def test_least_squares_batched(device, dtype, placement, method, x_scale):
     assert set(seen) == {device}
     assert res.x.device.type == device and res.x.dtype == dtype and res.fun.device.type == device
     torch.testing.assert_close(res.x.cpu(), expected.cpu(), atol=atol(dtype), rtol=0)
+
+
+@device_dtype
+def test_batched_x_scale_is_kept_on_the_cpu(device, dtype):
+    """Each problem's steps are on the CPU: a scale given on the device is moved there once, not copied back (waiting
+    on the device) for every problem and every step."""
+    from piazzi._batched import _with_x_scale
+
+    def system(x):
+        return x.sum(-1), x, x[..., None] * x[..., None, :]
+
+    for x_scale in (tensor([2.0, 0.5], device, dtype), tensor([[2.0, 0.5], [1.0, 1.0]], device, dtype)):
+        manifolds = _with_x_scale(x_scale, None, 2, system, None, ())[0]
+        assert all(m is not None and m.scale.device.type == "cpu" for m in manifolds)

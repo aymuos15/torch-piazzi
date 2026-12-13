@@ -35,28 +35,38 @@ class _BlockManifold(Manifold):
     def tangent_size(self, x):
         return self._tangent
 
-    def _apply(self, fn: Callable, x: torch.Tensor, *others: torch.Tensor, tangent: bool = False) -> torch.Tensor:
-        # Each group's blocks as one batch, (n, *shape), through the manifold's batched operations.
+    def _apply(
+        self, fn: Callable, batch: tuple[int, ...], x: torch.Tensor, *others: torch.Tensor, tangent: bool = False
+    ) -> torch.Tensor:
+        """``fn(manifold)`` on each group's blocks, of points of shape ``(*batch, ambient_size)`` (or one point).
+
+        Each group's blocks of every point form one batch, ``(-1, *shape)``, through the manifold's batched operations,
+        and come back as ``(*batch, -1)``, concatenated along the last dimension in the order of the groups.
+        """
+        points = x.reshape(*batch, self.ambient_size)
         out, offset, t_offset = [], 0, 0
         for g in self.groups:
-            xb = x.reshape(-1)[offset : offset + g.n * g.size].reshape(g.n, *g.shape)
+            xb = points[..., offset : offset + g.n * g.size].reshape(-1, *g.shape)
             extra = []
             for o in others:
                 if tangent:  # the tangent vector delta of plus
-                    extra.append(o.reshape(-1)[t_offset : t_offset + g.n * g.tangent].reshape(g.n, g.tangent))
+                    block = o.reshape(*batch, self._tangent)[..., t_offset : t_offset + g.n * g.tangent]
+                    extra.append(block.reshape(-1, g.tangent))
                 else:  # the second point of minus
-                    extra.append(o.reshape(-1)[offset : offset + g.n * g.size].reshape(g.n, *g.shape))
-            out.append(fn(g.manifold)(xb, *extra).reshape(-1))
+                    block = o.reshape(*batch, self.ambient_size)[..., offset : offset + g.n * g.size]
+                    extra.append(block.reshape(-1, *g.shape))
+            out.append(fn(g.manifold)(xb, *extra).reshape(*batch, -1))
             offset += g.n * g.size
             t_offset += g.n * g.tangent
-        return torch.cat(out)
+        return torch.cat(out, -1)
 
     def plus(self, x, delta):
-        return self._apply(lambda m: m.plus, x, delta, tangent=True).reshape(x.shape)
+        # One point (delta of shape (tangent_size,)) or a batch of points, as every manifold takes them.
+        return self._apply(lambda m: m.plus, tuple(delta.shape[:-1]), x, delta, tangent=True).reshape(x.shape)
 
     def minus(self, y, x):
         # The tangent vectors at x that reach y, one per block: they come back in the tangent layout.
-        return self._apply(lambda m: m.minus, y, x)
+        return self._apply(lambda m: m.minus, self._batch_shape(x), y, x)
 
     def project(self, x):
         # Once per solve: each group's manifold projects its blocks as one batch (n, *shape).
@@ -68,7 +78,7 @@ class _BlockManifold(Manifold):
         return torch.cat(out).reshape(x.shape)
 
     def entry_scale(self, x):
-        return self._apply(lambda m: m.entry_scale, x).reshape(x.shape)
+        return self._apply(lambda m: m.entry_scale, self._batch_shape(x), x).reshape(x.shape)
 
 
 class ResidualBlocks:

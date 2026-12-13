@@ -630,3 +630,133 @@ def test_a_callback_of_the_user_is_not_told_of_new_runs():
     piazzi.least_squares_batched(exponential, x0, args=args, callback=Logger())
     piazzi.least_squares_batched(exponential, x0, args=args, callback=Logger(), verbose=True)
     assert "new_run" not in calls and calls
+
+
+# The review of PR 190 (Copilot): each case below failed before its fix.
+
+
+@pytest.mark.parametrize("form", ["rows", "rows-per-problem", "object"])
+def test_bounds_in_the_other_forms_of_single_runs(form):
+    """A tensor of (min, max) rows, shared (n, 2) or per problem (B, n, 2), and an object with lb and ub, as single
+    runs take them. The (2, 2) tensor was unpacked by rows into lb = [0, 1.5] and ub = [0, 0.8], pinning x[0] at 0."""
+    x0, (t, y) = exponential_batch(3)
+    x0[:, 1] = 0.5
+    rows = torch.tensor([[0.0, 1.5], [0.0, 0.8]], dtype=D)  # (min, max) of each variable
+    single_bounds = (rows[:, 0], rows[:, 1])
+    if form == "rows":
+        bounds = rows
+    elif form == "rows-per-problem":
+        bounds = rows.expand(3, 2, 2).clone()
+    else:
+
+        class Bounds:
+            lb, ub = rows[:, 0], rows[:, 1]
+
+        bounds = Bounds()
+    res = piazzi.least_squares_system_batched(
+        exponential_system, x0, args=(t, y), value_fun=exponential_value, bounds=bounds
+    )
+    singles = alone_system(exponential_system, x0, (t, y), exponential_value, bounds=single_bounds)
+    assert [path(res.row(i)) for i in range(3)] == [path(s) for s in singles]
+    torch.testing.assert_close(res.x, torch.stack([s.x for s in singles]), rtol=0, atol=0)
+    assert bool((res.x[:, 0] > 0.5).all())  # not pinned at 0
+
+
+def test_a_system_that_reuses_its_buffers_across_the_calls_of_a_round():
+    """With max_batch, a round makes several calls before any problem takes its reply: g and H of an earlier call
+    must be copies, or the next call's writes give one problem another's normal equations."""
+    x0, args = exponential_batch(8)
+    x0[3] = torch.tensor([100.0, 10.0], dtype=D)
+    buffers = {}
+
+    def reuse(name, value):
+        if name not in buffers or buffers[name].shape != value.shape:
+            buffers[name] = torch.empty_like(value)
+        return buffers[name].copy_(value)
+
+    def system(p, t, y):
+        loss, g, H = exponential_system(p, t, y)
+        return reuse("loss", loss), reuse("g", g), reuse("H", H)
+
+    options = {"max_iter": 200, "max_step": 10.0, "max_batch": 2}
+    res = piazzi.least_squares_system_batched(system, x0, args=args, value_fun=exponential_value, **options)
+    fresh = piazzi.least_squares_system_batched(
+        exponential_system, x0, args=args, value_fun=exponential_value, **options
+    )
+    assert [path(res.row(i)) for i in range(8)] == [path(fresh.row(i)) for i in range(8)]
+    torch.testing.assert_close(res.x, fresh.x, rtol=0, atol=0)
+
+
+def test_a_row_owns_its_data():
+    x0, (t, y) = exponential_batch(2)
+
+    def residual(p, t, y):
+        r = exponential(p, t, y)
+        return r, {"r": r.clone()}
+
+    res = piazzi.least_squares_batched(residual, x0, args=(t, y), has_aux=True)
+    before_x, before_aux = res.x.clone(), res.aux[0]["r"].clone()
+    row = res.row(0)
+    row.x.fill_(99.0)
+    row.fun.fill_(99.0)
+    row.aux["r"].fill_(99.0)
+    assert torch.equal(res.x, before_x) and torch.equal(res.aux[0]["r"], before_aux) and res.fun[0] != 99.0
+
+
+def test_stacking_results_does_not_follow_the_default_device():
+    """The NaN of a problem without a recorded best point is made on the CPU, where the problems' results are: under
+    another default device (here meta), torch.stack mixed devices and failed."""
+    from piazzi._batched import _stack
+
+    x0, args = exponential_batch(2)
+    start = x0.clone()
+    start[0] = float("nan")  # no finite loss evaluated: no recorded best point
+    rows = alone(exponential, start, args)
+    assert rows[0].recorded_best_x is None
+    with torch.device("meta"):
+        stacked = _stack(rows, torch.device("cpu"), x0.shape[1:], D)
+    assert stacked.recorded_best_x.device.type == "cpu" and stacked.n_iter.device.type == "cpu"
+    assert bool(stacked.recorded_best_fun[0].isnan()) and bool(stacked.recorded_best_fun[1].isfinite())
+
+
+def test_fun_and_jac_get_their_own_points():
+    """A residual function that uses its argument as scratch must not change the points that jac receives."""
+    x0, (t, y) = exponential_batch(4)
+
+    def scratch(p, t, y):
+        r = exponential(p, t, y)
+        p.mul_(0.5)  # scratch use of its argument
+        return r
+
+    clean = piazzi.least_squares_batched(exponential, x0, args=(t, y), jac=exponential_jac)
+    res = piazzi.least_squares_batched(scratch, x0, args=(t, y), jac=exponential_jac)
+    torch.testing.assert_close(res.x, clean.x, rtol=0, atol=0)
+    single = piazzi.least_squares(  # and in single runs, where residual_model gave both the same point
+        lambda p: scratch(p[None], t[:1], y[:1])[0], x0[0], jac=lambda p: exponential_jac(p[None], t[:1], y[:1])[0]
+    )
+    torch.testing.assert_close(single.x, clean.x[0], rtol=0, atol=1e-10)
+
+
+@pytest.mark.parametrize("linear_solver", ["qr", "lsmr", piazzi.qr_solver()])
+def test_a_linear_solver_on_the_jacobian_is_refused_before_any_evaluation(linear_solver):
+    x0, (t, y) = exponential_batch(2)
+    calls = []
+
+    def residual(p, t, y):
+        calls.append(len(p))
+        return exponential(p, t, y)
+
+    with pytest.raises(ValueError, match="a linear solver that needs J or r"):
+        piazzi.least_squares_batched(residual, x0, args=(t, y), linear_solver=linear_solver)
+    assert calls == []
+
+
+def test_stop_iteration_raised_by_the_objective_propagates():
+    """A StopIteration from the user's function is an error, not the end of the solver's generator (which made the
+    solver return None)."""
+
+    def fun(p):
+        raise StopIteration
+
+    with pytest.raises(StopIteration):
+        piazzi.least_squares(fun, torch.ones(2, dtype=D))

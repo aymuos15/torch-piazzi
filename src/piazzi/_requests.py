@@ -61,33 +61,55 @@ Requests = Generator[Evaluation, Any, R]
 
 
 def run(requests: Requests[R]) -> R:
-    """Run a solver's requests on a single problem: answer each with the user's own function."""
+    """Run a solver's requests on a single problem: answer each with the user's own function.
+
+    The user's function is called outside the handler of :class:`StopIteration`, which only ever reads the end of the
+    generator: a function that raises it (a stray ``next()``) is an error that propagates, not a finished solve.
+    """
     try:
         request = next(requests)
-        while True:
-            request = requests.send(request.evaluator.call(request))
     except StopIteration as stop:
         return stop.value
+    while True:
+        answer = request.evaluator.call(request)
+        try:
+            request = requests.send(answer)
+        except StopIteration as stop:
+            return stop.value
+        finally:
+            del answer  # the user's raw output (a model) must not stay alive through the next evaluation
 
 
 def drive(steps: Generator[S, A, R], answer: Callable[[S], A]) -> R:
-    """Run a generator of plain steps synchronously: ``answer`` each step that it yields."""
+    """Run a generator of plain steps synchronously: ``answer`` each step that it yields (outside the handler)."""
     try:
         step = next(steps)
-        while True:
-            step = steps.send(answer(step))
     except StopIteration as stop:
         return stop.value
+    while True:
+        reply = answer(step)
+        try:
+            step = steps.send(reply)
+        except StopIteration as stop:
+            return stop.value
+        finally:
+            del reply  # held by the generator if it needs it, not here through the next answer
 
 
 def relay(steps: Generator[S, A, R], answer: Callable[[S], Requests[A]]) -> Requests[R]:
     """Run a generator of plain steps inside a solver's requests: ``answer(step)`` is itself a generator of requests."""
     try:
         step = next(steps)
-        while True:
-            step = steps.send((yield from answer(step)))
     except StopIteration as stop:
         return stop.value
+    while True:
+        reply = yield from answer(step)
+        try:
+            step = steps.send(reply)
+        except StopIteration as stop:
+            return stop.value
+        finally:
+            del reply  # held by the generator if it needs it, not here through the next answer
 
 
 def solver(requests: Callable[P, Requests[R]]) -> Callable[P, R]:

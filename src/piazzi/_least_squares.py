@@ -191,9 +191,10 @@ def residual_model(
 
     def _model_from_jac(x):
         assert jac is not None
+        x_jac = x.clone()  # jac's own copy of the point, taken before residual_fun can write into x
         out = residual_fun(x)
         r = _residuals(out, has_aux).reshape(-1)
-        J = jac(x)
+        J = jac(x_jac)
         n = x.numel() if manifold is None else manifold.tangent_size(x)
         if tuple(J.shape) != (r.numel(), n):
             raise ValueError(

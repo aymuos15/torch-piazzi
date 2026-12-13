@@ -24,12 +24,13 @@ from ._batch import _slice_tree
 from ._dogleg import dogleg
 from ._gauss_newton import gauss_newton
 from ._least_squares import AuxTensors, _check_x_scale, jacobian_in_dtype_of
+from ._linear_solvers import resolve_linear_solver
 from ._losses import Loss, check_loss, robust_cost_rows, robust_terms
 from ._manifolds import Euclidean, Manifold, Scaled, XScale
 from ._progress import start_batched_run, with_progress
 from ._requests import SYSTEM, Requests, requests_of
 from ._results import Callback, IterationInfo, OptimizeResult, _evaluation_cost
-from ._tensors import quiet_jvp_warnings, split_aux, transfer
+from ._tensors import detach_tree, quiet_jvp_warnings, split_aux, transfer
 from ._trf import trf
 
 __all__ = ["BatchedOptimizeResult", "least_squares_batched", "least_squares_system_batched", "run_batched"]
@@ -90,7 +91,11 @@ class BatchedOptimizeResult:
             elif kind == "flag":
                 value = bool(value)
             elif kind == "optional":  # NaN where the problem had none
-                value = value if bool(torch.isfinite(value).all()) else None
+                value = value.clone() if bool(torch.isfinite(value).all()) else None
+            elif kind == "tensor":
+                value = value.clone()  # its own data: writing into the row's x must not change the batch's
+            elif name == "aux":
+                value = detach_tree(value, clone=True)
             values[name] = value
         return OptimizeResult(**values)
 
@@ -128,6 +133,24 @@ _FIELDS = {
     "recorded_best_fun": "optional",
 }
 assert set(_FIELDS) == {f.name for f in dataclasses.fields(OptimizeResult)} - {"raw"}, "update _FIELDS"
+
+
+def _check_normal_equations_solver(linear_solver: Any) -> None:
+    """Refuse, before anything is evaluated, a linear solver that works on ``J`` or ``r``.
+
+    A batched system gives the normal equations ``(loss, g, H)`` of each problem, with no Jacobian to solve with.
+    """
+    if linear_solver is None:
+        return
+    # "qr" and "lsmr" are named rather than resolved: resolving "lsmr" imports an optional dependency
+    needs = linear_solver in ("qr", "lsmr")
+    if not needs and not isinstance(linear_solver, str):
+        needs = bool({"J", "J_dense", "r"} & set(getattr(resolve_linear_solver(linear_solver), "requires", ())))
+    if needs:
+        raise ValueError(
+            "a batched run solves the normal equations (loss, g, H) of each problem: a linear solver that needs J or r "
+            "(such as 'qr' or 'lsmr') is not supported; use the default dense solver, 'cg' or a solver on H"
+        )
 
 
 def _not_called(*_args: Any) -> Any:
@@ -180,9 +203,24 @@ def _per_problem(value: Any, batch: int, item_ndim: int, name: str) -> list[Any]
 
 
 def _bounds_of_problems(bounds, batch: int, shape: torch.Size) -> list:
-    """Each problem's bounds, on the CPU where its state is: a bound of shape ``(B, *shape)`` is per problem."""
+    """Each problem's bounds, on the CPU where its state is, in the forms that a single run takes.
+
+    A ``(lb, ub)`` pair (or an object with ``lb`` and ``ub``), each bound shared or of shape ``(B, *shape)``, one row
+    per problem; or a tensor of ``(min, max)`` rows, of shape ``(n, 2)`` shared or ``(B, n, 2)`` per problem, which
+    each problem's solver parses as a single run does. A tensor is never unpacked as a pair: ``lb, ub = bounds`` would
+    read the rows of an ``(n, 2)`` tensor as the two bounds.
+    """
     if bounds is None:
         return [None] * batch
+    if hasattr(bounds, "lb") and hasattr(bounds, "ub"):  # scipy.optimize.Bounds, say
+        bounds = (bounds.lb, bounds.ub)
+    if isinstance(bounds, torch.Tensor):
+        per = _per_problem(bounds, batch, 2, "bounds") if bounds.dim() == 3 else None
+        if per is not None:
+            return [r.detach().to("cpu") for r in per]
+        return [bounds.detach().to("cpu")] * batch
+    if not (isinstance(bounds, (tuple, list)) and len(bounds) == 2):
+        raise ValueError("bounds must be a (lb, ub) pair, a tensor of (min, max) rows or an object with lb and ub")
 
     def rows(b, name):
         per = _per_problem(b, batch, len(shape), name)
@@ -266,16 +304,21 @@ def _system_replies(out: Any, k: int, has_aux: bool, solve_device, solve_dtype) 
             f"a batched system called on {k} points must return loss of shape ({k},), g of shape ({k}, n) and H of "
             f"shape ({k}, n, n); got {tuple(loss.shape)}, {tuple(g.shape)} and {tuple(H.shape)}"
         )
-    # One transfer each: the losses stay in their dtype (their rounding noise is the objective's), on the CPU. They are
-    # copied, as g and H are (by the evaluator): a system may write into the same output buffers at every call, and
-    # each problem keeps its current loss across calls.
+    # One transfer each: the losses stay in their dtype (their rounding noise is the objective's), on the CPU. All are
+    # copies here: a system may write into the same output buffers at every call, and the replies of a call wait for
+    # the other calls of the round (max_batch splits a group) before the problems take them.
     losses = loss.detach().to("cpu", copy=True).unbind()
-    gs = transfer(g.detach(), solve_device, solve_dtype).unbind()
-    Hs = transfer(H.detach(), solve_device, solve_dtype).unbind()
+    gs = _owned(transfer(g.detach(), solve_device, solve_dtype), g).unbind()
+    Hs = _owned(transfer(H.detach(), solve_device, solve_dtype), H).unbind()
     if not has_aux:
         return list(zip(losses, gs, Hs, strict=True))
     aux = out[3]
     return [(losses[i], gs[i], Hs[i], _slice_tree(aux, i, k)) for i in range(k)]
+
+
+def _owned(moved: torch.Tensor, original: torch.Tensor) -> torch.Tensor:
+    """``moved`` as a tensor of its own: a transfer that changed nothing returns the user's tensor itself."""
+    return moved.clone() if moved.data_ptr() == original.data_ptr() else moved
 
 
 def _value_replies(out: Any, k: int) -> list[torch.Tensor]:
@@ -294,13 +337,13 @@ def _stack(results: list[OptimizeResult], device: torch.device, shape: torch.Siz
     for name, kind in _FIELDS.items():
         column = [getattr(r, name) for r in results]
         if kind in ("count", "flag"):
-            values[name] = torch.tensor(column, dtype=torch.long if kind == "count" else torch.bool)
+            values[name] = torch.tensor(column, dtype=torch.long if kind == "count" else torch.bool, device="cpu")
         elif kind in ("tensor", "optional"):
             # A point (x, recorded_best_x) has the shape of a problem's x; a loss is a scalar. NaN where there is none.
             point = name == "x" or name.endswith("_x")
             target = shape if point else torch.Size()
             fill_dtype = dtype if point else results[0].fun.dtype
-            nan = torch.full(target, float("nan"), dtype=fill_dtype)
+            nan = torch.full(target, float("nan"), dtype=fill_dtype, device="cpu")  # where the problems' results are
             values[name] = torch.stack([nan if v is None else v.detach().reshape(target) for v in column]).to(device)
         else:
             values[name] = column
@@ -345,6 +388,10 @@ def _with_x_scale(
     base = Euclidean() if manifold is None else manifold
     if isinstance(x_scale, (list, tuple)):  # a sequence of numbers, or of rows of numbers (one per problem)
         x_scale = torch.as_tensor(x_scale, dtype=torch.float64)  # float64, as Scaled keeps a float's precision
+    if isinstance(x_scale, torch.Tensor):
+        # On the CPU, once: each problem's steps are there, and a scale left on the device would be checked and copied
+        # back for every problem and every step, waiting on the device each time.
+        x_scale = x_scale.detach().to("cpu")
     rows = _per_problem(x_scale, batch, 1, "x_scale")  # a scale is a vector of tangent coordinates
     per_problem = rows is not None
     if rows is not None:
@@ -437,8 +484,10 @@ def least_squares_system_batched(
             in it, as a single run's are. ``system`` stays in the variables ``x``. ``x_scale="jac"`` is not supported in
             batched runs (its scales are observed along one run), nor is ``x_scale`` with ``method="trf"``, as in single
             runs. Default: ``None``
-        bounds (tuple, optional): ``(lb, ub)``, each a float, a tensor of shape ``shape`` shared by all problems, or
-            a tensor of shape ``(B, *shape)``, one row per problem. Default: ``None``
+        bounds (tuple or Tensor, optional): ``(lb, ub)``, each a float, a tensor of shape ``shape`` shared by all
+            problems, or a tensor of shape ``(B, *shape)``, one row per problem; or, as single runs take them, a tensor
+            of ``(min, max)`` rows of shape ``(n, 2)`` (``(B, n, 2)`` per problem) or an object with ``lb`` and ``ub``.
+            Default: ``None``
         value_fun (Callable, optional): ``value_fun(x, *args) -> loss`` of shape ``(k,)``, the loss alone, for the
             trial points that are only compared, as in :func:`piazzi.least_squares_system`. Default: ``None``
         callback (Callable, optional): ``callback(info)``, called after every iteration of each problem with its own
@@ -448,11 +497,12 @@ def least_squares_system_batched(
             split into several calls. ``None`` puts every pending problem of a kind in one call. Default: ``None``
         solve_dtype (torch.dtype, optional): the dtype of the normal equations. Default: ``torch.float64``
         solve_device (str or torch.device, optional): where the normal equations are solved. Default: ``"cpu"``
-        **kwargs: other keyword arguments of the method's solver, :func:`piazzi.gauss_newton`,
-            :func:`piazzi.dogleg` or :func:`piazzi.trf` (``max_iter``, ``step_tol``, ``tau``, ``damping``, ...),
-            applied to every problem. ``verbose=True`` (or ``verbose=k``) prints each problem's iterations (every
-            ``k``-th) with :func:`piazzi.print_progress`, one header for the batch and the problem's row of ``x0`` in
-            a first column, before ``callback``.
+        **kwargs: other keyword arguments of the method's solver, :func:`piazzi.gauss_newton`, :func:`piazzi.dogleg` or
+            :func:`piazzi.trf` (``max_iter``, ``step_tol``, ``tau``, ``damping``, ...), applied to every problem. A
+            ``linear_solver`` that works on ``J`` or ``r`` (``"qr"``, ``"lsmr"``) is refused: the system gives the
+            normal equations. ``verbose=True`` (or ``verbose=k``) prints each problem's iterations (every ``k``-th) with
+            :func:`piazzi.print_progress`, one header for the batch and the problem's row of ``x0`` in a first column,
+            before ``callback``.
 
     Returns:
         BatchedOptimizeResult: the result of each problem, stacked.
@@ -478,6 +528,7 @@ def least_squares_system_batched(
     if method not in BATCHED_METHODS:
         raise ValueError(f"method must be one of {BATCHED_METHODS} in a batched run, not {method!r}")
     _check_x_scale(x_scale, method, kwargs.get("damping"))  # the refusals of single runs, with their messages
+    _check_normal_equations_solver(kwargs.get("linear_solver"))
     if not isinstance(x0, torch.Tensor) or not x0.is_floating_point() or x0.dim() < 1:
         raise TypeError("x0 must be a floating-point tensor of shape (B, *shape), one starting point per row")
     if x0.shape[0] == 0:
@@ -594,7 +645,7 @@ def least_squares_batched(
         has_aux (bool, optional): whether ``fun`` also returns an auxiliary output. Default: ``False``
         manifold (Manifold, optional): keeps each problem's ``x`` on a manifold; the autodiff Jacobian moves the
             points of a call with one batched ``plus`` (see :class:`piazzi.Manifold`). Default: ``None``
-        bounds (tuple, optional): ``(lb, ub)``, shared or per problem, as in
+        bounds (tuple or Tensor, optional): shared or per problem, in the forms of
             :func:`piazzi.least_squares_system_batched`. Default: ``None``
         callback (Callable, optional): ``callback(info)`` after every iteration of each problem, with
             ``info.problem`` its row of ``x0``, as in :func:`piazzi.least_squares_system_batched`. Default: ``None``
@@ -685,8 +736,8 @@ def least_squares_batched(
         if jac is None:
             J, r, aux = forward_jacobian(x, chunk_args)
         else:
-            r, aux = _batched_residuals(fun(x, *chunk_args), has_aux, k)
-            J = jac(x, *chunk_args)
+            r, aux = _batched_residuals(fun(x.clone(), *chunk_args), has_aux, k)
+            J = jac(x.clone(), *chunk_args)  # each user function gets its own copy of the points
             n = x[0].numel() if manifold is None else manifold.tangent_size(x[0].reshape(-1))
             if not isinstance(J, torch.Tensor) or tuple(J.shape) != (k, r.shape[1], n):
                 shape = tuple(J.shape) if isinstance(J, torch.Tensor) else type(J).__name__
