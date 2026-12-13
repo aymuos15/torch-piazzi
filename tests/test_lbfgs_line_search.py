@@ -52,6 +52,7 @@ from problems import SCALAR_PROBLEMS, rosen
 
 import piazzi
 from piazzi import _line_search
+from piazzi._requests import drive
 
 SEARCHES = ["armijo", "strong_wolfe", "hager_zhang"]
 OPTIONS = {"max_iter": 500, "step_tol": 1e-12}
@@ -114,8 +115,15 @@ def test_armijo_checks_first_trial_resolution_only_on_failure(
         checked.append(trial.item())
         return True
 
+    def now(f):  # an evaluation that a test answers at once, as requests that need no driver
+        def requests(*args):
+            return f(*args)
+            yield
+
+        return requests
+
     monkeypatch.setattr(_line_search, "unmoved", check_resolution)
-    *_, first_unmoved, search_ok = _line_search.armijo_search(
+    search = _line_search.armijo_search(
         x=torch.zeros(1),
         f_val=1.0,
         d=torch.ones(1),
@@ -125,13 +133,14 @@ def test_armijo_checks_first_trial_resolution_only_on_failure(
         manifold=None,
         c1=1e-4,
         max_backtracks=1,
-        eval_trial=eval_trial,
-        eval_value=eval_value,
-        accept=lambda pending: pending,
+        eval_trial=now(eval_trial),
+        eval_value=now(eval_value),
+        accept=now(lambda x, pending: pending),
         reject=lambda pending: None,
         retract=lambda manifold, x, step: x + step,
         value_fun=eval_value if use_value_fun else None,
     )
+    *_, first_unmoved, search_ok = drive(search, lambda request: None)
     assert len(trial_calls) == (1 if use_value_fun else len(losses))
     assert len(value_calls) == (len(losses) - 1 if use_value_fun else 0)
     assert search_ok is expected_ok

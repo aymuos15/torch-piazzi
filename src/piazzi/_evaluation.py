@@ -1,4 +1,4 @@
-"""Full-system and value-only evaluations of a least-squares solver's ``system`` and ``value_fun``."""
+"""The evaluations of the solvers: a least-squares ``system`` and its ``value_fun``, a scalar minimiser's ``fun``."""
 
 from __future__ import annotations
 
@@ -8,8 +8,9 @@ from typing import Any
 import torch
 
 from ._local_quadratic_model import LocalQuadraticModel
-from ._requests import SYSTEM, VALUE, Evaluation, Requests
+from ._requests import FUN_GRAD, GRADIENT, SYSTEM, TRIAL, VALUE, Evaluation, Requests
 from ._results import RunReport
+from ._tensors import detach_tree, split_aux
 
 Evaluated = tuple[torch.Tensor, Any, LocalQuadraticModel]
 Trial = tuple[torch.Tensor, Any, LocalQuadraticModel | None]
@@ -109,5 +110,105 @@ class SystemEvaluator:
         """:meth:`trial`, as a request."""
         if self._value_fun is None:
             return (yield from self.request_system(xv))
+        loss = yield Evaluation(VALUE, xv, self)
+        return self.finish_value(xv, loss)
+
+
+class ScalarEvaluator:
+    """Evaluations of a scalar objective ``fun`` (with its gradient from autograd) and of its ``value_fun``.
+
+    The evaluations of :func:`piazzi.lbfgs`, :func:`piazzi.bfgs` and :func:`piazzi.hzcg`, as requests
+    (:mod:`piazzi._requests`), each a generator that yields an :class:`~piazzi._requests.Evaluation` and turns the raw
+    output sent back into what the solver keeps, counted and recorded in the report (:meth:`RunReport.record`):
+
+    - :meth:`request_fun_grad`: ``(loss, aux, g)``, one ``n_fun_grad``.
+    - :meth:`request_trial`: ``(loss, aux, pending)``, the loss with its autograd graph kept (``pending``), so that the
+      solver can ask for the gradient with :meth:`request_gradient` if it accepts the point (one ``n_fun_grad`` then),
+      and counts a rejected trial itself.
+    - :meth:`request_value`: the loss from ``value_fun``, one ``n_fun``.
+
+    The gradient is taken with respect to ``x``, or on a manifold with respect to the tangent vector ``delta`` of
+    ``fun(manifold.plus(x, delta))`` at ``delta = 0``, flattened to ``(n,)``. In a single-problem run :meth:`call`
+    answers a request with the user's functions; ``fun`` and ``value_fun`` get their own copy of the point. In a batched
+    run the driver evaluates the batched functions, and ``fun`` and ``value_fun`` are never called.
+    """
+
+    def __init__(self, fun: Callable, value_fun: Callable | None, report: RunReport, *, has_aux: bool, manifold):
+        self._fun = fun
+        self._value_fun = value_fun
+        self._report = report
+        self._shape = report.shape
+        self._counts = report.counts
+        self._has_aux = has_aux
+        self._manifold = manifold
+
+    def _leaf(self, xv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The variable to differentiate with respect to, and the point to pass to ``fun`` (its own copy)."""
+        base = xv.detach().clone()
+        if self._manifold is None:
+            var = base.reshape(self._shape).requires_grad_(True)
+            return var, var
+        var = base.new_zeros(self._manifold.tangent_size(base)).requires_grad_(True)
+        return var, self._manifold.plus(base, var).reshape(self._shape)
+
+    def call(self, request: Evaluation) -> Any:
+        """The raw output for ``request`` from the user's functions: the answer of a single-problem run."""
+        if request.kind == GRADIENT:
+            loss, var = request.pending
+            return torch.autograd.grad(loss, var)[0]
+        if request.kind == VALUE:
+            assert self._value_fun is not None  # a value request is only made with a value_fun
+            with torch.no_grad():
+                return self._value_fun(request.x.reshape(self._shape).clone())
+        with torch.enable_grad():
+            var, point = self._leaf(request.x)
+            loss, aux = split_aux(self._fun(point), self._has_aux)
+            if request.kind == TRIAL:
+                return loss, aux, (loss, var)
+            return loss, aux, torch.autograd.grad(loss, var)[0]
+
+    def finish_fun_grad(self, xv: torch.Tensor, out: Any) -> tuple[torch.Tensor, Any, torch.Tensor]:
+        """``(loss, aux, g)`` from the raw output ``out`` at ``xv``, counted and recorded."""
+        loss, aux, grad = out
+        self._counts.n_fun_grad += 1
+        self._report.record(xv, loss)
+        return loss.detach().clone(), detach_tree(aux, clone=True), grad.detach().reshape(-1).clone()
+
+    def finish_trial(self, xv: torch.Tensor, out: Any) -> tuple[torch.Tensor, Any, Any]:
+        """``(loss, aux, pending)`` from the raw output ``out`` at ``xv``, recorded; counted once the solver decides."""
+        loss, aux, pending = out
+        self._report.record(xv, loss)
+        return loss.detach().clone(), detach_tree(aux, clone=True), pending
+
+    def finish_gradient(self, grad: torch.Tensor) -> torch.Tensor:
+        """The gradient of an accepted trial, flat, counted as the ``n_fun_grad`` of the trial."""
+        self._counts.n_fun_grad += 1
+        return grad.detach().reshape(-1).clone()
+
+    def finish_value(self, xv: torch.Tensor, loss: Any) -> torch.Tensor:
+        """The loss from ``value_fun``'s output at ``xv``, counted and recorded."""
+        if isinstance(loss, tuple):  # value_fun=fun with has_aux: drop the aux
+            loss = loss[0]
+        self._counts.n_fun += 1
+        self._report.record(xv, loss)
+        return loss.detach()
+
+    def request_fun_grad(self, xv: torch.Tensor) -> Requests[tuple[torch.Tensor, Any, torch.Tensor]]:
+        """The value, aux and gradient at ``xv`` (one ``n_fun_grad``), as a request."""
+        out = yield Evaluation(FUN_GRAD, xv, self)
+        return self.finish_fun_grad(xv, out)
+
+    def request_trial(self, xv: torch.Tensor) -> Requests[tuple[torch.Tensor, Any, Any]]:
+        """The value and aux at ``xv`` with the graph kept for :meth:`request_gradient`, as a request."""
+        out = yield Evaluation(TRIAL, xv, self)
+        return self.finish_trial(xv, out)
+
+    def request_gradient(self, xv: torch.Tensor, pending: Any) -> Requests[torch.Tensor]:
+        """The gradient of the trial at ``xv`` whose handle is ``pending``: the request right after that trial's."""
+        grad = yield Evaluation(GRADIENT, xv, self, pending)
+        return self.finish_gradient(grad)
+
+    def request_value(self, xv: torch.Tensor) -> Requests[torch.Tensor]:
+        """The loss at ``xv`` from ``value_fun`` (one ``n_fun``), as a request."""
         loss = yield Evaluation(VALUE, xv, self)
         return self.finish_value(xv, loss)

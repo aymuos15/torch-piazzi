@@ -10,16 +10,18 @@ import torch
 
 from ._arguments import check_tolerances
 from ._bounds import parse_bounds, projected_gradient_norm, step_in_box, step_to_bound
+from ._evaluation import ScalarEvaluator
 from ._lbfgsb import bounded_direction
 from ._line_search import (
     NonmonotoneTracker,
     armijo_search,
     check_nonmonotone,
-    hager_zhang_search,
-    wolfe_search,
+    hager_zhang_steps,
+    wolfe_steps,
 )
 from ._manifolds import Manifold, XScale, coordinate_scale, rescales_vectors, scaled_manifold
 from ._progress import with_progress
+from ._requests import Requests, relay, solver
 from ._results import Callback, OptimizeResult, RunReport
 from ._stopping import (
     RESOLUTION_ULPS,
@@ -30,7 +32,7 @@ from ._stopping import (
     start_verdict,
     within,
 )
-from ._tensors import check_x0, detach_tree, retract, split_aux, transfer
+from ._tensors import check_x0, retract, transfer
 
 LineSearch = Literal["armijo", "gll", "zh_average", "strong_wolfe", "hager_zhang"]
 
@@ -173,10 +175,11 @@ def quasi_newton(
     xtol: float = 0.0,
     callback: Callback | None = None,
     verbose: bool | int = False,
-) -> OptimizeResult:
+) -> Requests[OptimizeResult]:
     """L-BFGS (``history_size`` pairs) or, with ``history_size=None``, BFGS (a dense inverse Hessian).
 
-    The shared implementation of :func:`piazzi.lbfgs` and :func:`piazzi.bfgs`, which document it.
+    The shared implementation of :func:`piazzi.lbfgs` and :func:`piazzi.bfgs`, which document it: a generator of
+    evaluation requests (:mod:`piazzi._requests`).
     """
     if history_size is not None and history_size < 1:
         raise ValueError(f"history_size must be at least 1, got {history_size!r}")
@@ -212,52 +215,14 @@ def quasi_newton(
             scale_h = transfer(scale, "cpu", torch.float64)
     run = RunReport(shape, callback)
     counts = run.counts
-
-    def leaf(xv):
-        # The variable to differentiate with respect to, and the point to pass to fun: x itself,
-        # or, on a manifold, the tangent vector delta = 0 and the point plus(x, delta).
-        if manifold is None:
-            var = xv.detach().reshape(shape).requires_grad_(True)
-            return var, var
-        var = xv.new_zeros(manifold.tangent_size(xv)).requires_grad_(True)
-        return var, manifold.plus(xv.detach(), var).reshape(shape)
-
-    def eval_full(xv):
-        with torch.enable_grad():
-            var, xg = leaf(xv)
-            loss, aux = split_aux(fun(xg), has_aux)
-            (grad,) = torch.autograd.grad(loss, var)
-        counts.n_fun_grad += 1
-        run.record(xv, loss)
-        return loss.detach(), detach_tree(aux, clone=True), grad.detach().reshape(-1)
-
-    def eval_trial(xv):
-        """Value and aux at ``xv``, keeping the graph so that ``accept`` can add the gradient."""
-        with torch.enable_grad():
-            var, xg = leaf(xv)
-            loss, aux = split_aux(fun(xg), has_aux)
-        run.record(xv, loss)
-        return loss.detach(), detach_tree(aux, clone=True), (loss, var)
-
-    def accept(pending):
-        loss, var = pending
-        (grad,) = torch.autograd.grad(loss, var)
-        counts.n_fun_grad += 1
-        return grad.detach().reshape(-1)
+    # The evaluations, as requests: the value and gradient; a trial's value with its graph kept, whose gradient
+    # (the deferred backward pass) is requested only if the trial is accepted; and value_fun's loss.
+    evaluator = ScalarEvaluator(fun, value_fun, run, has_aux=has_aux, manifold=manifold)
+    eval_full = evaluator.request_fun_grad
 
     def reject(pending):
         if pending is not None:  # a value_fun evaluation was counted when it was made
             counts.n_fun += 1
-
-    def eval_value(xv):
-        with torch.no_grad():
-            assert value_fun is not None  # only called with a value_fun
-            loss = value_fun(xv.reshape(shape).clone())  # its own copy of the point
-        if isinstance(loss, tuple):  # value_fun=fun with has_aux: drop the aux
-            loss = loss[0]
-        counts.n_fun += 1
-        run.record(xv, loss)
-        return loss.detach()
 
     tracker: NonmonotoneTracker | None = None
 
@@ -271,7 +236,7 @@ def quasi_newton(
             message = f"{message} at the last iterate, which is not the best accepted point"
         return run.result(bx, bf, baux, n_iter, converged, message)
 
-    f, aux, g = eval_full(x)
+    f, aux, g = yield from eval_full(x)
     if (verdict := start_verdict(f, g.numel())) is not None:
         return mk_result(0, *verdict)
     mem: LimitedMemory | DenseMemory = DenseMemory() if history_size is None else LimitedMemory(history_size)
@@ -336,7 +301,7 @@ def quasi_newton(
         # ---- line search ----
         reference = None if tracker is None else tracker.reference
         if backtracking:
-            x_new, f_new, aux_new, g_new, t, x_first, first_unmoved, search_ok = armijo_search(
+            x_new, f_new, aux_new, g_new, t, x_first, first_unmoved, search_ok = yield from armijo_search(
                 x,
                 f_val,
                 d,
@@ -346,9 +311,9 @@ def quasi_newton(
                 manifold,
                 c1,
                 max_backtracks,
-                eval_trial,
-                eval_value,
-                accept,
+                evaluator.request_trial,
+                evaluator.request_value,
+                evaluator.request_gradient,
                 reject,
                 retract_ls,
                 value_fun,
@@ -357,9 +322,10 @@ def quasi_newton(
         else:
             args = (x, f_val, g, aux, d, t, t_cap, gtd, used_memory, manifold, c1, c2)
             if line_search == "hager_zhang":
-                trial = hager_zhang_search(*args, hz_epsilon, max_backtracks, eval_full, retract_ls)
+                steps = hager_zhang_steps(*args, hz_epsilon, max_backtracks, retract_ls)
             else:
-                trial = wolfe_search(*args, max_backtracks, eval_full, retract_ls)
+                steps = wolfe_steps(*args, max_backtracks, retract_ls)
+            trial = yield from relay(steps, eval_full)
             x_new, f_new, aux_new, g_new, t, x_first, first_unmoved, search_ok = trial
 
         if not search_ok:  # no sufficient decrease found
@@ -426,7 +392,7 @@ def quasi_newton(
         ):
             stalled = None
         if g_new is None:  # Armijo accepted on a value_fun evaluation: need a full eval for g
-            f_new, aux_new, g_new = eval_full(x_new)
+            f_new, aux_new, g_new = yield from eval_full(x_new)
             if reference is not None and not (math.isfinite(f_new.item()) and f_new.item() <= reference + c1 * t * gtd):
                 notify(it, f, False)
                 return mk_result(it + 1, False, "value_fun disagrees with objective at accepted trial")
@@ -486,6 +452,7 @@ def quasi_newton(
     return mk_result(max_iter, False, "max_iter reached")
 
 
+@solver
 def lbfgs(
     fun: Callable,
     x0: torch.Tensor,
@@ -512,7 +479,7 @@ def lbfgs(
     xtol: float = 0.0,
     callback: Callback | None = None,
     verbose: bool | int = False,
-) -> OptimizeResult:
+) -> Requests[OptimizeResult]:
     """Minimise a scalar function with L-BFGS and a line search.
 
     Built for expensive, deterministic objectives, where every evaluation counts. For problems with few variables
@@ -744,34 +711,37 @@ def lbfgs(
     """
     if isinstance(history_size, bool) or not isinstance(history_size, int):
         raise TypeError(f"history_size must be an int (use piazzi.bfgs for the full matrix), got {history_size!r}")
-    return quasi_newton(
-        fun,
-        x0,
-        has_aux=has_aux,
-        manifold=manifold,
-        x_scale=x_scale,
-        bounds=bounds,
-        value_fun=value_fun,
-        max_iter=max_iter,
-        lr=lr,
-        history_size=history_size,
-        line_search=line_search,
-        c1=c1,
-        c2=c2,
-        hz_epsilon=hz_epsilon,
-        gll_memory=gll_memory,
-        zh_eta=zh_eta,
-        max_backtracks=max_backtracks,
-        max_step=max_step,
-        step_tol=step_tol,
-        ftol=ftol,
-        gtol=gtol,
-        xtol=xtol,
-        callback=callback,
-        verbose=verbose,
+    return (
+        yield from quasi_newton(
+            fun,
+            x0,
+            has_aux=has_aux,
+            manifold=manifold,
+            x_scale=x_scale,
+            bounds=bounds,
+            value_fun=value_fun,
+            max_iter=max_iter,
+            lr=lr,
+            history_size=history_size,
+            line_search=line_search,
+            c1=c1,
+            c2=c2,
+            hz_epsilon=hz_epsilon,
+            gll_memory=gll_memory,
+            zh_eta=zh_eta,
+            max_backtracks=max_backtracks,
+            max_step=max_step,
+            step_tol=step_tol,
+            ftol=ftol,
+            gtol=gtol,
+            xtol=xtol,
+            callback=callback,
+            verbose=verbose,
+        )
     )
 
 
+@solver
 def bfgs(
     fun: Callable,
     x0: torch.Tensor,
@@ -796,7 +766,7 @@ def bfgs(
     xtol: float = 0.0,
     callback: Callback | None = None,
     verbose: bool | int = False,
-) -> OptimizeResult:
+) -> Requests[OptimizeResult]:
     """Minimise a scalar function with BFGS and a line search.
 
     Built for expensive, deterministic objectives with few variables (rigid or affine registration, camera
@@ -879,28 +849,30 @@ def bfgs(
         >>> res.x, res.converged
         (tensor([1.0000, 1.0000], dtype=torch.float64), True)
     """
-    return quasi_newton(
-        fun,
-        x0,
-        has_aux=has_aux,
-        manifold=manifold,
-        x_scale=x_scale,
-        value_fun=value_fun,
-        max_iter=max_iter,
-        lr=lr,
-        history_size=None,
-        line_search=line_search,
-        c1=c1,
-        c2=c2,
-        hz_epsilon=hz_epsilon,
-        gll_memory=gll_memory,
-        zh_eta=zh_eta,
-        max_backtracks=max_backtracks,
-        max_step=max_step,
-        step_tol=step_tol,
-        ftol=ftol,
-        gtol=gtol,
-        xtol=xtol,
-        callback=callback,
-        verbose=verbose,
+    return (
+        yield from quasi_newton(
+            fun,
+            x0,
+            has_aux=has_aux,
+            manifold=manifold,
+            x_scale=x_scale,
+            value_fun=value_fun,
+            max_iter=max_iter,
+            lr=lr,
+            history_size=None,
+            line_search=line_search,
+            c1=c1,
+            c2=c2,
+            hz_epsilon=hz_epsilon,
+            gll_memory=gll_memory,
+            zh_eta=zh_eta,
+            max_backtracks=max_backtracks,
+            max_step=max_step,
+            step_tol=step_tol,
+            ftol=ftol,
+            gtol=gtol,
+            xtol=xtol,
+            callback=callback,
+            verbose=verbose,
+        )
     )

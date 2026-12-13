@@ -1,9 +1,11 @@
 """Evaluation requests: the solvers ask for evaluations, and a driver answers them.
 
-A solver that supports batched runs (:func:`piazzi.gauss_newton` and :func:`piazzi.dogleg`) is written as a generator
-that yields an :class:`Evaluation` whenever it needs the system or the loss at a point, and receives the user
-function's raw output back. It turns that output into a model, counts it and records it itself (through its
-:class:`~piazzi._evaluation.SystemEvaluator`), so that a driver only calls functions:
+A solver that supports batched runs (:func:`piazzi.gauss_newton`, :func:`piazzi.dogleg`, :func:`piazzi.trf`,
+:func:`piazzi.lbfgs`, :func:`piazzi.bfgs` and :func:`piazzi.hzcg`) is written as a generator that yields an
+:class:`Evaluation` whenever it needs the system, the value and gradient, or the loss at a point, and receives the user
+function's raw output back. It turns that output into a model (or a loss and gradient), counts it and records it itself
+(through its :class:`~piazzi._evaluation.SystemEvaluator` or :class:`~piazzi._evaluation.ScalarEvaluator`), so that a
+driver only calls functions:
 
 - :func:`run`, the single-problem driver, calls the user's own function at each request, as the solver used to do
   itself: the same calls in the same order, so that a single problem's results do not change.
@@ -28,12 +30,28 @@ from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar, cast
 import torch
 
 if TYPE_CHECKING:
-    from ._evaluation import SystemEvaluator
+    from ._evaluation import ScalarEvaluator, SystemEvaluator
 
-__all__ = ["SYSTEM", "VALUE", "Evaluation", "Requests", "drive", "relay", "requests_of", "run", "solver"]
+__all__ = [
+    "FUN_GRAD",
+    "GRADIENT",
+    "SYSTEM",
+    "TRIAL",
+    "VALUE",
+    "Evaluation",
+    "Requests",
+    "drive",
+    "relay",
+    "requests_of",
+    "run",
+    "solver",
+]
 
 SYSTEM = "system"  # the full system (loss, gradient and curvature, or the residuals and Jacobian): one n_system
 VALUE = "value"  # the loss alone, from value_fun: one n_fun
+FUN_GRAD = "fun_grad"  # a scalar objective's value and gradient: one n_fun_grad
+TRIAL = "trial"  # a scalar objective's value, with its autograd graph kept for a GRADIENT request that may follow
+GRADIENT = "gradient"  # the gradient of the TRIAL just answered, by a backward through its graph: one n_fun_grad
 
 R = TypeVar("R")
 P = ParamSpec("P")
@@ -45,15 +63,24 @@ A = TypeVar("A")
 class Evaluation:
     """A solver's request for an evaluation.
 
+    The kinds are :data:`SYSTEM` and :data:`VALUE` for the least-squares solvers, and :data:`FUN_GRAD`, :data:`VALUE`,
+    :data:`TRIAL` and :data:`GRADIENT` for the scalar minimisers (:class:`~piazzi._evaluation.ScalarEvaluator`). A
+    :data:`GRADIENT` request asks for the gradient of the :data:`TRIAL` that its solver has just been answered,
+    ``pending`` being that reply's handle; a solver makes it as its next request or not at all, so that a driver can
+    answer the gradients of a call's rows with one backward through that call's graph, and then free it.
+
     Attributes:
-        kind (str): :data:`SYSTEM` or :data:`VALUE`.
+        kind (str): :data:`SYSTEM`, :data:`VALUE`, :data:`FUN_GRAD`, :data:`TRIAL` or :data:`GRADIENT`.
         x (Tensor): the point, flat, of shape ``(n,)``: the solver's own tensor, which a driver must not change.
-        evaluator (SystemEvaluator): the solver's evaluator, which calls the user's function in a single-problem run.
+        evaluator (SystemEvaluator or ScalarEvaluator): the solver's evaluator, which calls the user's function in a
+            single-problem run.
+        pending (Any): for :data:`GRADIENT`, the handle of the trial; else ``None``.
     """
 
     kind: str
     x: torch.Tensor
-    evaluator: SystemEvaluator
+    evaluator: SystemEvaluator | ScalarEvaluator
+    pending: Any = None
 
 
 Requests = Generator[Evaluation, Any, R]

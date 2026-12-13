@@ -214,13 +214,13 @@ def test_counts_callback_and_no_repeated_evaluations(line_search):
 
 @pytest.mark.parametrize("line_search", SEARCHES)
 def test_failed_conjugate_search_restarts_and_recovers(line_search, monkeypatch):
-    name = "hager_zhang_search" if line_search == "hager_zhang" else "wolfe_search"
+    name = "hager_zhang_steps" if line_search == "hager_zhang" else "wolfe_steps"
     search = getattr(_hzcg, name)
     calls, infos = [], []
 
     def fail_second_search(*args):
         calls.append(1)
-        trial = search(*args)
+        trial = yield from search(*args)
         return (*trial[:-1], False) if len(calls) == 2 else trial
 
     monkeypatch.setattr(_hzcg, name, fail_second_search)

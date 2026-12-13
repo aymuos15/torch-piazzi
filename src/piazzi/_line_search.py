@@ -7,12 +7,17 @@ Provides:
   searches, here and in :func:`piazzi.gauss_newton` and :func:`piazzi.dogleg`, and its quadratic interpolation;
   :func:`ceres_step`, the interpolation of Ceres Solver's Armijo search, which the projected search of
   :func:`piazzi.dogleg` uses.
-- :func:`armijo_search`: cheap Armijo backtracking (one forward pass per rejected trial).
-- :func:`wolfe_search`: strong Wolfe bracketing and zoom with cubic interpolation.
-- :func:`hager_zhang_search`: the Hager-Zhang search of CG_DESCENT, with approximate Wolfe conditions.
+- :func:`armijo_search`: cheap Armijo backtracking (one forward pass per rejected trial), a generator of evaluation
+  requests that relays :func:`backtrack_steps`.
+- :func:`wolfe_steps` (run by :func:`wolfe_search`): strong Wolfe bracketing and zoom with cubic interpolation.
+- :func:`hager_zhang_steps` (run by :func:`hager_zhang_search`): the Hager-Zhang search of CG_DESCENT, with
+  approximate Wolfe conditions.
 
-The search routines accept pre-wired ``eval_*`` callables from the caller so that
-evaluation counting and graph management stay in the solver.  The common return tuple is::
+Evaluation counting and graph management stay in the solver: :func:`armijo_search` takes the solver's evaluations as
+generators of requests, and :func:`wolfe_steps` and :func:`hager_zhang_steps` are generators of plain steps (each
+trial point, answered with its value, aux and gradient), which a solver relays inside its requests
+(:func:`piazzi._requests.relay`) and :func:`wolfe_search` and :func:`hager_zhang_search` run with a function. The
+common return tuple is::
 
     (x_new, f_new, aux_new, g_new_or_None, t_accepted, x_first, first_unmoved, search_ok)
 
@@ -362,21 +367,22 @@ def armijo_search(
     manifold,
     c1: float,
     max_backtracks: int,
-    eval_trial,
-    eval_value,
-    accept,
-    reject,
+    eval_trial: Callable[[torch.Tensor], Requests[tuple[torch.Tensor, Any, Any]]],
+    eval_value: Callable[[torch.Tensor], Requests[torch.Tensor]],
+    accept: Callable[[torch.Tensor, Any], Requests[torch.Tensor]],
+    reject: Callable[[Any], None],
     retract,
     value_fun,
     *,
     f_ref: float | None = None,
-):
-    """Armijo backtracking line search.
+) -> Requests[tuple]:
+    """Armijo backtracking line search, as a generator of evaluation requests (:mod:`piazzi._requests`).
 
     Each trial that fails the sufficient-decrease condition costs one forward pass (via
     ``eval_trial`` or ``eval_value``); the backward pass runs only once a point is accepted
-    (via ``accept``).  When the accepted point came from a ``value_fun`` evaluation the
-    returned ``g_new`` is ``None``; the caller must call its full evaluator.
+    (via ``accept``), as the request right after that point's evaluation.  When the accepted point came from a
+    ``value_fun`` evaluation the returned ``g_new`` is ``None``; the caller must call its full evaluator. The loop is
+    :func:`backtrack_steps`, relayed.
 
     Args:
         x (Tensor): current flat iterate.
@@ -388,9 +394,9 @@ def armijo_search(
         manifold: manifold object or ``None``.
         c1 (float): Armijo sufficient-decrease constant.
         max_backtracks (int): maximum number of step reductions.
-        eval_trial: ``eval_trial(xv)`` → ``(f, aux, pending)``.
-        eval_value: ``eval_value(xv)`` → ``f`` (no-grad, only called when ``value_fun`` is set).
-        accept: ``accept(pending)`` → ``g``; runs the deferred backward pass and counts it.
+        eval_trial: ``eval_trial(xv)``, the requests of ``(f, aux, pending)``.
+        eval_value: ``eval_value(xv)``, the requests of ``f`` (no-grad, only called when ``value_fun`` is set).
+        accept: ``accept(xv, pending)``, the requests of ``g``: the deferred backward pass, counted.
         reject: ``reject(pending)``; counts the rejected forward pass.
         retract: ``retract(manifold, x, delta)`` → ``x_new``.
         value_fun: the value-only callable, or ``None``.
@@ -402,41 +408,41 @@ def armijo_search(
             ``first_unmoved`` is ``False`` on success and only checked on failure.
     """
     x_new = retract(manifold, x, t * d)
-    f_new, aux_new, pending = eval_trial(x_new)
+    f_new, aux_new, pending = yield from eval_trial(x_new)
     first_value = f_new.item()
     x_first = x_new if math.isfinite(first_value) else None
     reference = f_val if f_ref is None else f_ref
 
-    def evaluate(t_next):
+    def evaluate(t_next: float) -> Requests[float]:
         nonlocal x_new, f_new, aux_new, pending
         reject(pending)
         pending = None  # free the rejected trial's graph before the next forward pass
         x_new = retract(manifold, x, t_next * d)
         if value_fun is None:
-            f_new, aux_new, pending = eval_trial(x_new)
+            f_new, aux_new, pending = yield from eval_trial(x_new)
         else:
-            f_new, pending = eval_value(x_new), None
+            f_new, pending = (yield from eval_value(x_new)), None
         return f_new.item()
 
-    t, _, ok = backtrack(
+    steps = backtrack_steps(
         t,
         first_value,
         lambda f, t_: _armijo_ok(f, reference + c1 * t_ * gtd),
         lambda t_, f: quadratic_step(t_, f, f_val, gtd),
-        evaluate,
         max_backtracks,
     )
+    t, _, ok = yield from relay(steps, evaluate)
     if not ok:  # no sufficient decrease found
         first_unmoved = used_memory and x_first is not None and unmoved(manifold, x, x_first)
         reject(pending)
         return x_new, f_new, aux_new, None, t, x_first, first_unmoved, False
     # Accepted.  Resolve the deferred backward pass, or flag that the caller must re-evaluate.
     # pending is None when the accepted point came from a value_fun evaluation (no graph kept).
-    g_new = None if pending is None else accept(pending)
+    g_new = None if pending is None else (yield from accept(x_new, pending))
     return x_new, f_new, aux_new, g_new, t, x_first, False, True
 
 
-def wolfe_search(
+def wolfe_steps(
     x: torch.Tensor,
     f_val: float,
     g: torch.Tensor,
@@ -450,14 +456,17 @@ def wolfe_search(
     c1: float,
     c2: float,
     max_ls: int,
-    eval_full,
     retract,
-):
+) -> Generator[torch.Tensor, tuple[torch.Tensor, Any, torch.Tensor], tuple]:
     """Strong Wolfe line search: bracketing phase then zoom with cubic interpolation.
+
+    A generator of plain steps: it yields each trial point and receives ``(f, aux, g)`` there, the value-and-gradient
+    evaluation that the caller counts. :func:`wolfe_search` runs it with a function; a solver relays it
+    (:func:`piazzi._requests.relay`) inside its requests.
 
     Implements Nocedal and Wright (2006) Algorithms 3.5 and 3.6.  Every trial point requires
     a gradient evaluation (the curvature condition needs it), so all evaluations are counted
-    in ``n_fun_grad`` (via ``eval_full``).  The curvature condition guarantees ``sᵀy > 0``
+    in ``n_fun_grad`` by the caller.  The curvature condition guarantees ``sᵀy > 0``
     at any point that fully satisfies the strong Wolfe conditions; when the budget is exhausted
     the best point found is returned with ``search_ok=True`` if it moved and satisfies Armijo,
     or ``search_ok=False`` otherwise (a step of length zero is never a success).
@@ -483,8 +492,6 @@ def wolfe_search(
         c2 (float): curvature constant (``c1 < c2 < 1``).
         max_ls (int): number of trial points after the first one (as ``max_backtracks`` for
             Armijo), for the bracketing and zoom phases together.
-        eval_full: ``eval_full(xv)`` → ``(f, aux, g)`` (value, aux, gradient); counts one
-            ``n_fun_grad``.
         retract: ``retract(manifold, x, delta)`` → ``x_new``.
 
     Returns:
@@ -506,7 +513,7 @@ def wolfe_search(
     done = False
 
     x_new = retract(manifold, x, t * d)
-    f_new, aux_new, g_new = eval_full(x_new)
+    f_new, aux_new, g_new = yield x_new
     g_new_v: torch.Tensor = g_new
     f_new_v, gtd_new = host_scalars(f_new, torch.dot(g_new_v, d))
     x_first = x_new if math.isfinite(f_new_v) else None
@@ -553,7 +560,7 @@ def wolfe_search(
         x_prev = x_new
         t = t_new
         x_new = retract(manifold, x, t * d)
-        f_new, aux_new, g_new = eval_full(x_new)
+        f_new, aux_new, g_new = yield x_new
         g_new_v = g_new
         f_new_v, gtd_new = host_scalars(f_new, torch.dot(g_new_v, d))
         ls_iter += 1
@@ -622,7 +629,7 @@ def wolfe_search(
             insuf_progress = False
 
         x_new = retract(manifold, x, t * d)
-        f_new, aux_new, g_new = eval_full(x_new)
+        f_new, aux_new, g_new = yield x_new
         g_new_v = g_new
         f_new_v, gtd_new = host_scalars(f_new, torch.dot(g_new_v, d))
         ls_iter += 1
@@ -668,6 +675,28 @@ def wolfe_search(
     return x_new, f_new, aux_new, g_new_v, t, x_first, first_unmoved, search_ok
 
 
+def wolfe_search(
+    x: torch.Tensor,
+    f_val: float,
+    g: torch.Tensor,
+    aux,
+    d: torch.Tensor,
+    t_init: float,
+    t_max: float,
+    gtd: float,
+    used_memory: bool,
+    manifold,
+    c1: float,
+    c2: float,
+    max_ls: int,
+    eval_full,
+    retract,
+):
+    """:func:`wolfe_steps` with ``eval_full(xv) -> (f, aux, g)`` evaluating each trial point."""
+    steps = wolfe_steps(x, f_val, g, aux, d, t_init, t_max, gtd, used_memory, manifold, c1, c2, max_ls, retract)
+    return drive(steps, eval_full)
+
+
 class _SearchEnded(Exception):
     """Ends the Hager-Zhang search early; the search then falls back to its best point.
 
@@ -676,7 +705,7 @@ class _SearchEnded(Exception):
     """
 
 
-def hager_zhang_search(
+def hager_zhang_steps(
     x: torch.Tensor,
     f_val: float,
     g: torch.Tensor,
@@ -691,10 +720,12 @@ def hager_zhang_search(
     c2: float,
     epsilon: float,
     max_ls: int,
-    eval_full,
     retract,
-):
+) -> Generator[torch.Tensor, tuple[torch.Tensor, Any, torch.Tensor], tuple]:
     """Hager-Zhang line search: bracketing, secant steps and bisection with approximate Wolfe conditions.
+
+    A generator of plain steps, as :func:`wolfe_steps`: it yields each trial point and receives ``(f, aux, g)`` there.
+    :func:`hager_zhang_search` runs it with a function; a solver relays it inside its requests.
 
     Implements Algorithm 851 (CG_DESCENT) of Hager and Zhang (2006), in the form of
     ``LineSearches.jl::HagerZhang`` (MIT licence, itself from Optim.jl): bracket (stages B0-B3),
@@ -702,7 +733,7 @@ def hager_zhang_search(
     accepted when it satisfies the Wolfe conditions with ``delta = c1`` and ``sigma = c2``, or the
     approximate Wolfe conditions ``(2 c1 - 1) g.d <= g_t.d <= c2 g.d`` with ``f_t <= f + epsilon |f|``,
     which stay meaningful where the loss differences are lost in rounding noise. Every trial
-    needs the gradient, so every evaluation is counted by ``eval_full``.
+    needs the gradient, so every evaluation is a value-and-gradient one.
 
     As in the references, a point that satisfies the approximate conditions may be higher than
     the starting value, by at most ``epsilon |f|``; ``epsilon=0`` makes the search monotone.
@@ -731,7 +762,6 @@ def hager_zhang_search(
         c2 (float): curvature constant ``sigma`` (``c1 < c2 < 1``).
         epsilon (float): relative tolerance of the approximate Wolfe conditions.
         max_ls (int): number of trial points after the first one.
-        eval_full: ``eval_full(xv)`` -> ``(f, aux, g)``; counts one ``n_fun_grad``.
         retract: ``retract(manifold, x, delta)`` -> ``x_new``.
 
     Returns:
@@ -745,11 +775,11 @@ def hager_zhang_search(
     alphas, values, slopes = [0.0], [f_val], [gtd]
     pts_x, pts_f, pts_aux, pts_g = [x], [torch.tensor(f_val, dtype=g.dtype, device=g.device)], [aux], [g]
 
-    def evaluate(t: float) -> int:
+    def evaluate(t: float) -> Generator[torch.Tensor, Any, int]:
         if len(alphas) - 1 > max_ls:
             raise _SearchEnded
         x_t = retract(manifold, x, t * d)
-        f_t, aux_t, g_t = eval_full(x_t)
+        f_t, aux_t, g_t = yield x_t
         alphas.append(t)
         f_value, slope = host_scalars(f_t, torch.dot(g_t, d))
         values.append(f_value)
@@ -792,11 +822,12 @@ def hager_zhang_search(
             return math.nan
         return (alphas[ia] * slopes[ib] - alphas[ib] * slopes[ia]) / den
 
-    def bisect(ia: int, ib: int):  # HZ, stage U3 with theta = 1/2: returns (ia, ib, wolfe found at ib)
+    def bisect(ia: int, ib: int) -> Generator[torch.Tensor, Any, tuple[int, int, bool]]:
+        # HZ, stage U3 with theta = 1/2: returns (ia, ib, wolfe found at ib)
         a, b = alphas[ia], alphas[ib]
         while not collapsed(a, b):
             mid = 0.5 * (a + b)
-            im = evaluate(mid)
+            im = yield from evaluate(mid)
             if satisfies_wolfe(im):
                 return ia, im, True
             if slopes[im] >= 0.0:
@@ -807,7 +838,7 @@ def hager_zhang_search(
                 b, ib = mid, im
         return ia, ib, False
 
-    def update(ia: int, ib: int, ic: int):  # HZ, stages U0-U3
+    def update(ia: int, ib: int, ic: int) -> Generator[torch.Tensor, Any, tuple[int, int, bool]]:  # HZ, U0-U3
         a, b, c = alphas[ia], alphas[ib], alphas[ic]
         if not a < c < b:  # only a point strictly inside can narrow the bracket
             return ia, ib, False
@@ -815,19 +846,20 @@ def hager_zhang_search(
             return ia, ic, False
         if values[ic] <= phi_lim and math.isfinite(slopes[ic]):
             return ic, ib, False
-        return bisect(ia, ic)
+        return (yield from bisect(ia, ic))
 
-    def secant2(ia: int, ib: int):  # HZ, stages S1-S4: returns (wolfe found, iA, iB)
+    def secant2(ia: int, ib: int) -> Generator[torch.Tensor, Any, tuple[bool, int, int]]:
+        # HZ, stages S1-S4: returns (wolfe found, iA, iB)
         if not slopes[ia] < 0.0:  # the bracket invariant: inaccurate gradients can break it
             raise _SearchEnded
         a, b = alphas[ia], alphas[ib]
         c = secant(ia, ib)
         if not a < c < b:  # not finite, or on an endpoint: bisect instead
             c = 0.5 * (a + b)
-        ic = evaluate(c)
+        ic = yield from evaluate(c)
         if satisfies_wolfe(ic):
             return True, ic, ic
-        i_a, i_b, found = update(ia, ib, ic)
+        i_a, i_b, found = yield from update(ia, ib, ic)
         if found:
             return True, i_b, i_b
         if i_b == ic:  # b was updated: also update a
@@ -835,10 +867,10 @@ def hager_zhang_search(
         elif i_a == ic:
             c = secant(ia, i_a)
         if (i_a == ic or i_b == ic) and alphas[i_a] < c < alphas[i_b]:
-            ic = evaluate(c)
+            ic = yield from evaluate(c)
             if satisfies_wolfe(ic):
                 return True, ic, ic
-            i_a, i_b, found = update(i_a, i_b, ic)
+            i_a, i_b, found = yield from update(i_a, i_b, ic)
             if found:
                 return True, i_b, i_b
         return False, i_a, i_b
@@ -848,14 +880,14 @@ def hager_zhang_search(
     try:
         # ---- first trial: shrink while the value or slope is not finite ----
         c = min(t_init, t_max)
-        ic = evaluate(c)
+        ic = yield from evaluate(c)
         x_first = pts_x[ic] if math.isfinite(values[ic]) else None
         first_unmoved = used_memory and x_first is not None and unmoved(manifold, x, x_first)
         for _ in range(math.ceil(-math.log2(dtype_eps))):
             if finite(ic):
                 break
             c *= psi3
-            ic = evaluate(c)
+            ic = yield from evaluate(c)
         if not finite(ic):
             raise _SearchEnded
         if satisfies_wolfe(ic):
@@ -870,7 +902,7 @@ def hager_zhang_search(
                 ia = next((i for i in range(ib - 1, -1, -1) if finite(i) and values[i] <= phi_lim), 0)
                 break
             if values[ic] > phi_lim:  # downhill slope but higher value: crested over a peak
-                ia, ib, found = bisect(0, ic)
+                ia, ib, found = yield from bisect(0, ic)
                 if found:
                     return result(ib)
                 break
@@ -879,13 +911,13 @@ def hager_zhang_search(
             if math.nextafter(c_old, math.inf) >= alpha_max:
                 return result(i_old)
             c = min(c_old * rho, alpha_max)
-            ic = evaluate(c)
+            ic = yield from evaluate(c)
             for _ in range(math.ceil(-math.log2(dtype_eps))):
                 if finite(ic) or c <= math.nextafter(c_old, math.inf):
                     break
                 alpha_max = c  # steps from c on are assumed to be infeasible
                 c = 0.5 * (c_old + c)
-                ic = evaluate(c)
+                ic = yield from evaluate(c)
             if not finite(ic):
                 return result(i_old)
             if satisfies_wolfe(ic):
@@ -896,7 +928,7 @@ def hager_zhang_search(
             a, b = alphas[ia], alphas[ib]
             if collapsed(a, b):
                 return result(ia)
-            found, i_a, i_b = secant2(ia, ib)
+            found, i_a, i_b = yield from secant2(ia, ib)
             if found:
                 return result(i_a)
             width = alphas[i_b] - alphas[i_a]
@@ -904,10 +936,10 @@ def hager_zhang_search(
                 ia, ib = i_a, i_b
             else:  # the secant steps converge too slowly: bisect
                 mid = 0.5 * (alphas[i_a] + alphas[i_b])
-                im = evaluate(mid)
+                im = yield from evaluate(mid)
                 if satisfies_wolfe(im):
                     return result(im)
-                ia, ib, found = update(i_a, i_b, im)
+                ia, ib, found = yield from update(i_a, i_b, im)
                 if found:
                     return result(ib)
     except _SearchEnded:
@@ -915,3 +947,28 @@ def hager_zhang_search(
     # Budget spent, or no finite point: the best acceptable point, if any.
     best = min((i for i in range(1, len(alphas)) if acceptable(i)), key=lambda i: values[i], default=None)
     return result(best if best is not None else min(1, len(alphas) - 1))
+
+
+def hager_zhang_search(
+    x: torch.Tensor,
+    f_val: float,
+    g: torch.Tensor,
+    aux,
+    d: torch.Tensor,
+    t_init: float,
+    t_max: float,
+    gtd: float,
+    used_memory: bool,
+    manifold,
+    c1: float,
+    c2: float,
+    epsilon: float,
+    max_ls: int,
+    eval_full,
+    retract,
+):
+    """:func:`hager_zhang_steps` with ``eval_full(xv) -> (f, aux, g)`` evaluating each trial point."""
+    steps = hager_zhang_steps(
+        x, f_val, g, aux, d, t_init, t_max, gtd, used_memory, manifold, c1, c2, epsilon, max_ls, retract
+    )
+    return drive(steps, eval_full)

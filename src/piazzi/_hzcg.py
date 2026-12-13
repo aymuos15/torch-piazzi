@@ -10,12 +10,14 @@ from typing import Any, Literal
 import torch
 
 from ._arguments import check_choice, check_tolerances
-from ._line_search import hager_zhang_search, wolfe_search
+from ._evaluation import ScalarEvaluator
+from ._line_search import hager_zhang_steps, wolfe_steps
 from ._manifolds import Manifold, XScale, scaled_manifold
 from ._progress import with_progress
+from ._requests import Requests, relay, solver
 from ._results import Callback, OptimizeResult, RunReport
 from ._stopping import function_change_small, gradient_small, relative_step_small, start_verdict, within
-from ._tensors import check_x0, detach_tree, host_scalars, retract, split_aux
+from ._tensors import check_x0, host_scalars, retract
 
 __all__ = ["hzcg"]
 
@@ -64,6 +66,7 @@ def _direction(g: torch.Tensor, g_new: torch.Tensor, d: torch.Tensor, eta: float
     return candidate, beta != 0
 
 
+@solver
 def hzcg(
     fun: Callable,
     x0: torch.Tensor,
@@ -85,7 +88,7 @@ def hzcg(
     xtol: float = 0.0,
     callback: Callback | None = None,
     verbose: bool | int = False,
-) -> OptimizeResult:
+) -> Requests[OptimizeResult]:
     """Minimise a scalar function with Hager-Zhang nonlinear conjugate gradients.
 
     The original safeguarded update of Hager and Zhang (2006), Algorithm 851:
@@ -220,28 +223,16 @@ def hzcg(
     x, shape = check_x0(x0, manifold)
     manifold = scaled_manifold(manifold, x_scale)
     run = RunReport(shape, callback)
+    evaluator = ScalarEvaluator(fun, None, run, has_aux=has_aux, manifold=manifold)
     # At most two search budgets: retain a failed conjugate search through its retry.
     cache: list[tuple[torch.Tensor, torch.Tensor, Any, torch.Tensor]] = []
 
-    def evaluate(xv):
+    def evaluate(xv: torch.Tensor) -> Requests[tuple[torch.Tensor, Any, torch.Tensor]]:
         key = xv.detach().cpu()
         for point, loss, output, grad in cache:
             if torch.equal(point, key):
                 return loss, output, grad
-        with torch.enable_grad():
-            base = xv.detach().clone()
-            if manifold is None:
-                var = base.reshape(shape).requires_grad_(True)
-                point = var
-            else:
-                var = base.new_zeros(manifold.tangent_size(base)).requires_grad_(True)
-                point = manifold.plus(base, var).reshape(shape)
-            loss, output = split_aux(fun(point), has_aux)
-            (grad,) = torch.autograd.grad(loss, var)
-        run.counts.n_fun_grad += 1
-        run.record(base, loss)
-        loss, output = loss.detach().clone(), detach_tree(output, clone=True)
-        grad = grad.detach().reshape(-1).clone()
+        loss, output, grad = yield from evaluator.request_fun_grad(xv)
         cache.append((key, loss, output, grad))
         return loss, output, grad
 
@@ -264,7 +255,7 @@ def hzcg(
     def initial_length():
         return lr * min(1.0, 1.0 / max(g.abs().sum().item(), torch.finfo(g.dtype).tiny))
 
-    f, aux, g = evaluate(x)
+    f, aux, g = yield from evaluate(x)
     f_val = f.item()
     if (verdict := start_verdict(f, g.numel())) is not None:
         return result(0, *verdict)
@@ -294,9 +285,10 @@ def hzcg(
         if length > 0:  # Scaling lr or max_step can underflow: neither search accepts a zero initial length.
             args = (x, f_val, g, aux, d, length, cap, slope, False, manifold, c1, c2)
             if line_search == "hager_zhang":
-                trial = hager_zhang_search(*args, hz_epsilon, max_backtracks, evaluate, retract)
+                steps = hager_zhang_steps(*args, hz_epsilon, max_backtracks, retract)
             else:
-                trial = wolfe_search(*args, max_backtracks, evaluate, retract)
+                steps = wolfe_steps(*args, max_backtracks, retract)
+            trial = yield from relay(steps, evaluate)
             x_new, f_new, aux_new, g_new, length, _, _, ok = trial
             if ok:
                 new_key = x_new.detach().cpu()
