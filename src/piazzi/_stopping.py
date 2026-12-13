@@ -39,11 +39,6 @@ def minimum(a: Any, b: Any) -> Any:
     return torch.where(b < a, b, a)
 
 
-def is_finite(v: Any) -> Any:
-    """``math.isfinite(v)`` for a float, elementwise for a tensor."""
-    return torch.isfinite(v) if isinstance(v, torch.Tensor) else math.isfinite(v)
-
-
 def gain_ratio(actual: Any, pred: Any) -> Any:
     """The decrease ``actual`` against the decrease ``pred`` that a model predicted, ``pred`` floored at ``1e-20``."""
     return actual / maximum(pred, 1e-20)

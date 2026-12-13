@@ -210,3 +210,65 @@ def test_the_checks_of_a_single_run_come_first():
         piazzi.least_squares_batched(exponential, x0, args=args, vectorised=True, damping="unknown")
     with pytest.raises(ValueError, match="vectorised must be"):
         piazzi.least_squares_batched(exponential, x0, args=args, vectorised="yes")
+
+
+def test_max_iter_ends_a_run_before_the_new_model_is_checked():
+    """A step accepted on the last iteration ends the run on max_iter, as in the generator's loop, which never checks
+    that point's gradient: the phases reported "gradient below gtol" (converged) there."""
+    x0, args = exponential_batch(16, noise=0.01)
+    for max_iter in range(1, 8):
+        options = {"max_iter": max_iter, "gtol": 1e-4, "step_tol": 1e-14}
+        a = piazzi.least_squares_batched(exponential, x0, args=args, jac=exponential_jac, vectorised=False, **options)
+        b = piazzi.least_squares_batched(exponential, x0, args=args, jac=exponential_jac, vectorised=True, **options)
+        same_runs(a, b)
+
+
+def test_a_damping_beyond_the_solve_dtype_is_left_to_the_generator():
+    """With Marquardt damping, a damping above the largest float32 is rescaled by the generator (lam * max(D) stays
+    finite); cast to float32 in the phases it overflowed, gave a zero step, and the problem left the phases with a step
+    its generator would not take."""
+    curvature = 1e-30
+
+    def system(x):
+        moved = x[:, 0] != 0
+        loss = torch.where(moved, torch.nan, 1.0).to(torch.float64)
+        g = torch.full_like(x, curvature)
+        return loss, g, torch.full((len(x), 1, 1), curvature, dtype=torch.float64)
+
+    x0 = torch.zeros(16, 1, dtype=torch.float64)
+    options = {"damping": "marquardt", "solve_dtype": torch.float32, "max_rejections": 30}
+    a = piazzi.least_squares_system_batched(system, x0, vectorised=False, **options)
+    b = piazzi.least_squares_system_batched(system, x0, vectorised=True, **options)
+    same_runs(a, b)
+
+
+def test_value_losses_keep_their_dtype_through_a_hand_off(monkeypatch):
+    """A float64 value_fun next to a float32 system: the losses kept for a hand-off (and the rejected trial's loss in
+    its resume state) are the value_fun's, not rounded to the system's dtype."""
+    kept_dtypes, rejected_dtypes = [], []
+    original = piazzi._phases.PhaseDriver.hand_off
+
+    def hand_off(self, i, state, kept):
+        kept_dtypes.extend(reply.dtype for kind, _, reply in kept if kind == "value")
+        if state.loop.rejected is not None:
+            rejected_dtypes.append(state.loop.rejected[1].dtype)
+        return original(self, i, state, kept)
+
+    monkeypatch.setattr(piazzi._phases.PhaseDriver, "hand_off", hand_off)
+    x0, (t, y) = exponential_batch(64, dtype=torch.float32, noise=0.01)
+
+    def value_fun(x, t, y):
+        return exponential_value(x.double(), t.double(), y.double())
+
+    piazzi.least_squares_system_batched(
+        exponential_system, x0, args=(t, y), value_fun=value_fun, tau=1.0, vectorised=True
+    )
+    assert kept_dtypes and set(kept_dtypes) == {torch.float64}
+    assert rejected_dtypes and torch.float64 in rejected_dtypes
+
+
+@pytest.mark.parametrize("vectorised", [1, 0, 1.0, "yes"])
+def test_vectorised_takes_a_bool_or_auto(vectorised):
+    x0, args = exponential_batch(16)
+    with pytest.raises(ValueError, match="vectorised must be"):
+        piazzi.least_squares_batched(exponential, x0, args=args, vectorised=vectorised)

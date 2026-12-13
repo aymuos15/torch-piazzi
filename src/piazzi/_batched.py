@@ -736,11 +736,11 @@ def least_squares_system_batched(
     options: dict[str, Any] = dict(kwargs)
     if method in ("lm", "gn"):
         options["method"] = method
+    if not (isinstance(vectorised, bool) or vectorised == "auto"):  # not 1 or 0, which equal True and False
+        raise ValueError(f"vectorised must be True, False or 'auto', not {vectorised!r}")
     reason = _not_in_phases(method, bounds, callback, has_aux, x_scale, manifolds, state_device, options)
     if vectorised is True and reason is not None:
         raise ValueError(f"vectorised=True: the vectorised phases do not cover this run ({reason})")
-    if vectorised not in (True, False, "auto"):
-        raise ValueError(f"vectorised must be True, False or 'auto', not {vectorised!r}")
     if reason is None and (vectorised is True or (vectorised == "auto" and batch >= PHASES_MIN_BATCH)):
         shared = manifold if x_scale is None else manifolds[0]
         return _lm_in_phases(

@@ -298,10 +298,10 @@ class LevenbergMarquardtPhases:
     (:func:`damping_after_accept`, :func:`damping_after_reject`), the convergence test of a lightly damped short step,
     and the stops on a non-finite start or model, a zero gradient, ``gtol``, ``ftol``, ``max_iter`` and
     ``max_rejections``. A problem whose iteration needs a rule that is not implemented here is handed to its generator,
-    resumed at the start of that iteration (:meth:`_hand_off`): a failed or non-finite solve (raising the damping and
-    its floor), a step that does not move ``x`` or repeats the last rejected point, a short step that is not lightly
-    damped, and the evidence at a minimiser after a rejection (the Gauss-Newton check, the noise-floor verdicts, the
-    Gauss-Newton trial).
+    resumed at the start of that iteration (:meth:`_hand_off`): a damping beyond the largest number of the solve dtype,
+    a failed or non-finite solve (raising the damping and its floor), a step that does not move ``x`` or repeats the
+    last rejected point, a short step that is not lightly damped, and the evidence at a minimiser after a rejection
+    (the Gauss-Newton check, the noise-floor verdicts, the Gauss-Newton trial).
 
     The state is on the CPU (points in the dtype of ``x0``, decisions in float64) and on the solve side (``g``, ``H``,
     the steps and dampings, in ``solve_dtype``). ``settings`` are the keyword arguments of :func:`piazzi.gauss_newton`
@@ -353,13 +353,16 @@ class LevenbergMarquardtPhases:
         )
         self.max_rejections, self.marquardt = settings["max_rejections"], settings["damping"] == "marquardt"
         self.eps_x = torch.finfo(x.dtype).eps
-        self.ridge_cap = torch.finfo(solve_dtype).max / 8.0
+        self.solve_max = torch.finfo(solve_dtype).max
+        self.ridge_cap = self.solve_max / 8.0
         batch = x.shape[0]
         self.n = x.shape[1] if manifold is None else manifold.tangent_size(x[0])
         self.everyone = driver.rows(torch.arange(batch))
         f64 = torch.float64
         self.stage = torch.full((batch,), _START, dtype=torch.long)
-        self.loss_dtype = torch.float64  # set by the first reply
+        # The dtypes of the system's losses (set by the first reply) and of value_fun's, which may differ: the losses of
+        # either kind are kept in float64 (which holds both) and handed back in their own dtype.
+        self.loss_dtype = self.value_dtype = torch.float64
         # The current point, its loss and model, and the iteration.
         self.x = x  # (B, N), the dtype of x0
         self.f = torch.empty(0)  # (B,), the loss dtype
@@ -375,7 +378,9 @@ class LevenbergMarquardtPhases:
         self.seen = torch.full((batch, self.n), -math.inf, dtype=solve_dtype, device=solve_device)
         self.rejections = torch.zeros(batch, dtype=torch.long)
         self.has_rejected = torch.zeros(batch, dtype=torch.bool)
-        self.rejected_x, self.rejected_f, self.rejected_d = x.clone(), torch.empty(0), torch.zeros_like(self.g)
+        self.rejected_x, self.rejected_d = x.clone(), torch.zeros_like(self.g)
+        self.rejected_f = torch.zeros(batch, dtype=f64)
+        self.rejected_by_system = torch.zeros(batch, dtype=torch.bool)  # its loss came from the system
         self.has_first = torch.zeros(batch, dtype=torch.bool)
         self.pred_first = torch.full((batch,), math.inf, dtype=f64)
         self.first_x = x.clone()
@@ -389,7 +394,7 @@ class LevenbergMarquardtPhases:
         self.rho, self.fn_tested = torch.zeros(batch, dtype=f64), torch.zeros(batch, dtype=f64)
         # The replies of the current iteration (its trial, and the system at an accepted value-only trial), which a
         # handed-off problem's generator asks for again.
-        self.trial_loss = self.confirm_loss = torch.empty(0)
+        self.trial_loss, self.confirm_loss = torch.zeros(batch, dtype=f64), torch.zeros(batch, dtype=f64)
         self.trial_g, self.confirm_g = torch.zeros_like(self.g), torch.zeros_like(self.g)
         self.trial_H, self.confirm_H = torch.zeros_like(self.H), torch.zeros_like(self.H)
         # The counts and the lowest loss evaluated, and their values at the start of the current iteration (a
@@ -397,7 +402,8 @@ class LevenbergMarquardtPhases:
         self.n_system = torch.zeros(batch, dtype=torch.long)
         self.n_fun = torch.zeros(batch, dtype=torch.long)
         self.best_val = torch.full((batch,), math.inf, dtype=f64)
-        self.best_loss = torch.empty(0)
+        self.best_loss = torch.full((batch,), math.nan, dtype=f64)
+        self.best_by_system = torch.zeros(batch, dtype=torch.bool)  # its loss came from the system
         self.best_x = x.clone()
         self.at_start: dict[str, torch.Tensor] = {}
 
@@ -420,11 +426,14 @@ class LevenbergMarquardtPhases:
         return out
 
     def receive(self, rows, reply):
-        if not self.f.numel():  # the first reply: the dtype of the losses
-            self._set_loss_dtype(reply.loss.dtype)
+        if not self.f.numel():  # the first reply, of the system at x0: the dtype of its losses
+            self.loss_dtype, self.f = reply.loss.dtype, torch.zeros(self.x.shape[0], dtype=reply.loss.dtype)
+        if reply.kind == VALUE:
+            self.value_dtype = reply.loss.dtype
         stage = self.stage[rows.idx]
         starting = stage == _START
-        self._record(rows, torch.where(starting[:, None], rows.take(self.x), rows.take(self.x_new)), reply.loss)
+        points = torch.where(starting[:, None], rows.take(self.x), rows.take(self.x_new))
+        self._record(rows, points, reply.loss, reply.kind == SYSTEM)
         (self.n_system if reply.kind == SYSTEM else self.n_fun)[rows.idx] += 1
         if bool(starting.any()):
             self._begin(rows.where(starting), reply.where(starting))
@@ -454,7 +463,7 @@ class LevenbergMarquardtPhases:
             "message": driver.messages,
             "n_linear_iter": torch.zeros(batch, dtype=torch.long),
             "recorded_best_x": self.best_x.masked_fill(none[:, None], math.nan),
-            "recorded_best_fun": self.best_loss.masked_fill(none, math.nan),
+            "recorded_best_fun": self.best_loss.masked_fill(none, math.nan).to(self.loss_dtype),
         }
 
     # The phases.
@@ -476,15 +485,22 @@ class LevenbergMarquardtPhases:
         rows.put(self.stage, _STEP)
 
     def _step(self, rows):
-        """Check the new models, then solve each problem's damped step and make its trial point (``compute_step``)."""
-        rows = self._check_new_models(rows)
+        """Check the new models, then solve each problem's damped step and make its trial point (``compute_step``).
+
+        As in the generator's loop, ``max_iter`` ends a run before the model of its last point is checked.
+        """
         out = rows.where(rows.take(self.it) >= self.max_iter)
         self.driver.finish(out, False, "max_iter reached", self.max_iter)
-        rows = rows.where(rows.take(self.it) < self.max_iter)
+        rows = self._check_new_models(rows.where(rows.take(self.it) < self.max_iter))
+        # The counts and the lowest loss at the start of the iteration, for a hand-off in it (from here on).
+        for name in ("n_system", "n_fun", "best_val", "best_loss", "best_by_system", "best_x"):
+            self.at_start.setdefault(name, getattr(self, name).clone())[rows.idx] = rows.take(getattr(self, name))
+        # A damping beyond the solve dtype, which the generator rescales (lam * max(D) stays finite) and a cast here
+        # would turn into inf: its rule.
+        self._hand_off(rows.where(rows.take(self.lam) > self.solve_max), with_step=False)
+        rows = rows.where(rows.take(self.lam) <= self.solve_max)
         if not len(rows):
             return
-        for name in ("n_system", "n_fun", "best_val", "best_loss", "best_x"):
-            self.at_start.setdefault(name, getattr(self, name).clone())[rows.idx] = rows.take(getattr(self, name))
         g, H = rows.take(self.g), rows.take(self.H)
         lam = transfer(rows.take(self.lam), g.device, g.dtype)[:, None]
         if self.marquardt:  # MINPACK: the largest curvature seen so far
@@ -606,7 +622,8 @@ class LevenbergMarquardtPhases:
         rows.put(self.lam, damping_after_reject(lam, lam * rows.take(self.nu), self.ridge_cap / d_max))
         self.nu[rows.idx] *= 2.0
         rows.put(self.rejected_x, rows.take(self.x_new))
-        rows.put(self.rejected_f, reply.loss)
+        rows.put(self.rejected_f, lane(reply.loss))
+        rows.put(self.rejected_by_system, reply.kind == SYSTEM)
         rows.put(self.rejected_d, rows.take(self.d))
         rows.put(self.has_rejected, True)
         self.rejections[rows.idx] += 1
@@ -629,18 +646,27 @@ class LevenbergMarquardtPhases:
             if self.stage[i] in (_TRIAL, _CONFIRM):
                 if bool(self.trial_system[i]):
                     kept.append(
-                        (SYSTEM, point, (self.trial_loss[i].clone(), self.trial_g[i].clone(), self.trial_H[i].clone()))
+                        (
+                            SYSTEM,
+                            point,
+                            (self._loss(self.trial_loss, i, True), self.trial_g[i].clone(), self.trial_H[i].clone()),
+                        )
                     )
                 else:
-                    kept.append((VALUE, point, self.trial_loss[i].clone()))
+                    kept.append((VALUE, point, self._loss(self.trial_loss, i, False)))
                 if self.stage[i] == _CONFIRM:
-                    confirm = (self.confirm_loss[i].clone(), self.confirm_g[i].clone(), self.confirm_H[i].clone())
+                    confirm = (
+                        self._loss(self.confirm_loss, i, True),
+                        self.confirm_g[i].clone(),
+                        self.confirm_H[i].clone(),
+                    )
                     kept.append((SYSTEM, point, confirm))
             self.driver.hand_off(i, state, kept)
 
     def _resume_state(self, i: int, with_step: bool) -> LevenbergMarquardtResume:
         """Problem ``i``'s state at the start of its current iteration, as its generator resumes from it."""
-        rejected = (self.rejected_x[i].clone(), self.rejected_f[i].clone(), self.rejected_d[i].clone())
+        rejected_f = self._loss(self.rejected_f, i, bool(self.rejected_by_system[i]))
+        rejected = (self.rejected_x[i].clone(), rejected_f, self.rejected_d[i].clone())
         model = LocalQuadraticModel(self.f[i].clone(), self.g[i].clone(), self.H[i].clone())
         loop = Resume(
             self.x[i].clone(),
@@ -664,33 +690,36 @@ class LevenbergMarquardtPhases:
             point=self.x_new[i].clone() if with_step else None,
             n_system=int(start["n_system"][i]),
             n_fun=int(start["n_fun"][i]),
-            recorded_best=(start["best_x"][i].clone(), start["best_loss"][i].clone()) if best else None,
+            recorded_best=(
+                start["best_x"][i].clone(),
+                self._loss(start["best_loss"], i, bool(start["best_by_system"][i])),
+            )
+            if best
+            else None,
         )
 
     # Helpers.
 
-    def _set_loss_dtype(self, dtype: torch.dtype) -> None:
-        batch = self.x.shape[0]
-        self.loss_dtype = dtype
-        self.f = torch.zeros(batch, dtype=dtype)
-        self.best_loss = torch.full((batch,), math.nan, dtype=dtype)
-        self.rejected_f, self.trial_loss, self.confirm_loss = (self.best_loss.clone() for _ in range(3))
+    def _loss(self, losses: torch.Tensor, i: int, by_system: bool) -> torch.Tensor:
+        """Problem ``i``'s loss in ``losses`` (kept in float64), in the dtype of the function that gave it."""
+        return losses[i].to(self.loss_dtype if by_system else self.value_dtype)
 
     def _keep(self, rows, reply, which: str) -> None:
         """Keep the replies of this iteration's evaluations, for a hand-off later in it."""
-        rows.put(getattr(self, f"{which}_loss"), reply.loss)
+        rows.put(getattr(self, f"{which}_loss"), lane(reply.loss))
         if reply.g is not None:
             rows.put(getattr(self, f"{which}_g"), reply.g)
             rows.put(getattr(self, f"{which}_H"), reply.H)
 
-    def _record(self, rows, points, losses) -> None:
+    def _record(self, rows, points, losses, by_system: bool) -> None:
         """Note each evaluation's loss: the lowest finite one per problem and its point, the earliest on ties."""
         values = lane(losses)
         better = torch.isfinite(values) & (values < rows.take(self.best_val))
         if bool(better.any()):
             b = rows.where(better)
             b.put(self.best_val, values[better])
-            b.put(self.best_loss, losses[better])
+            b.put(self.best_loss, values[better])
+            b.put(self.best_by_system, by_system)
             b.put(self.best_x, points[better])
 
     def _retract(self, points: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
