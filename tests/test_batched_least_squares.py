@@ -11,9 +11,7 @@ import pytest
 import torch
 
 import piazzi
-from piazzi._dogleg import dogleg_requests
-from piazzi._gauss_newton import gauss_newton_requests
-from piazzi._trf import trf_requests
+from piazzi._requests import requests_of
 
 D = torch.float64
 METHODS = ["lm", "gn", "dogleg", "trf"]
@@ -406,14 +404,16 @@ def test_invalid_arguments():
         piazzi.least_squares_batched(exponential, x0, args=(t, y), max_batch=0)
 
 
-@pytest.mark.parametrize(
-    ("public", "requests"),
-    [(piazzi.gauss_newton, gauss_newton_requests), (piazzi.dogleg, dogleg_requests), (piazzi.trf, trf_requests)],
-)
-def test_the_request_generators_take_the_arguments_of_the_solvers(public, requests):
-    """The batched runs call the generators with the solvers' keyword arguments: their signatures must not drift."""
+@pytest.mark.parametrize("public", [piazzi.gauss_newton, piazzi.dogleg, piazzi.trf], ids=lambda f: f.__name__)
+def test_the_solvers_are_their_request_generators_run_on_one_problem(public):
+    """The batched runs create a solver's generator with the solver's own arguments: one definition, one signature."""
+    requests = requests_of(public)
     a, b = inspect.signature(public), inspect.signature(requests)
     assert list(a.parameters.values()) == list(b.parameters.values())
+    assert a.return_annotation == "OptimizeResult" and public.__doc__ == requests.__doc__
+    assert inspect.isgeneratorfunction(requests) and not inspect.isgeneratorfunction(public)
+    with pytest.raises(TypeError, match="not a solver"):
+        requests_of(piazzi.least_squares)
 
 
 def test_a_system_that_reuses_its_output_buffers_does_not_change_kept_losses():

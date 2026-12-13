@@ -25,7 +25,7 @@ from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold
 from ._progress import with_progress
-from ._requests import Requests, relay, run
+from ._requests import Requests, relay, solver
 from ._results import Callback, OptimizeResult, RunReport
 from ._stopping import (
     below_noise,
@@ -47,6 +47,7 @@ MAX_FORCING_TOLERANCE = 0.1
 DISTANCE_RESIDUAL_TOLERANCE = 1e-3
 
 
+@solver
 def gauss_newton(
     system: Callable,
     x0: torch.Tensor,
@@ -78,7 +79,7 @@ def gauss_newton(
     inexact_linear: bool = False,
     callback: Callback | None = None,
     verbose: bool | int = False,
-) -> OptimizeResult:
+) -> Requests[OptimizeResult]:
     """Gauss-Newton or Levenberg-Marquardt on user-supplied normal equations.
 
     Minimises a loss given its gradient ``g`` and a curvature model ``H`` (usually
@@ -366,74 +367,6 @@ def gauss_newton(
         >>> res.x
         tensor([2.0000, 3.0000], dtype=torch.float64)
     """
-    return run(
-        gauss_newton_requests(
-            system,
-            x0,
-            method=method,
-            has_aux=has_aux,
-            manifold=manifold,
-            bounds=bounds,
-            value_fun=value_fun,
-            max_iter=max_iter,
-            max_step=max_step,
-            step_tol=step_tol,
-            ftol=ftol,
-            gtol=gtol,
-            xtol=xtol,
-            c1=c1,
-            max_backtracks=max_backtracks,
-            max_line_search_iter=max_line_search_iter,
-            line_search=line_search,
-            gll_memory=gll_memory,
-            zh_eta=zh_eta,
-            gn_ridge=gn_ridge,
-            tau=tau,
-            max_rejections=max_rejections,
-            damping=damping,
-            solve_dtype=solve_dtype,
-            solve_device=solve_device,
-            linear_solver=linear_solver,
-            inexact_linear=inexact_linear,
-            callback=callback,
-            verbose=verbose,
-        )
-    )
-
-
-def gauss_newton_requests(
-    system: Callable,
-    x0: torch.Tensor,
-    *,
-    method: str = "lm",
-    has_aux: bool = False,
-    manifold: Manifold | None = None,
-    bounds: tuple | torch.Tensor | None = None,
-    value_fun: Callable | None = None,
-    max_iter: int = 100,
-    max_step: float = 1.0,
-    step_tol: float = 1e-5,
-    ftol: float = 0.0,
-    gtol: float = 0.0,
-    xtol: float = 0.0,
-    c1: float = 1e-4,
-    max_backtracks: int = 10,
-    max_line_search_iter: int = 20,
-    line_search: Literal["armijo", "gll", "zh_average"] = "armijo",
-    gll_memory: int = 10,
-    zh_eta: float = 0.85,
-    gn_ridge: float = 1e-6,
-    tau: float = 1e-3,
-    max_rejections: int = 20,
-    damping: str = "identity",
-    solve_dtype: torch.dtype = torch.float64,
-    solve_device: str | torch.device = "cpu",
-    linear_solver: LinearSolver | str | None = None,
-    inexact_linear: bool = False,
-    callback: Callback | None = None,
-    verbose: bool | int = False,
-) -> Requests[OptimizeResult]:
-    """:func:`gauss_newton` as a generator of evaluation requests (:mod:`piazzi._requests`)."""
     if method not in ("gn", "lm"):
         raise ValueError("method must be 'gn' or 'lm'")
     check_choice("damping", damping, ("identity", "marquardt"))

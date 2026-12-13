@@ -26,7 +26,7 @@ from ._evaluation import SystemEvaluator
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._manifolds import Manifold
 from ._progress import with_progress
-from ._requests import Requests, run
+from ._requests import Requests, solver
 from ._results import Callback, OptimizeResult, RunReport
 from ._sparse import all_finite, is_sparse
 from ._stopping import (
@@ -160,6 +160,7 @@ def _solve_more(lam, V, gt, radius, alpha0, rtol=0.01, max_iter=10):
         return -V @ (gt / gt.norm()) * radius, None
 
 
+@solver
 def trf(
     system: Callable,
     x0: torch.Tensor,
@@ -183,7 +184,7 @@ def trf(
     linear_solver: LinearSolver | str | None = None,
     callback: Callback | None = None,
     verbose: bool | int = False,
-) -> OptimizeResult:
+) -> Requests[OptimizeResult]:
     """Trust Region Reflective on user-supplied normal equations, with optional bound constraints.
 
     Minimises a loss given its gradient ``g`` and a curvature model ``H`` (usually ``J^T J``) at each
@@ -319,58 +320,6 @@ def trf(
         >>> [round(v, 3) for v in res.x.tolist()]
         [1.845, 2.5]
     """
-    return run(
-        trf_requests(
-            system,
-            x0,
-            bounds=bounds,
-            manifold=manifold,
-            tr_solver=tr_solver,
-            has_aux=has_aux,
-            value_fun=value_fun,
-            max_iter=max_iter,
-            step_tol=step_tol,
-            ftol=ftol,
-            gtol=gtol,
-            xtol=xtol,
-            initial_radius=initial_radius,
-            max_rejections=max_rejections,
-            first_trial=first_trial,
-            damping=damping,
-            solve_dtype=solve_dtype,
-            solve_device=solve_device,
-            linear_solver=linear_solver,
-            callback=callback,
-            verbose=verbose,
-        )
-    )
-
-
-def trf_requests(
-    system: Callable,
-    x0: torch.Tensor,
-    *,
-    bounds: tuple | None = None,
-    manifold: Manifold | None = None,
-    tr_solver: str = "auto",
-    has_aux: bool = False,
-    value_fun: Callable | None = None,
-    max_iter: int = 100,
-    step_tol: float = 1e-5,
-    ftol: float = 0.0,
-    gtol: float = 0.0,
-    xtol: float = 0.0,
-    initial_radius: float | None = None,
-    max_rejections: int = 20,
-    first_trial: str = "auto",
-    damping: str = "identity",
-    solve_dtype: torch.dtype = torch.float64,
-    solve_device: str | torch.device = "cpu",
-    linear_solver: LinearSolver | str | None = None,
-    callback: Callback | None = None,
-    verbose: bool | int = False,
-) -> Requests[OptimizeResult]:
-    """:func:`trf` as a generator of evaluation requests (:mod:`piazzi._requests`)."""
     check_choice("tr_solver", tr_solver, ("auto", "exact", "subspace"))
     check_choice("damping", damping, ("identity", "marquardt"))
     check_choice("first_trial", first_trial, ("auto", "system", "value"))

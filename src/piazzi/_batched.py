@@ -20,15 +20,15 @@ import torch
 import torch.utils._pytree as pytree
 
 from ._batch import _slice_tree
-from ._dogleg import dogleg_requests
-from ._gauss_newton import gauss_newton_requests
+from ._dogleg import dogleg
+from ._gauss_newton import gauss_newton
 from ._losses import Loss, check_loss, rho_and_derivatives
 from ._manifolds import Euclidean, Manifold, Scaled, XScale
 from ._progress import start_batched_run, with_progress
-from ._requests import SYSTEM, Requests
+from ._requests import SYSTEM, Requests, requests_of
 from ._results import Callback, IterationInfo, OptimizeResult
 from ._tensors import quiet_jvp_warnings, split_aux, transfer
-from ._trf import trf_requests
+from ._trf import trf
 
 __all__ = ["BatchedOptimizeResult", "least_squares_batched", "least_squares_system_batched", "run_batched"]
 
@@ -455,7 +455,7 @@ def least_squares_system_batched(
     if x_scale is not None:
         manifolds, system, value_fun, args = _with_x_scale(x_scale, manifold, batch, system, value_fun, args)
     host = x0.detach().to("cpu")
-    solver = {"dogleg": dogleg_requests, "trf": trf_requests}.get(method, gauss_newton_requests)
+    solver = requests_of({"dogleg": dogleg, "trf": trf}.get(method, gauss_newton))
     options: dict[str, Any] = dict(kwargs)
     if method in ("lm", "gn"):
         options["method"] = method

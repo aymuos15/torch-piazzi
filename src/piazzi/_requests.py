@@ -10,28 +10,33 @@ function's raw output back. It turns that output into a model, counts it and rec
 - :func:`piazzi._batched.run_batched` drives one generator per problem and answers the pending requests of a round
   that have the same kind with one call of the user's batched function.
 
-Helpers that evaluate (a line search) are generators too, and pass their requests up with ``yield from``. A loop
+A solver is written once, as a generator function decorated with :func:`solver`, which makes the public function that
+runs it on a single problem; :func:`requests_of` gives the generator back, for a batched run. Helpers that evaluate (a
+line search) are generators too, and pass their requests up with ``yield from``. A loop
 written once as a generator of plain steps (:func:`piazzi._line_search.backtrack_steps`) is run synchronously by
 :func:`drive` and inside another generator by :func:`relay`.
 """
 
 from __future__ import annotations
 
+import functools
+import inspect
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar, cast
 
 import torch
 
 if TYPE_CHECKING:
     from ._evaluation import SystemEvaluator
 
-__all__ = ["SYSTEM", "VALUE", "Evaluation", "Requests", "drive", "relay", "run"]
+__all__ = ["SYSTEM", "VALUE", "Evaluation", "Requests", "drive", "relay", "requests_of", "run", "solver"]
 
 SYSTEM = "system"  # the full system (loss, gradient and curvature, or the residuals and Jacobian): one n_system
 VALUE = "value"  # the loss alone, from value_fun: one n_fun
 
 R = TypeVar("R")
+P = ParamSpec("P")
 S = TypeVar("S")
 A = TypeVar("A")
 
@@ -83,3 +88,29 @@ def relay(steps: Generator[S, A, R], answer: Callable[[S], Requests[A]]) -> Requ
             step = steps.send((yield from answer(step)))
     except StopIteration as stop:
         return stop.value
+
+
+def solver(requests: Callable[P, Requests[R]]) -> Callable[P, R]:
+    """The public solver of a generator function of requests: it takes the same arguments and runs it with :func:`run`.
+
+    The generator function is written once, with the solver's signature, defaults and docstring; the solver keeps them
+    (``functools.wraps``, and a signature whose return annotation is the result's), and :func:`requests_of` gives the
+    generator function back, so that a batched run creates one generator per problem with the solver's arguments.
+    """
+
+    @functools.wraps(requests)
+    def solve(*args: P.args, **kwargs: P.kwargs) -> R:
+        return run(requests(*args, **kwargs))
+
+    annotation = inspect.signature(requests).return_annotation
+    result = annotation.removeprefix("Requests[").removesuffix("]") if isinstance(annotation, str) else annotation
+    setattr(solve, "__signature__", inspect.signature(requests).replace(return_annotation=result))  # noqa: B010
+    return solve
+
+
+def requests_of(solve: Callable[P, R]) -> Callable[P, Requests[R]]:
+    """The generator function of requests behind a solver made by :func:`solver`."""
+    requests = inspect.unwrap(solve)
+    if requests is solve:
+        raise TypeError(f"{getattr(solve, '__name__', solve)!r} is not a solver made by piazzi._requests.solver")
+    return cast(Callable[P, Requests[R]], requests)  # functools.wraps keeps the generator function as __wrapped__
