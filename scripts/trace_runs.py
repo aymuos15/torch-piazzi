@@ -9,12 +9,15 @@ outcomes and counts; this checks paths: for every run, every residual evaluation
 for an evaluation under forward-mode autodiff), every callback snapshot (iteration, point, loss, acceptance, counts) and
 the result (point, loss, counts, convergence, message, recorded best point), bit for bit.
 
-The runs (2,371, about two minutes): ``lm`` (identity and Marquardt damping, ``tau=1e-14``), ``gn`` (Armijo and
+The runs (4,856, about three minutes): ``lm`` (identity and Marquardt damping, ``tau=1e-14``), ``gn`` (Armijo and
 GLL), ``dogleg`` (traditional and subspace), ``trf`` (exact and subspace, Marquardt damping, ``first_trial="system"``)
 ``lm`` and ``trf`` in float32, robust losses (both curvatures), an auxiliary output and ``jacobian_mode="products"``
-on the 35 MGH problems from their three starts; ``lm``, ``gn``, ``dogleg`` and ``trf``
-on the ten problems with Gay's bounds; and every least-squares and generic solver on rigid registrations on SE(3)
-(both sides and retractions, a pivot), SO(3) and a product manifold, in float32 and float64, with ``x_scale`` too.
+on the 35 MGH problems from their three starts; ``lbfgs`` (every line search, a ``value_fun``, ``x_scale``), ``bfgs``
+and ``hzcg`` on the same problems as ``0.5 * |r|^2`` (some in float32, with an auxiliary output), every evaluation of
+the objective and ``value_fun`` recorded; ``lm``, ``gn``, ``dogleg``, ``trf`` and L-BFGS-B (three line searches,
+``x_scale``) on the ten problems with Gay's bounds; and every least-squares and generic solver (the generic ones with
+several line searches and a ``value_fun``) on rigid registrations on SE(3) (both sides and retractions, a pivot), SO(3)
+and a product manifold, in float32 and float64, with ``x_scale`` too.
 ``docs/contributing.md`` says when to run it.
 """
 
@@ -50,6 +53,27 @@ ROBUST = {
     "dogleg-huber": {"method": "dogleg", "loss": "huber", "f_scale": 0.5},
 }
 FLOAT32 = ("lm", "trf")
+# The generic minimisers on the same problems, as 0.5 * |r|^2: every line search, a value_fun for the backtracking
+# searches, float32, bounds (L-BFGS-B), x_scale and an auxiliary output.
+MINIMIZE = {
+    "lbfgs": ("lbfgs", {}),
+    "lbfgs-gll": ("lbfgs", {"line_search": "gll"}),
+    "lbfgs-zh": ("lbfgs", {"line_search": "zh_average"}),
+    "lbfgs-wolfe": ("lbfgs", {"line_search": "strong_wolfe"}),
+    "lbfgs-hz": ("lbfgs", {"line_search": "hager_zhang"}),
+    "lbfgs-value": ("lbfgs", {"value_fun": True}),
+    "lbfgs-gll-value": ("lbfgs", {"line_search": "gll", "value_fun": True}),
+    "lbfgs-x_scale": ("lbfgs", {"x_scale": 0.5}),
+    "bfgs": ("bfgs", {}),
+    "bfgs-wolfe": ("bfgs", {"line_search": "strong_wolfe"}),
+    "bfgs-hz": ("bfgs", {"line_search": "hager_zhang"}),
+    "bfgs-value": ("bfgs", {"value_fun": True}),
+    "hzcg": ("hzcg", {}),
+    "hzcg-wolfe": ("hzcg", {"line_search": "strong_wolfe"}),
+    "hzcg-x_scale": ("hzcg", {"x_scale": 2.0}),
+}
+MINIMIZE_FLOAT32 = ("lbfgs", "lbfgs-hz", "bfgs", "hzcg")
+MINIMIZE_BOUNDED = ("lbfgs", "lbfgs-wolfe", "lbfgs-hz", "lbfgs-x_scale")
 BOUNDED = ("lm", "gn", "dogleg", "trf")
 BOUNDED_PROBLEMS = (3, 4, 5, 7, 9, 11, 12, 14, 16, 18)
 
@@ -65,6 +89,18 @@ def _residual_trace(fun, log):
         except Exception:  # a functorch wrapper, under jacfwd, has no values to read
             log.append(("J",))
         return r
+
+    return traced
+
+
+def _value_trace(fun, log):
+    """A scalar objective, recording each evaluation: its point and loss (both detached)."""
+
+    def traced(x):
+        out = fun(x)
+        loss = out[0] if isinstance(out, tuple) else out
+        log.append(("f", x.detach().tolist(), loss.detach().item()))
+        return out
 
     return traced
 
@@ -126,6 +162,44 @@ def _minimize(fun, x0, method, manifold):
     return log, _outcome(res)
 
 
+def _scalar(fun, x0, name, **extra):
+    """A run of ``MINIMIZE[name]`` on ``0.5 * |fun(x)|^2``, recording every evaluation of fun and value_fun."""
+    method, options = MINIMIZE[name]
+    options = dict(options)
+    log = []
+
+    def objective(x):
+        r = fun(x)
+        return 0.5 * torch.dot(r, r)
+
+    if extra.pop("aux", False):
+        plain = objective
+
+        def objective(x):
+            loss = plain(x)
+            return loss, {"twice": 2 * loss, "label": "loss"}
+
+        extra["has_aux"] = True
+    if options.pop("value_fun", False):
+        options["value_fun"] = _value_trace(lambda x: objective(x)[0] if extra.get("has_aux") else objective(x), log)
+    top = {k: options.pop(k) for k in ("x_scale",) if k in options}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            res = piazzi.minimize(
+                _value_trace(objective, log),
+                x0,
+                method,
+                callback=_snapshot(log),
+                options={"max_iter": 200, **options},
+                **top,
+                **extra,
+            )
+        except Exception as err:
+            return log, repr(err)
+    return log, _outcome(res)
+
+
 def _registrations(dtype):
     """Rigid registrations on SE(3) (two settings), SO(3) and a product of SE(3) and a Subset, from four seeds."""
     for seed in range(4):
@@ -176,6 +250,12 @@ def record() -> dict:
                 out[("mgh32", k, s, name)] = _least_squares(
                     pb32.fun, pb32.starts[s].clone(), {**LEAST_SQUARES[name], "max_iter": 200}
                 )
+            for name in MINIMIZE:
+                out[("min", k, s, name)] = _scalar(pb.fun, pb.starts[s].clone(), name)
+            for name in MINIMIZE_FLOAT32:
+                out[("min32", k, s, name)] = _scalar(pb32.fun, pb32.starts[s].clone(), name)
+            out[("min-aux", k, s, "lbfgs")] = _scalar(pb.fun, pb.starts[s].clone(), "lbfgs", aux=True)
+            out[("min-aux", k, s, "hzcg")] = _scalar(pb.fun, pb.starts[s].clone(), "hzcg", aux=True)
     for k in BOUNDED_PROBLEMS:
         pb = get_problem(f"mgh.pb{k}", dtype=torch.float64, bounded=True)
         assert pb.bounds is not None
@@ -185,6 +265,8 @@ def record() -> dict:
                 out[("bounded", k, s, name)] = _least_squares(
                     pb.fun, x0, {**LEAST_SQUARES[name], "max_iter": 200}, bounds=pb.bounds
                 )
+            for name in MINIMIZE_BOUNDED:
+                out[("min-bounded", k, s, name)] = _scalar(pb.fun, x0, name, bounds=pb.bounds)
     for dtype in (torch.float64, torch.float32):
         for name, M, fun, x0 in _registrations(dtype):
             for method in ("lm", "gn", "dogleg", "trf"):
@@ -198,6 +280,12 @@ def record() -> dict:
                 out[("manifold", str(dtype), name, method)] = _minimize(
                     lambda x, fun=fun: 0.5 * fun(x).square().sum(), x0, method, M
                 )
+            for method in ("lbfgs-wolfe", "lbfgs-hz", "lbfgs-value", "bfgs-hz", "hzcg-wolfe"):
+
+                def flat(x, fun=fun):
+                    return fun(x).reshape(-1)
+
+                out[("manifold-min", str(dtype), name, method)] = _scalar(flat, x0, method, manifold=M)
     return out
 
 
