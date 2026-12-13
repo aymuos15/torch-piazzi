@@ -409,7 +409,8 @@ def test_the_solvers_are_their_request_generators_run_on_one_problem(public):
     """The batched runs create a solver's generator with the solver's own arguments: one definition, one signature."""
     requests = requests_of(public)
     a, b = inspect.signature(public), inspect.signature(requests)
-    assert list(a.parameters.values()) == list(b.parameters.values())
+    # A private parameter (a batched hand-off's state, named with "_") is hidden from the public signature.
+    assert list(a.parameters.values()) == [p for p in b.parameters.values() if not p.name.startswith("_")]
     assert a.return_annotation == "OptimizeResult" and public.__doc__ == requests.__doc__
     assert inspect.isgeneratorfunction(requests) and not inspect.isgeneratorfunction(public)
     with pytest.raises(TypeError, match="not a solver"):

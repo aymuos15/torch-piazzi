@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Literal
 
 import torch
@@ -37,9 +38,40 @@ from ._stopping import (
     unmoved,
 )
 from ._tensors import LINALG_ERROR, check_x0, retract, transfer
-from ._trust_region import Step, predicted_decrease, trust_region
+from ._trust_region import Resume, Step, predicted_decrease, trust_region
 
-__all__ = ["gauss_newton", "levenberg_marquardt"]
+__all__ = ["LevenbergMarquardtResume", "gauss_newton", "levenberg_marquardt"]
+
+
+@dataclass
+class LevenbergMarquardtResume:
+    """The state of a Levenberg-Marquardt run without bounds at the start of an iteration, from which it continues.
+
+    What the vectorised phases of a batched run (:mod:`piazzi._phases`) hand to the generator of a problem that meets
+    a rule they leave to it: the run continues from there, as the uninterrupted generator would have.
+
+    Attributes:
+        loop (Resume): the state of the trust-region loop.
+        lam (float): the damping. nu (float): its growth factor after a rejection.
+        curvature_seen (Tensor, optional): with Marquardt damping, the largest ``diag(H)`` seen so far.
+        pred_first (float): the predicted decrease of the first trial from the current point (``inf`` if unknown).
+        first_x (Tensor, optional): that trial's point.
+        step (Tensor, optional): the step of the next trial, already solved for (capped), in place of the solve.
+        n_system (int): the evaluations of the system so far. n_fun (int): the value-only ones.
+        recorded_best (tuple, optional): the lowest finite loss evaluated so far and its point, ``(x, loss)``.
+    """
+
+    loop: Resume
+    lam: float
+    nu: float
+    curvature_seen: torch.Tensor | None
+    pred_first: float
+    first_x: torch.Tensor | None
+    step: torch.Tensor | None
+    n_system: int
+    n_fun: int
+    recorded_best: tuple[torch.Tensor, torch.Tensor] | None
+
 
 # Allow coarse early steps without requiring a nearly exact linear solve far from a minimiser.
 MAX_FORCING_TOLERANCE = 0.1
@@ -79,6 +111,7 @@ def gauss_newton(
     inexact_linear: bool = False,
     callback: Callback | None = None,
     verbose: bool | int = False,
+    _resume: LevenbergMarquardtResume | None = None,
 ) -> Requests[OptimizeResult]:
     """Gauss-Newton or Levenberg-Marquardt on user-supplied normal equations.
 
@@ -395,6 +428,13 @@ def gauss_newton(
     x, shape = check_x0(x0, manifold)
     limits = feasible_bounds(bounds, x, shape) if bounded else None
     run = RunReport(shape, callback)
+    if _resume is not None:
+        # Private: the hand-off of a batched run's vectorised phases, which cover Levenberg-Marquardt without bounds.
+        assert method == "lm" and not bounded and not inexact_linear
+        run.counts.n_system, run.counts.n_fun = _resume.n_system, _resume.n_fun
+        if _resume.recorded_best is not None:
+            best_x, best_loss = _resume.recorded_best
+            run.recorded_best = best_x.reshape(shape).clone(), best_loss.clone(), best_loss.item()
     evaluator = SystemEvaluator(
         system,
         value_fun,
@@ -426,7 +466,7 @@ def gauss_newton(
         ref = f_val if tracker is None else max(tracker.reference, f_val)
         return math.isfinite(fn) and (fn <= ref + c1 * t * gtd or at_noise_floor(fn, f_val, d.abs().max().item()))
 
-    curvature_seen: list[torch.Tensor | None] = [None]  # largest diag(H) seen so far (marquardt)
+    curvature_seen: list[torch.Tensor | None] = [None if _resume is None else _resume.curvature_seen]  # (marquardt)
 
     # The scale of H for identity damping (tau * max diag(H), the ridge of Gauss-Newton). A matrix-free model without
     # a diagonal gets an estimate of the largest eigenvalue from a few products, made once, at the first model.
@@ -599,6 +639,10 @@ def gauss_newton(
             self.gn_trial = self.try_gn = self.gn_tried = False
             self.gn_lam = 0.0  # the damping of the last Gauss-Newton trial
             self.forget_first()
+            self.injected: torch.Tensor | None = None  # a step solved before a hand-off, used in place of the solve
+            if _resume is not None:
+                self.lam, self.nu, self.injected = _resume.lam, _resume.nu, _resume.step
+                self.pred_first, self.first_x = _resume.pred_first, _resume.first_x
 
         def forget_first(self):
             # Evidence from the first trial at the current point. A failed first solve leaves it unset, so a later,
@@ -637,7 +681,10 @@ def gauss_newton(
                     damp = damping_vector(mc, self.gn_lam, current=True)
                 else:
                     damp = damping_vector(mc, self.lam)
-                d = pinned_solve(lambda m, damp=damp, tol=tolerance: solve_damped(m, damp, tol))
+                if self.injected is not None:
+                    d, self.injected = self.injected, None  # solved with this damping before the hand-off
+                else:
+                    d = pinned_solve(lambda m, damp=damp, tol=tolerance: solve_damped(m, damp, tol))
             except LINALG_ERROR:
                 return None
             self.d, self.damp = d, damp
@@ -760,6 +807,7 @@ def gauss_newton(
                 monotone=inexact_linear,
                 solve_device=solve_device,
                 solve_dtype=solve_dtype,
+                resume=None if _resume is None else _resume.loop,
             )
         )
 
