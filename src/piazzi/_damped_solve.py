@@ -11,6 +11,7 @@ inexact solve).
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import torch
 
@@ -19,7 +20,7 @@ from ._linear_solvers import LinearSolver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._results import EvaluationCounts
 from ._stopping import step_small, unmoved
-from ._tensors import LINALG_ERROR, lane, retract, transfer
+from ._tensors import LINALG_ERROR, retract, transfer
 
 __all__ = ["DISTANCE_RESIDUAL_TOLERANCE", "MAX_FORCING_TOLERANCE", "DampedSolver", "marquardt_diagonal"]
 
@@ -29,18 +30,23 @@ MAX_FORCING_TOLERANCE = 0.1
 DISTANCE_RESIDUAL_TOLERANCE = 1e-3
 
 
-def marquardt_diagonal(diag: torch.Tensor, seen: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+def marquardt_diagonal(diag: torch.Tensor, seen: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, Any]:
     """Marquardt's damping matrix ``D``: the curvature ``diag(H)`` (with ``seen``, the largest seen so far), floored.
 
     ``diag`` is one problem's ``diag(H)``, ``(n,)``, or one per row, ``(B, n)``. Returns the curvature to remember,
-    ``max(seen, diag)`` (or ``diag``), and ``D``, that curvature floored at ``1e-12`` times its largest entry: the
-    floor of a batch is computed in float64, as one problem's (from its largest entry as a Python float), then cast.
+    ``max(seen, diag)`` (or ``diag``); ``D``, that curvature floored at ``1e-12`` times its largest entry; and that
+    largest entry (a Python float for one problem, read once; ``(B, 1)`` for a batch). The floor of a batch is computed
+    in float64 where its device has it, as one problem's (from its largest entry as a Python float), then cast; in the
+    solve dtype on MPS, which has no float64.
     """
     remembered = diag if seen is None else torch.maximum(seen, diag)
     if remembered.dim() == 1:
-        return remembered, remembered.clamp(min=1e-12 * remembered.max().item())
-    floor = transfer(lane(remembered.amax(-1, keepdim=True)) * 1e-12, remembered.device, remembered.dtype)
-    return remembered, torch.maximum(remembered, floor)
+        scale = remembered.max().item()
+        return remembered, remembered.clamp(min=1e-12 * scale), scale
+    top = remembered.amax(-1, keepdim=True)
+    wide = torch.float32 if remembered.device.type == "mps" else torch.float64  # MPS has no float64
+    floor = (top.to(wide) * 1e-12).to(remembered.dtype)
+    return remembered, torch.maximum(remembered, floor), top
 
 
 class DampedSolver:
@@ -129,15 +135,15 @@ class DampedSolver:
             # the lightly ridged steps that judge the distance to the minimiser (current=True): a ridge
             # scaled by a curvature that has since collapsed would shorten them and look like convergence.
             seen = self.curvature_seen
-            remembered, diag = marquardt_diagonal(diag, None if seen is None or seen.shape != diag.shape else seen)
+            remembered, diag, scale = marquardt_diagonal(
+                diag, None if seen is None or seen.shape != diag.shape else seen
+            )
             self.curvature_seen = remembered
         else:
-            remembered, diag = marquardt_diagonal(diag)
-        max_diag = remembered.max()
-        scale = max_diag.item()
+            remembered, diag, scale = marquardt_diagonal(diag)
         if lam > self.solve_info.max:
             # The cap bounds lam * max(D). With small D, casting lam alone to the solve dtype can overflow.
-            return diag if scale == 0 else (diag / max_diag) * (lam * scale)
+            return diag if scale == 0 else (diag / scale) * (lam * scale)
         return lam * diag
 
     def curvature_seen_max(self) -> float:

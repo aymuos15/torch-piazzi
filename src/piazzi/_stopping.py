@@ -1,9 +1,10 @@
 """The tests behind the solvers' stopping rules: tolerances, rounding noise and the resolution of ``x``.
 
-The rules that a single run and the vectorised phases of a batched run (:mod:`piazzi._batch_driver`) share take either
-Python floats, for one problem, or tensors of shape ``(B,)``, one entry per problem, and give a float or bool for floats
-and a tensor for tensors. For floats they run the same operations, in the same order, as the code they were taken from,
-so that a single run stays bit for bit as it was; they are written once so that a fix applies to both.
+The rules that a single run and the vectorised phases of a batched run
+(:class:`piazzi._levenberg_marquardt.LevenbergMarquardtPhases`) share take either Python floats, for one problem, or
+tensors of shape ``(B,)``, one entry per problem, and give a float or bool for floats and a tensor for tensors. For
+floats they run the same operations, in the same order, as the code they were taken from, so that a single run stays bit
+for bit as it was; they are written once so that a fix applies to both.
 """
 
 from __future__ import annotations

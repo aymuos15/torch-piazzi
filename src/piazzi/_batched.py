@@ -362,29 +362,30 @@ def _stack(
 ) -> BatchedOptimizeResult:
     """The results of the problems as one :class:`BatchedOptimizeResult`, tensors on the device of ``x0``.
 
-    The problems' results are on ``state_device``: the NaN of a problem without a value is made there too, so that a
-    column is stacked on one device and then moved in one transfer. Counts and flags are on the CPU.
+    The columns are made on ``state_device``, where the problems' results are (NaN where a problem has no value), and
+    filled row by row as :func:`_from_columns` fills the rows of handed-off problems; counts and flags are on the CPU.
     """
-    values: dict[str, Any] = {}
+    batch, loss_dtype = len(results), results[0].fun.dtype
+    columns: dict[str, Any] = {}
     for name, kind in _FIELDS.items():
-        column = [getattr(r, name) for r in results]
         if kind in ("count", "flag"):
-            values[name] = torch.tensor(column, dtype=torch.long if kind == "count" else torch.bool, device="cpu")
+            columns[name] = torch.zeros(batch, dtype=torch.long if kind == "count" else torch.bool, device="cpu")
         elif kind in ("tensor", "optional"):
-            # A point (x, recorded_best_x) has the shape of a problem's x; a loss is a scalar. NaN where there is none.
-            point = name == "x" or name.endswith("_x")
-            target = shape if point else torch.Size()
-            fill_dtype = dtype if point else results[0].fun.dtype
-            nan = torch.full(target, float("nan"), dtype=fill_dtype, device=state_device)
-            values[name] = torch.stack([nan if v is None else v.detach().reshape(target) for v in column]).to(device)
+            point = name == "x" or name.endswith("_x")  # the shape of a problem's x; a loss is a scalar
+            size, fill_dtype = ((batch, *shape), dtype) if point else ((batch,), loss_dtype)
+            columns[name] = torch.full(size, math.nan, dtype=fill_dtype, device=state_device)
         else:
-            values[name] = column
-    return BatchedOptimizeResult(**values)
+            columns[name] = [None] * batch
+    return _from_columns(columns, dict(enumerate(results)), device)
 
 
-def _from_columns(columns: dict[str, Any], handed: dict[int, OptimizeResult], device: torch.device):
-    """The :class:`BatchedOptimizeResult` of stacked columns, with the rows of ``handed`` from their results."""
-    for i, result in handed.items():
+def _from_columns(columns: dict[str, Any], results: dict[int, OptimizeResult], device: torch.device):
+    """The :class:`BatchedOptimizeResult` of stacked columns, with the rows of ``results`` filled from them.
+
+    The one place where a problem's :class:`piazzi.OptimizeResult` becomes a row: a run without phases fills every
+    row (:func:`_stack`), the vectorised phases only those of the problems handed to their generators.
+    """
+    for i, result in results.items():
         for name, kind in _FIELDS.items():
             value = getattr(result, name)
             if kind == "optional" and value is None:

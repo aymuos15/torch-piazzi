@@ -69,8 +69,8 @@ def damping_cap(ridge_cap: float, diag_max: Any, seen_max: Any) -> Any:
 class LevenbergMarquardtResume:
     """The state of a Levenberg-Marquardt run without bounds at the start of an iteration, from which it continues.
 
-    What the vectorised phases of a batched run (:mod:`piazzi._batch_driver`) hand to the generator of a problem that
-    meets a rule they leave to it: the run continues from there, as the uninterrupted generator would have.
+    What the vectorised phases of a batched run (:class:`LevenbergMarquardtPhases`) hand to the generator of a problem
+    that meets a rule they leave to it: the run continues from there, as the uninterrupted generator would have.
 
     Attributes:
         loop (Resume): the state of the trust-region loop.
@@ -608,7 +608,7 @@ class LevenbergMarquardtPhases:
         g, H = rows.take(self.point.g), rows.take(self.point.H)
         lam = transfer(rows.take(self.lm.lam), g.device, g.dtype)[:, None]
         if self.marquardt:  # MINPACK: the largest curvature seen so far
-            seen, diag = marquardt_diagonal(H.diagonal(dim1=-2, dim2=-1), rows.take(self.lm.seen))
+            seen, diag, _ = marquardt_diagonal(H.diagonal(dim1=-2, dim2=-1), rows.take(self.lm.seen))
             rows.put(self.lm.seen, seen)
             damp = lam * diag
         else:

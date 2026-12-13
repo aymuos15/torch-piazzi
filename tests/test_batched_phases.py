@@ -23,7 +23,9 @@ import piazzi
 import piazzi._batched as batched
 import piazzi._levenberg_marquardt as lm
 
-OPTIONS = [{}, {"damping": "marquardt"}, {"tau": 1e-14}, {"tau": 0.0}]
+# The settings each comparison runs: the defaults, Marquardt damping, a far damping and none, and xtol in place of
+# step_tol (the batched relative step test against a single run's).
+OPTIONS = [{}, {"damping": "marquardt"}, {"tau": 1e-14}, {"tau": 0.0}, {"xtol": 1e-6, "step_tol": 0.0}]
 
 
 @pytest.fixture

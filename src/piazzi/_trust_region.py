@@ -124,8 +124,9 @@ class Trial:
 class Resume:
     """The state of a run of :func:`trust_region` at the start of an iteration, from which it continues.
 
-    What a batched run's vectorised phases hand to the generator of a problem that leaves them
-    (:mod:`piazzi._batch_driver`): the loop then runs that iteration and the rest as if it had run from the start.
+    What a batched run's vectorised phases (:class:`piazzi._levenberg_marquardt.LevenbergMarquardtPhases`) hand to the
+    generator of a problem that leaves them: the loop then runs that iteration and the rest as if it had run from the
+    start.
 
     Attributes:
         x (Tensor): the current point, flat.
