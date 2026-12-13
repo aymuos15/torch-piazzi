@@ -218,7 +218,7 @@ def test_lm_counts_a_searched_repeated_point_as_a_rejection():
 def test_levenberg_marquardt_resumed_at_its_start_is_the_uninterrupted_run(damping):
     """The hand-off of the batched phases resumes the generator from a state: from the state at x0 (evaluated, damping
     set from tau, no trial yet), the run is the uninterrupted one, bit for bit."""
-    from piazzi._gauss_newton import LevenbergMarquardtResume
+    from piazzi._levenberg_marquardt import LevenbergMarquardtResume
     from piazzi._local_quadratic_model import LocalQuadraticModel
     from piazzi._requests import requests_of, run
     from piazzi._trust_region import Resume

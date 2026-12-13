@@ -5,15 +5,15 @@ A batched run (:mod:`piazzi._batched`) runs one generator of requests per proble
 Levenberg-Marquardt without bounds advance together, in tensor operations on ``(B,)`` lanes (one entry per problem):
 the damped solve (one batched LU), the trial point, its evaluation (one call per kind, as in the batched driver), the
 acceptance test, Nielsen's damping update and the stopping tests. The rules themselves are the ones a single run uses,
-written once for floats and tensors (:mod:`piazzi._stopping`, :func:`piazzi._gauss_newton.damping_after_accept` and
-:func:`~piazzi._gauss_newton.damping_after_reject`).
+written once for floats and tensors (:mod:`piazzi._stopping`, and the damping updates of
+:mod:`piazzi._levenberg_marquardt`).
 
 The common path leaves out the rules that matter rarely and need state or solves of their own: a failed or non-finite
 solve, a step that does not move ``x`` or repeats the last rejected point, the evidence at a minimiser that a damped
 step cannot give (the Gauss-Newton check behind "step below the resolution of x", the noise-floor verdicts, the
 Gauss-Newton trial), and a short step that is not lightly damped. A problem that reaches one of them is handed to its
 own generator (:func:`piazzi.gauss_newton`), resumed at the start of that iteration
-(:class:`piazzi._gauss_newton.LevenbergMarquardtResume`) with the step already solved and the evaluations already
+(:class:`piazzi._levenberg_marquardt.LevenbergMarquardtResume`) with the step already solved and the evaluations already
 made: the generator applies its rules from there and runs the problem to its end, and nothing is evaluated twice. A
 problem in the phases may differ from its single-problem run in the last bits (batched reductions and solves), as any
 batched run may.
@@ -28,7 +28,8 @@ from typing import Any
 
 import torch
 
-from ._gauss_newton import LevenbergMarquardtResume, damping_after_accept, damping_after_reject, gauss_newton
+from ._gauss_newton import gauss_newton
+from ._levenberg_marquardt import LevenbergMarquardtResume, damping_after_accept, damping_after_reject
 from ._local_quadratic_model import LocalQuadraticModel
 from ._requests import SYSTEM, VALUE, Requests, requests_of
 from ._results import OptimizeResult
