@@ -20,7 +20,8 @@ from test_batched_least_squares import (
 )
 
 import piazzi
-import piazzi._phases as phases
+import piazzi._batched as batched
+import piazzi._levenberg_marquardt as lm
 
 OPTIONS = [{}, {"damping": "marquardt"}, {"tau": 1e-14}, {"tau": 0.0}]
 
@@ -30,12 +31,12 @@ def hand_offs(monkeypatch):
     """The number of problems that the phases hand to their generators."""
     count = collections.Counter()
 
-    class Counted(phases.LevenbergMarquardtResume):
+    class Counted(lm.LevenbergMarquardtResume):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             count["n"] += 1
 
-    monkeypatch.setattr(phases, "LevenbergMarquardtResume", Counted)
+    monkeypatch.setattr(lm, "LevenbergMarquardtResume", Counted)
     return count
 
 
@@ -175,8 +176,8 @@ def test_registration_on_se3_with_a_shared_x_scale():
 
 def test_auto_runs_the_phases_from_sixteen_problems(monkeypatch):
     calls = []
-    original = phases.lm_phases
-    monkeypatch.setattr("piazzi._batched.lm_phases", lambda *a, **k: calls.append(1) or original(*a, **k))
+    original = batched._lm_in_phases
+    monkeypatch.setattr(batched, "_lm_in_phases", lambda *a, **k: calls.append(1) or original(*a, **k))
     for batch, expected in ((15, 0), (16, 1)):
         calls.clear()
         x0, args = exponential_batch(batch)

@@ -13,6 +13,7 @@ so that the solver's per-problem decisions never wait on the device row by row.
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -25,12 +26,13 @@ from ._batch import _slice_tree
 from ._dogleg import dogleg
 from ._gauss_newton import gauss_newton
 from ._least_squares import AuxTensors, _check_x_scale, jacobian_in_dtype_of
+from ._levenberg_marquardt import LevenbergMarquardtPhases
 from ._linear_solvers import resolve_linear_solver
 from ._losses import Loss, check_loss, robust_cost_rows, robust_terms
 from ._manifolds import Euclidean, Manifold, Scaled, XScale
-from ._phases import PHASE_OPTIONS, lm_phases
+from ._phases import PhaseDriver, Reply
 from ._progress import start_batched_run, with_progress
-from ._requests import GRADIENT, SYSTEM, Requests, requests_of
+from ._requests import GRADIENT, SYSTEM, VALUE, Requests, requests_of
 from ._results import Callback, IterationInfo, OptimizeResult, _evaluation_cost
 from ._tensors import detach_tree, quiet_jvp_warnings, split_aux, transfer
 from ._trf import trf
@@ -740,38 +742,10 @@ def least_squares_system_batched(
     if vectorised not in (True, False, "auto"):
         raise ValueError(f"vectorised must be True, False or 'auto', not {vectorised!r}")
     if reason is None and (vectorised is True or (vectorised == "auto" and batch >= PHASES_MIN_BATCH)):
-        host = x0.detach().to(state_device)
-        requests = requests_of(gauss_newton)
-        row_options = {
-            "manifold": manifold if x_scale is None else manifolds[0],
-            "value_fun": None if value_fun is None else _not_called,
-            "solve_dtype": solve_dtype,
-            "solve_device": solve_device,
-            **options,
-        }
-        primer = requests(_not_called, host[0], **row_options)
-        next(primer)  # the checks of a single run, with its messages, come before its first request
-        primer.close()
-        columns, handed = lm_phases(
-            system,
-            value_fun,
-            x0,
-            lambda i, state: requests(_not_called, host[i], _resume=state, **row_options),
-            args=args,
-            rows_of=_rows_of,
-            system_rows=lambda out, k: _system_batch(out, k, False, state_device, solve_device, solve_dtype),
-            value_rows=lambda out, k: (
-                _check_losses(out[0] if isinstance(out, tuple) else out, k, "a batched value_fun")
-                .detach()
-                .to(state_device, copy=True)
-            ),
-            manifold=row_options["manifold"],
-            max_batch=max_batch,
-            solve_device=solve_device,
-            solve_dtype=solve_dtype,
-            options={k: v for k, v in options.items() if k != "linear_solver"},
+        shared = manifold if x_scale is None else manifolds[0]
+        return _lm_in_phases(
+            system, value_fun, x0, shared, args, max_batch, state_device, solve_device, solve_dtype, options
         )
-        return _from_columns(columns, handed, x0.device)
     return _solve_batch(
         {"dogleg": dogleg, "trf": trf}.get(method, gauss_newton),
         x0,
@@ -787,6 +761,71 @@ def least_squares_system_batched(
         solve_device=solve_device,
         **options,
     )
+
+
+def _lm_in_phases(
+    system: Callable,
+    value_fun: Callable | None,
+    x0: torch.Tensor,
+    manifold: Manifold | None,
+    args: tuple,
+    max_batch: int | None,
+    state_device: torch.device,
+    solve_device: str | torch.device,
+    solve_dtype: torch.dtype,
+    options: dict[str, Any],
+) -> BatchedOptimizeResult:
+    """Run ``lm`` on every problem of ``x0`` in vectorised phases, handing problems to :func:`piazzi.gauss_newton`."""
+    batch, shape, device = x0.shape[0], x0.shape[1:], x0.device
+    host = x0.detach().to(state_device)
+    requests = requests_of(gauss_newton)
+    row_options = {
+        "manifold": manifold,
+        "value_fun": None if value_fun is None else _not_called,
+        "solve_dtype": solve_dtype,
+        "solve_device": solve_device,
+        **options,
+    }
+    primer = requests(_not_called, host[0], **row_options)
+    next(primer)  # the checks of a single run, with its messages, come before its first request
+    primer.close()
+
+    def evaluate(kind: str, points: torch.Tensor, members: list[int]) -> Reply:
+        k = len(members)
+        x, chunk_args = points.reshape(k, *shape).to(device).clone(), _rows_of(args, members)
+        with torch.no_grad():
+            if kind == SYSTEM:
+                loss, g, H = _system_batch(system(x, *chunk_args), k, False, state_device, solve_device, solve_dtype)
+                return Reply(SYSTEM, loss, g, H)
+            assert value_fun is not None  # a value request is only made with a value_fun
+            out = value_fun(x, *chunk_args)
+            loss = _check_losses(out[0] if isinstance(out, tuple) else out, k, "a batched value_fun")
+            return Reply(VALUE, loss.detach().to(state_device, copy=True))
+
+    driver = PhaseDriver(
+        batch,
+        evaluate,
+        lambda i, state: requests(_not_called, host[i], _resume=state, **row_options),
+        solve_device=solve_device,
+        max_batch=max_batch,
+    )
+    x = host.reshape(batch, -1).clone()
+    if manifold is not None:  # as check_x0: onto the manifold
+        x = torch.stack([manifold.project(row).reshape(-1) for row in x])
+    defaults = {n: p.default for n, p in inspect.signature(requests).parameters.items() if p.default is not p.empty}
+    program = LevenbergMarquardtPhases(
+        driver,
+        x,
+        manifold=manifold,
+        has_value_fun=value_fun is not None,
+        solve_device=solve_device,
+        solve_dtype=solve_dtype,
+        settings={**defaults, **options},
+    )
+    columns, handed = driver.run(program)
+    columns["x"] = columns["x"].reshape(batch, *shape)
+    columns["recorded_best_x"] = columns["recorded_best_x"].reshape(batch, *shape)
+    return _from_columns(columns, handed, device)
 
 
 def _not_in_phases(
@@ -814,7 +853,7 @@ def _not_in_phases(
         return f"state_device={state_device.type!r}: the state must be on the CPU"
     if options.get("linear_solver") not in (None, "dense"):
         return "a linear solver other than the dense one"
-    other = sorted(set(options) - PHASE_OPTIONS - {"linear_solver"})
+    other = sorted(set(options) - LevenbergMarquardtPhases.OPTIONS - {"linear_solver"})
     if other:
         return ", ".join(other)
     return None
