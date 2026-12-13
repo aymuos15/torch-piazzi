@@ -1,8 +1,8 @@
 """The vectorised phases of batched Levenberg-Marquardt, against the problems' generators.
 
 With ``vectorised=True`` the problems advance together in tensor operations, and a problem that meets a rule that the
-phases leave to its generator is handed to it, resumed where it was (``piazzi._phases``). Each problem must then take
-the path that its generator takes in a batched run without the phases (``vectorised=False``): on the small problems
+phases leave to its generator is handed to it, resumed where it was (``piazzi._batch_driver``). Each problem must then
+take the path that its generator takes in a batched run without the phases (``vectorised=False``): on the small problems
 here, whose batched reductions round as the generator's do, the same path bit for bit, hand-offs included.
 """
 
@@ -246,7 +246,7 @@ def test_value_losses_keep_their_dtype_through_a_hand_off(monkeypatch):
     """A float64 value_fun next to a float32 system: the losses kept for a hand-off (and the rejected trial's loss in
     its resume state) are the value_fun's, not rounded to the system's dtype."""
     kept_dtypes, rejected_dtypes = [], []
-    original = piazzi._phases.PhaseDriver.hand_off
+    original = piazzi._batch_driver.BatchDriver.hand_off
 
     def hand_off(self, i, state, kept):
         kept_dtypes.extend(reply.dtype for kind, _, reply in kept if kind == "value")
@@ -254,7 +254,7 @@ def test_value_losses_keep_their_dtype_through_a_hand_off(monkeypatch):
             rejected_dtypes.append(state.loop.rejected[1].dtype)
         return original(self, i, state, kept)
 
-    monkeypatch.setattr(piazzi._phases.PhaseDriver, "hand_off", hand_off)
+    monkeypatch.setattr(piazzi._batch_driver.BatchDriver, "hand_off", hand_off)
     x0, (t, y) = exponential_batch(64, dtype=torch.float32, noise=0.01)
 
     def value_fun(x, t, y):

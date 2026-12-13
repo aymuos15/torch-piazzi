@@ -1,11 +1,11 @@
 """Batched scalar minimisation: many independent problems, each with its own ``lbfgs``, ``bfgs`` or ``hzcg``.
 
 Each problem runs its own copy of the solver, written as a generator of evaluation requests (:mod:`piazzi._requests`),
-with its own line search, curvature history, stopping rules, counts and message. :func:`piazzi._batched.run_batched`
-groups the pending requests of a round by kind and answers each group with one call of the user's batched function on
-just those rows. The gradient of a call comes from one reverse-mode pass on the sum of its losses, which relies on the
-rows being independent. A call of Armijo trials keeps its graph, and the rows that accept their trial get their
-gradients from one backward through it before the next call (deferred gradients).
+with its own line search, curvature history, stopping rules, counts and message. The driver,
+:class:`piazzi._batch_driver.BatchDriver`, groups the pending requests of a round by kind and answers each group with
+one call of the user's batched function on just those rows. The gradient of a call comes from one reverse-mode pass on
+the sum of its losses, which relies on the rows being independent. A call of Armijo trials keeps its graph, and the rows
+that accept their trial get their gradients from one backward through it before the next call (deferred gradients).
 """
 
 from __future__ import annotations
@@ -16,9 +16,9 @@ from typing import Any
 import torch
 
 from ._batch import _slice_tree
+from ._batch_driver import Deferred
 from ._batched import (
     BatchedOptimizeResult,
-    Deferred,
     _bounds_of_problems,
     _check_losses,
     _not_called,
@@ -26,7 +26,7 @@ from ._batched import (
     _scales_of_problems,
     _solve_batch,
     _start_batch,
-    _value_replies,
+    _value_losses,
 )
 from ._evaluation import tangent_leaf
 from ._hzcg import hzcg
@@ -91,7 +91,7 @@ class _ScalarAnswer:
         if kind == VALUE:
             assert self.value_fun is not None  # a value request is only made with a value_fun
             with torch.no_grad():
-                return _value_replies(self.value_fun(x, *user_args), k, self.state_device), None
+                return list(_value_losses(self.value_fun(x, *user_args), k, self.state_device).unbind()), None
         assert kind in (FUN_GRAD, TRIAL), kind
         with torch.enable_grad():
             var, point = tangent_leaf(x, self.manifold, self.shape, k)

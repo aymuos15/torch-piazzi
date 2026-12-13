@@ -2,12 +2,13 @@
 
 Each problem runs its own copy of a solver written as a generator of evaluation requests (:mod:`piazzi._requests`):
 :func:`piazzi.gauss_newton` (``method="lm"`` or ``"gn"``), :func:`piazzi.dogleg` or :func:`piazzi.trf`, the same code as
-a single problem runs, with its own damping or radius, acceptance, line search, stopping rules, counts and message.
-:func:`run_batched` collects the pending request of every unfinished problem, groups them by kind, and answers each
-group with one call of the user's batched function on just those rows. Each problem's state lives on the state device
-(the CPU by default), in the dtype of ``x0``; the points of a call move to the device of ``x0`` together, and the
-losses, gradients and curvatures of a call come back together (``g`` and ``H`` to the solve device in the solve dtype),
-so that the solver's per-problem decisions never wait on the device row by row.
+a single problem runs, with its own damping or radius, acceptance, line search, stopping rules, counts and message. The
+driver, :class:`piazzi._batch_driver.BatchDriver`, collects the pending request of every unfinished problem, groups them
+by kind, and answers each group with one call of the user's batched function on just those rows; for ``lm`` it can also
+run the vectorised phases (:class:`piazzi._levenberg_marquardt.LevenbergMarquardtPhases`). Each problem's state lives on
+the state device (the CPU by default), in the dtype of ``x0``; the points of a call move to the device of ``x0``
+together, and the losses, gradients and curvatures of a call come back together (``g`` and ``H`` to the solve device in
+the solve dtype), so that the solver's per-problem decisions never wait on the device row by row.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from typing import Any
 import torch
 import torch.utils._pytree as pytree
 
-from ._batch import _slice_tree
+from ._batch_driver import Answer, BatchDriver, Reply
 from ._dogleg import dogleg
 from ._gauss_newton import gauss_newton
 from ._least_squares import AuxTensors, _check_x_scale, jacobian_in_dtype_of
@@ -30,14 +31,13 @@ from ._levenberg_marquardt import LevenbergMarquardtPhases
 from ._linear_solvers import resolve_linear_solver
 from ._losses import Loss, check_loss, robust_cost_rows, robust_terms
 from ._manifolds import Euclidean, Manifold, Scaled, XScale
-from ._phases import PhaseDriver, Reply
 from ._progress import start_batched_run, with_progress
-from ._requests import GRADIENT, SYSTEM, VALUE, Requests, requests_of
+from ._requests import SYSTEM, VALUE, requests_of
 from ._results import Callback, IterationInfo, OptimizeResult, _evaluation_cost
 from ._tensors import detach_tree, quiet_jvp_warnings, split_aux, transfer
 from ._trf import trf
 
-__all__ = ["BatchedOptimizeResult", "least_squares_batched", "least_squares_system_batched", "run_batched"]
+__all__ = ["BatchedOptimizeResult", "least_squares_batched", "least_squares_system_batched"]
 
 BATCHED_METHODS = ("lm", "gn", "dogleg", "trf")
 # The smallest batch that vectorised="auto" runs in vectorised phases: below it, the fixed cost of the tensor operations
@@ -182,18 +182,6 @@ def _check_args(args: Sequence, batch: int) -> tuple:
     return tuple(args)
 
 
-def _rows_of(args: tuple, rows: list[int]) -> tuple:
-    """The rows ``rows`` of every tensor in ``args``, in that order."""
-    index: dict[torch.device, torch.Tensor] = {}
-
-    def take(leaf: torch.Tensor) -> torch.Tensor:
-        if leaf.device not in index:
-            index[leaf.device] = torch.tensor(rows, dtype=torch.long, device=leaf.device)
-        return leaf.index_select(0, index[leaf.device])
-
-    return pytree.tree_map(take, args)
-
-
 def _per_problem(value: Any, batch: int, item_ndim: int, name: str) -> list[Any] | None:
     """The rows of a setting given one per problem, or None for a setting shared by all problems.
 
@@ -245,80 +233,6 @@ def _bounds_of_problems(bounds, batch: int, shape: torch.Size, state_device: tor
     return list(zip(rows(lb, "lb"), rows(ub, "ub"), strict=True))
 
 
-Deferred = Callable[[list[Any]], list[Any]]
-"""The gradients of some rows of a call of trials, from one backward through its graph: their handles -> replies."""
-
-Answer = Callable[[str, torch.Tensor, tuple], tuple[list[Any], Deferred | None]]
-"""How a batched run answers a group of requests of one kind: ``answer(kind, x, args) -> (replies, deferred)``.
-
-``x`` holds the points of the call, of shape ``(k, *shape)`` on the device of ``x0``, and ``args`` the rows of ``args``
-for them; ``replies`` has one raw output per row, in order. ``deferred`` is ``None``, or, for a call of
-:data:`~piazzi._requests.TRIAL` requests, the function that answers the :data:`~piazzi._requests.GRADIENT` requests of
-some of the call's rows with one backward through the call's graph, given the handles (``Evaluation.pending``) that
-the trials' replies carried: it refuses a handle from another call.
-"""
-
-
-def run_batched(
-    rows: list[Requests[OptimizeResult]],
-    answer: Answer,
-    *,
-    args: tuple,
-    shape: torch.Size,
-    device: torch.device,
-    max_batch: int | None,
-) -> list[OptimizeResult]:
-    """Drive one solver generator per problem, answering each round's requests with one batched call per kind.
-
-    Each round, every unfinished problem has exactly one pending request. The requests are grouped by kind, each group
-    answered by ``answer`` on its rows (split into calls of at most ``max_batch`` rows), and every reply is sent to its
-    problem, which then makes its next request or returns its result. A problem that has finished is never evaluated
-    again.
-
-    A call of trials (deferred gradients) has a second phase: once its replies are sent, the rows of the call that ask
-    for their trial's gradient (each as its very next request) get it from one backward through the call's graph, which
-    is then let go, before the next call. A row that rejected its trial has made another request, which waits for the
-    next round.
-    """
-    results: list[OptimizeResult | None] = [None] * len(rows)
-    pending: dict[int, Any] = {}
-
-    def send(members: list[int], replies: list[Any]) -> None:
-        for i, reply in zip(members, replies, strict=True):
-            try:
-                pending[i] = rows[i].send(reply)
-            except StopIteration as stop:
-                results[i] = stop.value
-                del pending[i]
-
-    for i, gen in enumerate(rows):
-        try:
-            pending[i] = next(gen)
-        except StopIteration as stop:
-            results[i] = stop.value
-    while pending:
-        groups: dict[str, list[int]] = {}
-        for i, request in pending.items():
-            groups.setdefault(request.kind, []).append(i)
-        if GRADIENT in groups:
-            raise RuntimeError("a gradient request must come right after its trial")  # pragma: no cover
-        for kind, members in groups.items():
-            step = len(members) if max_batch is None else max_batch
-            for start in range(0, len(members), step):
-                chunk = members[start : start + step]
-                x = torch.stack([pending[i].x for i in chunk]).reshape(len(chunk), *shape).to(device)
-                replies, deferred = answer(kind, x, _rows_of(args, chunk))
-                send(chunk, replies)
-                if deferred is None:
-                    continue
-                asking = [i for i in chunk if i in pending and pending[i].kind == GRADIENT]
-                if asking:
-                    send(asking, deferred([pending[i].pending for i in asking]))
-                del deferred  # the call's graph goes with it
-    assert all(r is not None for r in results)
-    return [r for r in results if r is not None]
-
-
 def _start_batch(
     x0: Any,
     args: Sequence,
@@ -363,12 +277,12 @@ def _solve_batch(
     batch, shape, device = x0.shape[0], x0.shape[1:], x0.device
     host = x0.detach().to(state_device)
     requests = requests_of(solver)
-    rows = [
-        requests(_not_called, host[i], callback=_row_callback(callback, i, device), **options, **row_options(i))
-        for i in range(batch)
-    ]
-    results = run_batched(rows, answer, args=args, shape=shape, device=device, max_batch=max_batch)
-    return _stack(results, device, state_device, shape, x0.dtype)
+    driver = BatchDriver(batch, answer, args=args, shape=shape, device=device, max_batch=max_batch)
+    for i in range(batch):
+        row = requests(_not_called, host[i], callback=_row_callback(callback, i, device), **options, **row_options(i))
+        driver.adopt(i, row)
+    _, results = driver.run()
+    return _stack([results[i] for i in range(batch)], device, state_device, shape, x0.dtype)
 
 
 def _least_squares_answer(
@@ -379,25 +293,17 @@ def _least_squares_answer(
     The losses of the replies are on ``state_device``, with the problems' states.
     """
 
-    def answer(kind: str, x: torch.Tensor, chunk_args: tuple) -> tuple[list[Any], None]:
+    def answer(kind: str, x: torch.Tensor, chunk_args: tuple) -> tuple[Reply, None]:
         k = x.shape[0]
         with torch.no_grad():
             if kind == SYSTEM:
                 out = system(x, *chunk_args)
-                return _system_replies(out, k, has_aux, state_device, solve_device, solve_dtype), None
+                loss, g, H = _system_batch(out, k, has_aux, state_device, solve_device, solve_dtype)
+                return Reply(SYSTEM, loss, g, H, out[3] if has_aux else None, has_aux), None
             assert value_fun is not None  # a value request is only made with a value_fun
-            return _value_replies(value_fun(x, *chunk_args), k, state_device), None
+            return Reply(VALUE, _value_losses(value_fun(x, *chunk_args), k, state_device)), None
 
     return answer
-
-
-def _system_replies(out: Any, k: int, has_aux: bool, state_device, solve_device, solve_dtype) -> list[tuple]:
-    """Split a batched system's ``(loss, g, H[, aux])`` into one tuple per row, ``g`` and ``H`` on the solve side."""
-    losses, gs, Hs = (t.unbind() for t in _system_batch(out, k, has_aux, state_device, solve_device, solve_dtype))
-    if not has_aux:
-        return list(zip(losses, gs, Hs, strict=True))
-    aux = out[3]
-    return [(losses[i], gs[i], Hs[i], _slice_tree(aux, i, k)) for i in range(k)]
 
 
 def _system_batch(
@@ -441,10 +347,10 @@ def _check_losses(loss: Any, k: int, what: str) -> torch.Tensor:
     return loss
 
 
-def _value_replies(out: Any, k: int, state_device: torch.device) -> list[torch.Tensor]:
-    """Split the losses of a batched ``value_fun`` into one 0-d tensor per row, on ``state_device``."""
+def _value_losses(out: Any, k: int, state_device: torch.device) -> torch.Tensor:
+    """The losses of a batched ``value_fun``, of shape ``(k,)``, checked, on ``state_device``."""
     loss = _check_losses(out[0] if isinstance(out, tuple) else out, k, "a batched value_fun")
-    return list(loss.detach().to(state_device, copy=True).unbind())  # copied: value_fun may reuse its output buffer
+    return loss.detach().to(state_device, copy=True)  # copied: value_fun may reuse its output buffer
 
 
 def _stack(
@@ -585,7 +491,7 @@ def _with_x_scale(
         user_args, scale = split(chunk_args)
         out = system(x, *user_args)
         if not isinstance(out, (tuple, list)) or len(out) < 3:
-            return out  # _system_replies reports the problem
+            return out  # _system_batch reports the problem
         loss, g, H = out[0], out[1], out[2]
         s = transfer(scale, g.device, g.dtype)  # a scalar, (n,) shared, or (k, n) for the call's problems
         rows, cols = (s, s) if s.dim() == 0 else (s[..., :, None], s[..., None, :])
@@ -790,24 +696,15 @@ def _lm_in_phases(
     next(primer)  # the checks of a single run, with its messages, come before its first request
     primer.close()
 
-    def evaluate(kind: str, points: torch.Tensor, members: list[int]) -> Reply:
-        k = len(members)
-        x, chunk_args = points.reshape(k, *shape).to(device).clone(), _rows_of(args, members)
-        with torch.no_grad():
-            if kind == SYSTEM:
-                loss, g, H = _system_batch(system(x, *chunk_args), k, False, state_device, solve_device, solve_dtype)
-                return Reply(SYSTEM, loss, g, H)
-            assert value_fun is not None  # a value request is only made with a value_fun
-            out = value_fun(x, *chunk_args)
-            loss = _check_losses(out[0] if isinstance(out, tuple) else out, k, "a batched value_fun")
-            return Reply(VALUE, loss.detach().to(state_device, copy=True))
-
-    driver = PhaseDriver(
+    driver = BatchDriver(
         batch,
-        evaluate,
-        lambda i, state: requests(_not_called, host[i], _resume=state, **row_options),
-        solve_device=solve_device,
+        _least_squares_answer(system, value_fun, False, state_device, solve_device, solve_dtype),
+        args=args,
+        shape=shape,
+        device=device,
         max_batch=max_batch,
+        solve_device=solve_device,
+        make_row=lambda i, state: requests(_not_called, host[i], _resume=state, **row_options),
     )
     x = host.reshape(batch, -1).clone()
     if manifold is not None:  # as check_x0: onto the manifold
@@ -823,6 +720,7 @@ def _lm_in_phases(
         settings={**defaults, **options},
     )
     columns, handed = driver.run(program)
+    assert columns is not None  # a run with a program has its columns
     columns["x"] = columns["x"].reshape(batch, *shape)
     columns["recorded_best_x"] = columns["recorded_best_x"].reshape(batch, *shape)
     return _from_columns(columns, handed, device)

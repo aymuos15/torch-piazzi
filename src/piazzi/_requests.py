@@ -9,7 +9,7 @@ driver only calls functions:
 
 - :func:`run`, the single-problem driver, calls the user's own function at each request, as the solver used to do
   itself: the same calls in the same order, so that a single problem's results do not change.
-- :func:`piazzi._batched.run_batched` drives one generator per problem and answers the pending requests of a round
+- :class:`piazzi._batch_driver.BatchDriver` drives one generator per problem and answers the pending requests of a round
   that have the same kind with one call of the user's batched function.
 
 A solver is written once, as a generator function decorated with :func:`solver`, which makes the public function that
