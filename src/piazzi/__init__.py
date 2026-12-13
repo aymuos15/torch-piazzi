@@ -5,6 +5,7 @@ Piazzi's observations with the method of least squares.
 """
 
 from ._batched import BatchedOptimizeResult, least_squares_batched, least_squares_system_batched
+from ._batched_minimize import minimize_batched
 from ._dogleg import dogleg
 from ._finite_difference import finite_difference
 from ._gauss_newton import gauss_newton, levenberg_marquardt
@@ -74,6 +75,7 @@ __all__ = [
     "levenberg_marquardt",
     "lsmr_solver",
     "minimize",
+    "minimize_batched",
     "print_progress",
     "qr_solver",
     "residual_model",

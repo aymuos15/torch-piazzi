@@ -1,14 +1,17 @@
-"""The batched entry point on the Moré-Garbow-Hillstrom benchmark, against the single-problem baseline.
+"""The batched entry points on the Moré-Garbow-Hillstrom benchmark, against the single-problem baseline.
 
-``least_squares_batched`` runs the solvers of ``least_squares`` problem by problem, so on the MGH benchmark it must do
-as well as they do: each problem's three starts (``tests/mgh_benchmark.py``) form one batch, solved with ``lm``, ``gn``,
-``dogleg`` or ``trf`` and the settings of the MGH benchmark, and each row is held to the rules of
-``tests/test_mgh_benchmark.py`` against the baseline entry of the same run (``tests/mgh_baseline.json``). The residuals
-of a batch are those of the benchmark problem, point by point, so a row differs from its single run only by the batched
-reductions of the loss and the normal equations: a few runs that depend abruptly on rounding (``PLATFORM_SENSITIVE``,
-and ``BATCH_SENSITIVE`` below) may end elsewhere, and are an ``xfail`` when they do. A few lm batches
-(``DEFAULT_BATCHES``), whose three runs are all in the fast MGH test, are in the default run too; the others are marked
-slow.
+``least_squares_batched`` and ``minimize_batched`` run the solvers of ``least_squares`` and ``minimize`` problem by
+problem, so on the MGH benchmark they must do as well as they do: each problem's three starts
+(``tests/mgh_benchmark.py``) form one batch, solved with ``lm``, ``gn``, ``dogleg`` or ``trf``, or with ``lbfgs``
+(L-BFGS-B with bounds), ``bfgs`` or ``hzcg`` on the half squared norm of the residuals, with the settings of the MGH
+benchmark, and each row is held to the rules of ``tests/test_mgh_benchmark.py`` against the baseline entry of the same
+run (``tests/mgh_baseline.json``). The residuals of a batch are those of the benchmark problem, point by point, so a
+row of a least-squares batch differs from its single run only by the batched reductions of the loss and the normal
+equations: a few runs that depend abruptly on rounding (``PLATFORM_SENSITIVE``, and ``BATCH_SENSITIVE`` below) may end
+elsewhere, and are an ``xfail`` when they do. The objective of a scalar batch is the benchmark's, row by row, and its
+gradients come from one backward of their sum, which gives each row its own backward: those rows take their single
+paths. A few lm and lbfgs batches (``DEFAULT_BATCHES``), whose three runs are all in the fast MGH test, are in the
+default run too; the others are marked slow.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from test_mgh_benchmark import BASELINE, DIGITS_SLACK, EVALS_SLACK
 import piazzi
 
 METHODS = ("lm", "gn", "dogleg", "trf")
+SCALAR_METHODS = ("lbfgs", "bfgs", "hzcg")
 BUDGET = 1000  # MGH_RESIDUAL_BUDGET, the iterations of the residual solvers in the MGH benchmark
 
 # Runs whose single and batched paths part on the last bits of the loss, where the path depends abruptly on rounding:
@@ -38,7 +42,14 @@ BATCH_SENSITIVE = {
 
 
 # Unbounded and bounded, small and larger problems: the batched paths that CI checks against the baseline (about 1 s).
-DEFAULT_BATCHES = ("lm|mgh.pb3", "lm|mgh.pb28", "lm|mgh.pb5:bounded", "lm|mgh.pb12:bounded")
+DEFAULT_BATCHES = (
+    "lm|mgh.pb3",
+    "lm|mgh.pb28",
+    "lm|mgh.pb5:bounded",
+    "lm|mgh.pb12:bounded",
+    "lbfgs|mgh.pb28",
+    "lbfgs|mgh.pb9:bounded",
+)
 
 
 def test_the_default_batches_are_in_the_fast_mgh_test():
@@ -50,8 +61,9 @@ def test_the_default_batches_are_in_the_fast_mgh_test():
 
 
 def cases():
-    for method in METHODS:
-        for problem in bench.PROBLEMS + bench.BOUNDED_PROBLEMS:
+    for method in METHODS + SCALAR_METHODS:
+        bounded = bench.BOUNDED_PROBLEMS if method in bench.BOUNDED_SOLVERS else []
+        for problem in bench.PROBLEMS + bounded:
             # A few lm batches run by default (and in CI), among those whose three runs are in the fast MGH test: the
             # batched reductions round differently with other PyTorch versions, and a batch's path can then part from
             # its single runs' (trf|mgh.pb12|2 took 75 evaluations instead of 30 with the lowest supported PyTorch in
@@ -82,12 +94,25 @@ def test_batched_runs_keep_the_single_problem_baseline(method, problem):
     def residuals(x):  # the benchmark's residuals at each point of the batch: rows independent
         return torch.stack([pb.fun(point).reshape(-1) for point in x])
 
+    def objective(x):  # the benchmark's half squared norm at each point of the batch
+        return torch.stack([0.5 * pb.fun(point).square().sum() for point in x])
+
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # as in the MGH benchmark: the score is the result
         try:
-            res = piazzi.least_squares_batched(
-                residuals, torch.stack(starts), method=method, bounds=pb.bounds, max_iter=BUDGET
-            )
+            if method in SCALAR_METHODS:
+                adapter, budget = (bench.BOUNDED_SOLVERS if pb.bounds is not None else bench.SOLVERS)[method]
+                res = piazzi.minimize_batched(
+                    objective,
+                    torch.stack(starts),
+                    method,
+                    bounds=pb.bounds,
+                    options={"max_iter": budget, **adapter.options},
+                )
+            else:
+                res = piazzi.least_squares_batched(
+                    residuals, torch.stack(starts), method=method, bounds=pb.bounds, max_iter=BUDGET
+                )
         except torch.linalg.LinAlgError:  # a singular solve that the single runs record as an error
             assert any("error" in BASELINE[bench.key(method, problem, s)] for s in bench.STARTS)
             return

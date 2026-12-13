@@ -598,3 +598,80 @@ def test_batched_x_scale_is_kept_on_the_state_device(device, dtype, state):
     for x_scale in scales:
         manifolds = _with_x_scale(x_scale, None, 2, system, None, (), where)[0]
         assert all(m is not None and m.scale.device.type == where.type for m in manifolds)
+
+
+@device_dtype
+@pytest.mark.parametrize("state", ["cpu", "device"])
+@pytest.mark.parametrize(
+    ("method", "options"),
+    [
+        ("lbfgs", {}),
+        ("lbfgs", {"line_search": "hager_zhang"}),
+        ("lbfgs", {"value_fun": True}),
+        ("bfgs", {}),
+        ("hzcg", {}),
+    ],
+)
+def test_minimize_batched(device, dtype, state, method, options):
+    """The calls run on the device of x0, with the problems' states on the CPU or on that device; the results and
+    the callbacks come back to the device of x0. Per-problem bounds and scales in float64 on the CPU are cast there."""
+    target = tensor([[1.0, -2.0, 0.5], [0.3, 0.2, -0.1], [2.0, 1.0, -1.0]], device, dtype)
+    seen = []
+
+    def fun(x, target):
+        seen.append(x.device.type)
+        return ((x - target) ** 2).sum(-1) + 0.1 * (x**4).sum(-1)
+
+    def callback(info):
+        assert info.x.device.type == device and info.fun.device.type == device
+
+    options = dict(options)
+    if options.pop("value_fun", False):
+        options["value_fun"] = fun
+    if method == "hzcg":  # an absolute tolerance: its relative default can end on a cycle at the rounding floor
+        options["gtol"] = 1e-4 if dtype == torch.float32 else 1e-8
+    x_scale = torch.tensor([[1.0, 2.0, 1.0], [0.5, 1.0, 1.0], [2.0, 0.5, 1.0]], dtype=torch.float64)
+    bounds = None
+    if method == "lbfgs" and not options:
+        bounds = (torch.full((3, 3), -1.5, dtype=torch.float64), torch.full((3, 3), 1.5, dtype=torch.float64))
+    res = piazzi.minimize_batched(
+        fun,
+        torch.zeros(3, 3, dtype=dtype, device=device),
+        method,
+        args=(target,),
+        x_scale=x_scale,
+        bounds=bounds,
+        callback=callback,
+        state_device="cpu" if state == "cpu" else device,
+        options={"max_iter": 500, **options},
+    )
+    assert res.converged.all(), res.message
+    assert set(seen) == {device}
+    assert res.x.device.type == device and res.x.dtype == dtype and res.fun.device.type == device
+    targets = target.cpu().double()
+    expected = [
+        piazzi.minimize(
+            lambda x, t=targets[i]: ((x - t) ** 2).sum() + 0.1 * (x**4).sum(),
+            torch.zeros(3, dtype=torch.float64),
+            method,
+            bounds=None if bounds is None else (bounds[0][i], bounds[1][i]),
+            options={"max_iter": 500},
+        ).x
+        for i in range(3)
+    ]
+    torch.testing.assert_close(res.x.cpu().double(), torch.stack(expected), atol=100 * atol(dtype), rtol=0)
+
+
+@device_dtype
+@pytest.mark.parametrize("state", ["cpu", "device"])
+def test_minimize_batched_with_a_non_finite_start(device, dtype, state):
+    """A row that starts at a non-finite point has no recorded best point: its NaN filler joins the other rows'
+    results wherever the problems' states are (a filler on the CPU next to states on the device broke the stack)."""
+    x0 = torch.zeros(2, 2, dtype=dtype, device=device)
+    x0[1, 0] = float("nan")
+    res = piazzi.minimize_batched(
+        lambda x: ((x - 1) ** 2).sum(-1), x0, state_device="cpu" if state == "cpu" else device
+    )
+    assert res.converged.tolist() == [True, False]
+    assert res.recorded_best_x.device.type == device and res.recorded_best_x[1].isnan().all()
+    assert res.row(0).recorded_best_x is not None and res.row(1).recorded_best_x is None

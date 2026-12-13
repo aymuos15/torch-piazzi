@@ -146,6 +146,7 @@ def minimize(
         - :func:`piazzi.bfgs`: BFGS with a dense inverse Hessian, for problems with few variables.
         - :func:`piazzi.hzcg`: Hager-Zhang nonlinear conjugate gradients.
         - :func:`piazzi.scipy.minimize`: the same problem with SciPy's methods.
+        - :func:`piazzi.minimize_batched`: many independent problems of one shape, in batched calls.
 
     Example::
 

@@ -198,6 +198,7 @@ def hzcg(
     See Also:
         - :func:`piazzi.minimize`: the high-level interface; use ``method="hzcg"``.
         - :func:`piazzi.lbfgs`: a limited-memory quasi-Newton alternative.
+        - :func:`piazzi.minimize_batched`: many independent problems, each running this solver, in batched calls.
 
     Example::
 

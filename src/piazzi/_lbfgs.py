@@ -688,6 +688,7 @@ def lbfgs(
         - :func:`piazzi.minimize`: the high-level interface, which runs this method by default
           and passes its ``options`` here.
         - :func:`piazzi.bfgs`: the same solver with a dense inverse Hessian, for problems with few variables.
+        - :func:`piazzi.minimize_batched`: many independent problems, each running this solver, in batched calls.
 
     Example::
 
@@ -840,6 +841,7 @@ def bfgs(
     See Also:
         - :func:`piazzi.lbfgs`: the limited-memory variant, which documents the line searches and stopping rules.
         - :func:`piazzi.minimize`: the high-level interface; ``method="bfgs"`` runs this solver.
+        - :func:`piazzi.minimize_batched`: many independent problems, each running this solver, in batched calls.
 
     Example::
 
