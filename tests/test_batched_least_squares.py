@@ -450,9 +450,9 @@ def test_replies_do_not_alias_the_user_outputs():
     from piazzi._batched import _system_replies, _value_replies
 
     values = torch.tensor([1.0, 2.0, 3.0], dtype=D)
-    replies = _value_replies(values, 3)
+    replies = _value_replies(values, 3, torch.device("cpu"))
     loss, g, H = values.clone(), torch.ones(3, 2, dtype=D), torch.ones(3, 2, 2, dtype=D)
-    system = _system_replies((loss, g, H), 3, False, "cpu", D)
+    system = _system_replies((loss, g, H), 3, False, torch.device("cpu"), "cpu", D)
     values.fill_(99.0)
     loss.fill_(99.0)
     assert [r.item() for r in replies] == [1.0, 2.0, 3.0]
@@ -704,8 +704,8 @@ def test_a_row_owns_its_data():
 
 
 def test_stacking_results_does_not_follow_the_default_device():
-    """The NaN of a problem without a recorded best point is made on the CPU, where the problems' results are: under
-    another default device (here meta), torch.stack mixed devices and failed."""
+    """The NaN of a problem without a recorded best point is made on the state device, where the problems' results
+    are: under another default device (here meta), torch.stack mixed devices and failed."""
     from piazzi._batched import _stack
 
     x0, args = exponential_batch(2)
@@ -714,7 +714,7 @@ def test_stacking_results_does_not_follow_the_default_device():
     rows = alone(exponential, start, args)
     assert rows[0].recorded_best_x is None
     with torch.device("meta"):
-        stacked = _stack(rows, torch.device("cpu"), x0.shape[1:], D)
+        stacked = _stack(rows, torch.device("cpu"), torch.device("cpu"), x0.shape[1:], D)
     assert stacked.recorded_best_x.device.type == "cpu" and stacked.n_iter.device.type == "cpu"
     assert bool(stacked.recorded_best_fun[0].isnan()) and bool(stacked.recorded_best_fun[1].isfinite())
 
@@ -760,3 +760,20 @@ def test_stop_iteration_raised_by_the_objective_propagates():
 
     with pytest.raises(StopIteration):
         piazzi.least_squares(fun, torch.ones(2, dtype=D))
+
+
+def test_a_float64_state_on_mps_is_refused_before_any_evaluation():
+    """MPS has no float64: the state of float64 problems cannot be kept there, and the run says so up front."""
+
+    def residual(x):
+        raise AssertionError("not evaluated")
+
+    with pytest.raises(ValueError, match="no float64"):
+        piazzi.least_squares_batched(residual, torch.zeros(2, 1, dtype=torch.float64), state_device="mps")
+
+
+def test_state_device_cpu_is_the_default():
+    x0, args = exponential_batch(3)
+    default = piazzi.least_squares_batched(exponential, x0, args=args)
+    explicit = piazzi.least_squares_batched(exponential, x0, args=args, state_device=torch.device("cpu"))
+    assert torch.equal(default.x, explicit.x) and default.n_system.tolist() == explicit.n_system.tolist()
