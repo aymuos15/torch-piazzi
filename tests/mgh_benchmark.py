@@ -57,15 +57,9 @@ PLATFORM_SENSITIVE = {
 
 def run(solver: str, problem: str, start: int) -> dict:
     """Solve ``problem`` from start ``start`` (0, 1 or 2) with ``solver``."""
-    name, _, variant = problem.partition(":")
-    bounded = variant == "bounded"
-    # Only the bounded problems take the parameter: some unbounded ones are aliases, which take none.
-    pb = get_problem(name, dtype=torch.float64, **({"bounded": True} if bounded else {}))
-    adapter, budget = (BOUNDED_SOLVERS if bounded else SOLVERS)[solver]
-    x0 = pb.starts[start].clone()
-    if bounded:
-        assert pb.bounds is not None  # get_problem(bounded=True) gives the bounds
-        x0 = torch.minimum(torch.maximum(x0, pb.bounds[0]), pb.bounds[1])  # the paper's start, projected
+    pb, starts = problem_and_starts(problem)
+    adapter, budget = (BOUNDED_SOLVERS if problem.endswith(":bounded") else SOLVERS)[solver]
+    x0 = starts[start]
     with warnings.catch_warnings():
         # Solvers may warn about the cases they cannot solve (a singular system, an overflow): the score is the result.
         warnings.simplefilter("ignore")

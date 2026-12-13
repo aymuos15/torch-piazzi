@@ -150,18 +150,34 @@ def _rows_of(args: tuple, rows: list[int]) -> tuple:
     return pytree.tree_map(take, args)
 
 
-def _row_bounds(bounds, i: int, batch: int, shape: torch.Size):
-    """Problem ``i``'s bounds: a bound of shape ``(B, *shape)`` is per problem, any other is shared."""
-    if bounds is None:
-        return None
+def _per_problem(value: Any, batch: int, item_ndim: int, name: str) -> list[Any] | None:
+    """The rows of a setting given one per problem, or None for a setting shared by all problems.
 
-    def pick(b):
-        if isinstance(b, torch.Tensor) and b.dim() == len(shape) + 1 and b.shape[0] == batch:
-            return b[i].detach().to("cpu")
-        return b.detach().to("cpu") if isinstance(b, torch.Tensor) else b
+    A tensor with one more dimension than one problem's setting (``item_ndim``) is one row per problem, and its
+    first dimension must be ``batch``; anything else (a float, a tensor of a problem's own shape) is shared.
+    """
+    if not (isinstance(value, torch.Tensor) and value.dim() == item_ndim + 1):
+        return None
+    if value.shape[0] != batch:
+        raise ValueError(
+            f"{name} of shape {tuple(value.shape)}: one row per problem needs a first dimension of {batch}"
+        )
+    return list(value.unbind())
+
+
+def _bounds_of_problems(bounds, batch: int, shape: torch.Size) -> list:
+    """Each problem's bounds, on the CPU where its state is: a bound of shape ``(B, *shape)`` is per problem."""
+    if bounds is None:
+        return [None] * batch
+
+    def rows(b, name):
+        per = _per_problem(b, batch, len(shape), name)
+        if per is not None:
+            return [r.detach().to("cpu") for r in per]
+        return [b.detach().to("cpu") if isinstance(b, torch.Tensor) else b] * batch
 
     lb, ub = bounds
-    return pick(lb), pick(ub)
+    return list(zip(rows(lb, "lb"), rows(ub, "ub"), strict=True))
 
 
 def run_batched(
@@ -315,12 +331,10 @@ def _with_x_scale(
     base = Euclidean() if manifold is None else manifold
     if isinstance(x_scale, (list, tuple)):  # a sequence of numbers, or of rows of numbers (one per problem)
         x_scale = torch.as_tensor(x_scale, dtype=torch.float64)  # float64, as Scaled keeps a float's precision
-    per_problem = isinstance(x_scale, torch.Tensor) and x_scale.dim() == 2
-    if per_problem:
-        assert isinstance(x_scale, torch.Tensor)  # per_problem says so
-        if x_scale.shape[0] != batch:
-            raise ValueError(f"x_scale of shape {tuple(x_scale.shape)}: a scale per problem needs ({batch}, n)")
-        manifolds: list[Manifold | None] = [Scaled(base, x_scale[i]) for i in range(batch)]
+    rows = _per_problem(x_scale, batch, 1, "x_scale")  # a scale is a vector of tangent coordinates
+    per_problem = rows is not None
+    if rows is not None:
+        manifolds: list[Manifold | None] = [Scaled(base, row) for row in rows]
     else:
         shared = Scaled(base, x_scale)  # validates the scale once
         manifolds = [shared] * batch
@@ -461,6 +475,7 @@ def least_squares_system_batched(
     start_batched_run(callback)  # a printer reused from an earlier run prints this run's header
     batch, shape, device = x0.shape[0], x0.shape[1:], x0.device
     args = _check_args(args, batch)
+    problem_bounds = _bounds_of_problems(bounds, batch, shape)
     manifolds: list[Manifold | None] = [manifold] * batch
     if x_scale is not None:
         manifolds, system, value_fun, args = _with_x_scale(x_scale, manifold, batch, system, value_fun, args)
@@ -475,7 +490,7 @@ def least_squares_system_batched(
             host[i],
             has_aux=has_aux,
             manifold=manifolds[i],
-            bounds=_row_bounds(bounds, i, batch, shape),
+            bounds=problem_bounds[i],
             value_fun=None if value_fun is None else _not_called,
             callback=_row_callback(callback, i, device),
             solve_dtype=solve_dtype,

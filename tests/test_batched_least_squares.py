@@ -392,7 +392,7 @@ def test_invalid_arguments():
         piazzi.least_squares_batched(exponential, x0, args=(t, y), verbose=-1)
     with pytest.raises(ValueError, match="x_scale='jac' is not supported in a batched run"):
         piazzi.least_squares_batched(exponential, x0, args=(t, y), x_scale="jac")
-    with pytest.raises(ValueError, match=r"a scale per problem needs \(3, n\)"):
+    with pytest.raises(ValueError, match=r"x_scale of shape .*: one row per problem needs a first dimension of 3"):
         piazzi.least_squares_batched(exponential, x0, args=(t, y), x_scale=torch.ones(2, 2, dtype=D))
     with pytest.raises(ValueError, match="jac must return Jacobians of shape"):
         piazzi.least_squares_batched(exponential, x0, args=(t, y), jac=lambda p, t, y: exponential_jac(p, t, y)[0])
