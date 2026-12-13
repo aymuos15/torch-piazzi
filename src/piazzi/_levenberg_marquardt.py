@@ -15,23 +15,22 @@ from typing import Any
 
 import torch
 
-from ._damped_solve import DampedSolver
+from ._damped_solve import DampedSolver, marquardt_diagonal
 from ._local_quadratic_model import LocalQuadraticModel
-from ._phases import lane
 from ._requests import SYSTEM, VALUE
 from ._stopping import (
-    RESOLUTION_ULPS,
     accept_trial,
     below_noise,
     function_change_small,
     gain_ratio,
     maximum,
     minimum,
+    relative_step_small,
     rounding_noise,
     trial_small,
     unmoved,
 )
-from ._tensors import LINALG_ERROR, transfer
+from ._tensors import LINALG_ERROR, lane, transfer
 from ._trust_region import Resume, Step, Trial, predicted_decrease
 
 __all__ = [
@@ -57,12 +56,21 @@ def damping_after_reject(lam: Any, increased: Any, cap: Any) -> Any:
     return maximum(lam, minimum(increased, cap))
 
 
+def damping_cap(ridge_cap: float, diag_max: Any, seen_max: Any) -> Any:
+    """The largest damping of Marquardt's ``D``: ``ridge_cap / max(diag_max, seen_max, 1e-300)``.
+
+    ``ridge_cap`` is the largest ridge that ``H + ridge * D`` can hold; ``diag_max`` and ``seen_max`` are the largest
+    current and remembered curvatures (floats, or tensors with one entry per problem).
+    """
+    return ridge_cap / maximum(maximum(diag_max, seen_max), 1e-300)
+
+
 @dataclass
 class LevenbergMarquardtResume:
     """The state of a Levenberg-Marquardt run without bounds at the start of an iteration, from which it continues.
 
-    What the vectorised phases of a batched run (:mod:`piazzi._lm_phases`) hand to the generator of a problem that meets
-    a rule they leave to it: the run continues from there, as the uninterrupted generator would have.
+    What the vectorised phases of a batched run (:mod:`piazzi._batch_driver`) hand to the generator of a problem that
+    meets a rule they leave to it: the run continues from there, as the uninterrupted generator would have.
 
     Attributes:
         loop (Resume): the state of the trust-region loop.
@@ -145,13 +153,14 @@ class LevenbergMarquardt:
         # an initial ridge already above the cap. A zero initial ridge can grow after a failed solve,
         # which jumps at least to the rounding level of the solve: less changes nothing in H + lam D.
         solver, info = self.solver, self.solver.solve_info
-        d_max = (
-            1.0 if solver.damping == "identity" else max(mc.diag().max().item(), solver.curvature_seen_max(), 1e-300)
-        )
+        if solver.damping == "identity":
+            cap = self.ridge_cap / 1.0
+        else:
+            cap = damping_cap(self.ridge_cap, mc.diag().max().item(), solver.curvature_seen_max())
         increased = lam * nu
         if solve_failed:
             increased = max(increased, info.eps * self.curvature_unit(mc), info.tiny)
-        return damping_after_reject(lam, increased, self.ridge_cap / d_max)
+        return damping_after_reject(lam, increased, cap)
 
     def start(self, mc):
         self.lam = self.tau * self.curvature_unit(mc)
@@ -290,7 +299,7 @@ _STEP, _TRIAL, _CONFIRM, _START = range(4)
 
 
 class LevenbergMarquardtPhases:
-    """Levenberg-Marquardt without bounds as vectorised phases (:class:`piazzi._phases.PhaseProgram`).
+    """Levenberg-Marquardt without bounds as vectorised phases (:class:`piazzi._batch_driver.PhaseProgram`).
 
     The problems that are at the same stage advance together, on tensors with one row per problem, with the rules of
     :func:`piazzi._trust_region.trust_region` and :class:`LevenbergMarquardt` for the common path: the damped step (one
@@ -352,7 +361,6 @@ class LevenbergMarquardtPhases:
             settings["tau"],
         )
         self.max_rejections, self.marquardt = settings["max_rejections"], settings["damping"] == "marquardt"
-        self.eps_x = torch.finfo(x.dtype).eps
         self.solve_max = torch.finfo(solve_dtype).max
         self.ridge_cap = self.solve_max / 8.0
         batch = x.shape[0]
@@ -504,9 +512,9 @@ class LevenbergMarquardtPhases:
         g, H = rows.take(self.g), rows.take(self.H)
         lam = transfer(rows.take(self.lam), g.device, g.dtype)[:, None]
         if self.marquardt:  # MINPACK: the largest curvature seen so far
-            seen = torch.maximum(rows.take(self.seen), H.diagonal(dim1=-2, dim2=-1))
+            seen, diag = marquardt_diagonal(H.diagonal(dim1=-2, dim2=-1), rows.take(self.seen))
             rows.put(self.seen, seen)
-            damp = lam * torch.maximum(seen, 1e-12 * seen.amax(-1, keepdim=True))
+            damp = lam * diag
         else:
             damp = lam.expand_as(g)
         d, info = torch.linalg.solve_ex(H + torch.diag_embed(damp), -g)
@@ -602,7 +610,7 @@ class LevenbergMarquardtPhases:
         f_val, finite = rows.take(self.f_val), torch.isfinite(fn)
         noise = rounding_noise(f_val, self.loss_dtype)
         # The evidence at a minimiser, which the generator weighs with solves of its own.
-        evidence = has_first & finite & self._unmoved(rows.take(self.x), first_x)
+        evidence = has_first & finite & unmoved(self.manifold, rows.take(self.x), first_x, batch=True)
         evidence |= below_noise(pred_first, fn, f_val, self.loss_dtype)
         evidence |= finite & (rows.take(self.pred).abs() <= noise) & (fn <= f_val + noise)  # the Gauss-Newton trial
         self._hand_off(rows.where(evidence), with_step=True)
@@ -614,12 +622,12 @@ class LevenbergMarquardtPhases:
         rows.put(self.pred_first, pred_first[stay])
         rows.put(self.first_x, first_x[stay])
         if self.marquardt:
-            d_max = torch.maximum(rows.take(self.H).diagonal(dim1=-2, dim2=-1).amax(-1), rows.take(self.seen).amax(-1))
-            d_max = torch.clamp(lane(d_max), min=1e-300)
+            diag_max = lane(rows.take(self.H).diagonal(dim1=-2, dim2=-1).amax(-1))
+            cap = damping_cap(self.ridge_cap, diag_max, lane(rows.take(self.seen).amax(-1)))
         else:
-            d_max = torch.ones(len(rows), dtype=torch.float64)
+            cap = torch.full((len(rows),), self.ridge_cap / 1.0, dtype=torch.float64)
         lam = rows.take(self.lam)
-        rows.put(self.lam, damping_after_reject(lam, lam * rows.take(self.nu), self.ridge_cap / d_max))
+        rows.put(self.lam, damping_after_reject(lam, lam * rows.take(self.nu), cap))
         self.nu[rows.idx] *= 2.0
         rows.put(self.rejected_x, rows.take(self.x_new))
         rows.put(self.rejected_f, lane(reply.loss))
@@ -729,14 +737,4 @@ class LevenbergMarquardtPhases:
     def _short(self, rows) -> torch.Tensor:
         """``step_small`` of each trial's step from its point (the trial point is the retracted step)."""
         small = rows.take(self.step_max) < self.step_tol
-        if self.xtol > 0:
-            x = rows.take(self.x)
-            change = torch.linalg.vector_norm(rows.take(self.x_new) - x, dim=-1)
-            small = small | (change <= self.xtol * (self.xtol + torch.linalg.vector_norm(x, dim=-1)))
-        return small
-
-    def _unmoved(self, points: torch.Tensor, others: torch.Tensor) -> torch.Tensor:
-        """``unmoved`` of :mod:`piazzi._stopping`, one problem per row."""
-        scale = points.abs() if self.manifold is None else self.manifold.entry_scale(points)
-        scale = torch.maximum(scale, self.eps_x**0.5 * scale.amax(-1, keepdim=True))
-        return ((others - points).abs() <= RESOLUTION_ULPS * self.eps_x * scale).all(-1)
+        return small | relative_step_small(self.xtol, rows.take(self.x), rows.take(self.x_new), batch=True)

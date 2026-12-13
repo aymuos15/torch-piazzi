@@ -19,14 +19,28 @@ from ._linear_solvers import LinearSolver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._results import EvaluationCounts
 from ._stopping import step_small, unmoved
-from ._tensors import LINALG_ERROR, retract, transfer
+from ._tensors import LINALG_ERROR, lane, retract, transfer
 
-__all__ = ["DISTANCE_RESIDUAL_TOLERANCE", "MAX_FORCING_TOLERANCE", "DampedSolver"]
+__all__ = ["DISTANCE_RESIDUAL_TOLERANCE", "MAX_FORCING_TOLERANCE", "DampedSolver", "marquardt_diagonal"]
 
 # Allow coarse early steps without requiring a nearly exact linear solve far from a minimiser.
 MAX_FORCING_TOLERANCE = 0.1
 # A step with a larger relative normal-equation residual is not a reliable distance estimate.
 DISTANCE_RESIDUAL_TOLERANCE = 1e-3
+
+
+def marquardt_diagonal(diag: torch.Tensor, seen: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """Marquardt's damping matrix ``D``: the curvature ``diag(H)`` (with ``seen``, the largest seen so far), floored.
+
+    ``diag`` is one problem's ``diag(H)``, ``(n,)``, or one per row, ``(B, n)``. Returns the curvature to remember,
+    ``max(seen, diag)`` (or ``diag``), and ``D``, that curvature floored at ``1e-12`` times its largest entry: the
+    floor of a batch is computed in float64, as one problem's (from its largest entry as a Python float), then cast.
+    """
+    remembered = diag if seen is None else torch.maximum(seen, diag)
+    if remembered.dim() == 1:
+        return remembered, remembered.clamp(min=1e-12 * remembered.max().item())
+    floor = transfer(lane(remembered.amax(-1, keepdim=True)) * 1e-12, remembered.device, remembered.dtype)
+    return remembered, torch.maximum(remembered, floor)
 
 
 class DampedSolver:
@@ -115,11 +129,12 @@ class DampedSolver:
             # the lightly ridged steps that judge the distance to the minimiser (current=True): a ridge
             # scaled by a curvature that has since collapsed would shorten them and look like convergence.
             seen = self.curvature_seen
-            diag = diag if seen is None or seen.shape != diag.shape else torch.maximum(seen, diag)
-            self.curvature_seen = diag
-        max_diag = diag.max()
+            remembered, diag = marquardt_diagonal(diag, None if seen is None or seen.shape != diag.shape else seen)
+            self.curvature_seen = remembered
+        else:
+            remembered, diag = marquardt_diagonal(diag)
+        max_diag = remembered.max()
         scale = max_diag.item()
-        diag = diag.clamp(min=1e-12 * scale)
         if lam > self.solve_info.max:
             # The cap bounds lam * max(D). With small D, casting lam alone to the solve dtype can overflow.
             return diag if scale == 0 else (diag / max_diag) * (lam * scale)

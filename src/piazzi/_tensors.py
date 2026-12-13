@@ -52,6 +52,11 @@ def transfer(t: torch.Tensor, device, dtype: torch.dtype) -> torch.Tensor:
     return t.to(device).to(dtype)
 
 
+def lane(t: torch.Tensor) -> torch.Tensor:
+    """``t`` on the CPU in float64, where the decisions of a batched run are made: cast on the CPU (MPS has none)."""
+    return transfer(t, "cpu", torch.float64)
+
+
 def host_scalars(*values: torch.Tensor) -> list[float]:
     """Read scalar diagnostics with a single synchronisation on an accelerator."""
     return [v.item() for v in values] if values[0].device.type == "cpu" else stacked_scalars(values)

@@ -1,8 +1,8 @@
 """The tests behind the solvers' stopping rules: tolerances, rounding noise and the resolution of ``x``.
 
-The rules that a single run and the vectorised phases of a batched run (:mod:`piazzi._phases`) share take either Python
-floats, for one problem, or tensors of shape ``(B,)``, one entry per problem, and give a float or bool for floats and
-a tensor for tensors. For floats they run the same operations, in the same order, as the code they were taken from,
+The rules that a single run and the vectorised phases of a batched run (:mod:`piazzi._batch_driver`) share take either
+Python floats, for one problem, or tensors of shape ``(B,)``, one entry per problem, and give a float or bool for floats
+and a tensor for tensors. For floats they run the same operations, in the same order, as the code they were taken from,
 so that a single run stays bit for bit as it was; they are written once so that a fix applies to both.
 """
 
@@ -14,7 +14,7 @@ from typing import Any
 
 import torch
 
-from ._tensors import retract, transfer
+from ._tensors import lane, retract, transfer
 
 # How many units in the last place an entry of x may change by and still count as unmoved.
 # Tuned on a float32 benchmark (Rosenbrock from random starts, SE(3) registration with data
@@ -64,24 +64,35 @@ def trial_small(step_max: Any, fn: Any, f_val: Any, noise: Any, step_tol: float)
     return step_max < step_tol and fn <= f_val + noise
 
 
-def entry_scales(manifold, x: torch.Tensor) -> torch.Tensor:
+def entry_scales(manifold, x: torch.Tensor, *, batch: bool = False) -> torch.Tensor:
     """The scale of each entry of ``x``, floored at ``sqrt(eps)`` times the largest one.
 
     The scale is ``|x|``, or the manifold's :meth:`~piazzi.Manifold.entry_scale`. The floor
     gives entries at or near 0 (a parameter whose value is 0, a translation at the origin) a
     usable scale, and is small enough that a small parameter next to a large one still moves
     visibly.
+
+    ``x`` is one point, or with ``batch`` one per row (``(B, N)``, each floored at its own largest scale). The floor of
+    a batch is computed in float64, as the single point's (from its largest scale as a Python float), then cast.
     """
     scale = x.abs() if manifold is None else manifold.entry_scale(x)
-    return scale.clamp(min=torch.finfo(x.dtype).eps ** 0.5 * scale.max().item())
+    root_eps = torch.finfo(x.dtype).eps ** 0.5
+    if not batch:
+        return scale.clamp(min=root_eps * scale.max().item())
+    floor = transfer(lane(scale.amax(-1, keepdim=True)) * root_eps, scale.device, scale.dtype)
+    return torch.maximum(scale, floor)
 
 
-def within(manifold, x: torch.Tensor, x_new: torch.Tensor, relative: float) -> bool:
-    """Whether every entry of ``x_new`` is within ``relative`` times its scale of ``x``."""
-    return bool(((x_new - x).abs() <= relative * entry_scales(manifold, x)).all())
+def within(manifold, x: torch.Tensor, x_new: torch.Tensor, relative: float, *, batch: bool = False) -> Any:
+    """Whether every entry of ``x_new`` is within ``relative`` times its scale of ``x``.
+
+    A bool for one point; with ``batch`` (one point per row), a boolean tensor with one entry per row.
+    """
+    close = (x_new - x).abs() <= relative * entry_scales(manifold, x, batch=batch)
+    return close.all(-1) if batch else bool(close.all())
 
 
-def unmoved(manifold, x: torch.Tensor, x_new: torch.Tensor) -> bool:
+def unmoved(manifold, x: torch.Tensor, x_new: torch.Tensor, *, batch: bool = False) -> Any:
     """Whether ``x_new`` is within the resolution of ``x``.
 
     That is, every entry is within ``RESOLUTION_ULPS`` units in the last place of its scale
@@ -90,9 +101,9 @@ def unmoved(manifold, x: torch.Tensor, x_new: torch.Tensor) -> bool:
     minimiser to working precision and any change in the loss along the step is rounding
     noise. Comparing points entry by entry (rather than the step with ``max|x|``) keeps small
     parameters next to large ones from counting as converged early, and works on manifolds,
-    where the step lives in tangent coordinates.
+    where the step lives in tangent coordinates. With ``batch``, one point per row and one answer per row.
     """
-    return within(manifold, x, x_new, RESOLUTION_ULPS * torch.finfo(x.dtype).eps)
+    return within(manifold, x, x_new, RESOLUTION_ULPS * torch.finfo(x.dtype).eps, batch=batch)
 
 
 def function_change_small(ftol: float, f_old: Any, f_new: Any) -> Any:
@@ -131,13 +142,19 @@ def gradient_small(gtol: float, g_max: float) -> bool:
     return gtol > 0 and g_max <= gtol
 
 
-def relative_step_small(xtol: float, x: torch.Tensor, x_new: torch.Tensor) -> bool:
+def relative_step_small(xtol: float, x: torch.Tensor, x_new: torch.Tensor, *, batch: bool = False) -> Any:
     """Whether ``|x_new - x| <= xtol * (xtol + |x|)`` in the 2-norm; never for ``xtol = 0``.
 
     As in Ceres Solver, the norms are those of the stored point: for a point on a manifold the
     change of its entries (the matrix of a pose, say), not of the tangent step, whose units
-    (radians next to lengths) have no common scale to compare with ``|x|``.
+    (radians next to lengths) have no common scale to compare with ``|x|``. With ``batch`` (one flat point per row),
+    one answer per row, with the norms compared in float64 as a single point's.
     """
+    if batch:
+        if not xtol > 0:
+            return torch.zeros(x.shape[0], dtype=torch.bool)
+        change, size = lane(torch.linalg.vector_norm(x_new - x, dim=-1)), lane(torch.linalg.vector_norm(x, dim=-1))
+        return change <= xtol * (xtol + size)
     if not xtol > 0:
         return False
     return torch.linalg.vector_norm(x_new - x).item() <= xtol * (xtol + torch.linalg.vector_norm(x).item())
