@@ -1,9 +1,16 @@
-"""The tests behind the solvers' stopping rules: tolerances, rounding noise and the resolution of ``x``."""
+"""The tests behind the solvers' stopping rules: tolerances, rounding noise and the resolution of ``x``.
+
+The rules that a single run and the vectorised phases of a batched run (:mod:`piazzi._phases`) share take either Python
+floats, for one problem, or tensors of shape ``(B,)``, one entry per problem, and give a float or bool for floats and
+a tensor for tensors. For floats they run the same operations, in the same order, as the code they were taken from,
+so that a single run stays bit for bit as it was; they are written once so that a fix applies to both.
+"""
 
 from __future__ import annotations
 
 import math
 import sys
+from typing import Any
 
 import torch
 
@@ -16,6 +23,50 @@ from ._tensors import retract, transfer
 # convergence, and no run that had not. 32 left an L-BFGS registration on 1 in 200 perturbed
 # data sets one step short (45 ulps), so 64 leaves a margin. A heuristic, not a guarantee.
 RESOLUTION_ULPS = 64
+
+
+def maximum(a: Any, b: Any) -> Any:
+    """``max(a, b)`` for floats (``a`` unless ``b > a``), elementwise for tensors (either may be a float)."""
+    if not isinstance(a, torch.Tensor) and not isinstance(b, torch.Tensor):
+        return max(a, b)
+    return torch.where(b > a, b, a)
+
+
+def minimum(a: Any, b: Any) -> Any:
+    """``min(a, b)`` for floats (``a`` unless ``b < a``), elementwise for tensors (either may be a float)."""
+    if not isinstance(a, torch.Tensor) and not isinstance(b, torch.Tensor):
+        return min(a, b)
+    return torch.where(b < a, b, a)
+
+
+def is_finite(v: Any) -> Any:
+    """``math.isfinite(v)`` for a float, elementwise for a tensor."""
+    return torch.isfinite(v) if isinstance(v, torch.Tensor) else math.isfinite(v)
+
+
+def gain_ratio(actual: Any, pred: Any) -> Any:
+    """The decrease ``actual`` against the decrease ``pred`` that a model predicted, ``pred`` floored at ``1e-20``."""
+    return actual / maximum(pred, 1e-20)
+
+
+def accept_trial(moved: Any, fn: Any, f_val: Any, pred: Any, rho: Any, small: Any, min_gain: float) -> Any:
+    """Whether a trust-region trial is accepted on its loss ``fn`` against the current ``f_val``.
+
+    It must have moved and have a finite loss, and either a gain ratio ``rho`` above ``min_gain``, or a model that
+    predicts no decrease (``pred <= 0``) and a loss that did not rise, or a step below ``step_tol`` (``small``, see
+    :func:`trial_small`): at a minimiser the model predicts no decrease and the gain ratio would reject the zero step
+    forever. A non-finite trial value is never accepted (``-inf`` would give ``rho = +inf``).
+    """
+    if isinstance(fn, torch.Tensor):
+        return moved & torch.isfinite(fn) & ((rho > min_gain) | ((pred <= 0) & (fn <= f_val)) | small)
+    return moved and math.isfinite(fn) and (rho > min_gain or (pred <= 0 and fn <= f_val) or small)
+
+
+def trial_small(step_max: Any, fn: Any, f_val: Any, noise: Any, step_tol: float) -> Any:
+    """Whether a step of max-norm ``step_max`` is below ``step_tol`` and its loss rose by no more than ``noise``."""
+    if isinstance(fn, torch.Tensor):
+        return (step_max < step_tol) & (fn <= f_val + noise)
+    return step_max < step_tol and fn <= f_val + noise
 
 
 def entry_scales(manifold, x: torch.Tensor) -> torch.Tensor:
@@ -49,12 +100,17 @@ def unmoved(manifold, x: torch.Tensor, x_new: torch.Tensor) -> bool:
     return within(manifold, x, x_new, RESOLUTION_ULPS * torch.finfo(x.dtype).eps)
 
 
-def function_change_small(ftol: float, f_old: float, f_new: float) -> bool:
+def function_change_small(ftol: float, f_old: Any, f_new: Any) -> Any:
     """Whether ``|f_old - f_new| <= ftol * max(|f_old|, |f_new|, tiny)``; never for ``ftol = 0``."""
+    if isinstance(f_new, torch.Tensor):
+        if not ftol > 0:
+            return torch.zeros_like(f_new, dtype=torch.bool)
+        scale = maximum(maximum(f_old.abs(), f_new.abs()), sys.float_info.min)
+        return (f_old - f_new).abs() <= ftol * scale
     return ftol > 0 and abs(f_old - f_new) <= ftol * max(abs(f_old), abs(f_new), sys.float_info.min)
 
 
-def rounding_noise(value: float, dtype: torch.dtype) -> float:
+def rounding_noise(value: Any, dtype: torch.dtype) -> Any:
     """The rounding noise of a loss ``value`` computed in ``dtype``: ``8 * eps * abs(value)``.
 
     Two evaluations of the same loss on different code paths, or at points that rounding cannot tell apart, may differ
@@ -63,13 +119,15 @@ def rounding_noise(value: float, dtype: torch.dtype) -> float:
     return 8 * torch.finfo(dtype).eps * abs(value)
 
 
-def below_noise(pred: float, f_new: float, f_val: float, dtype: torch.dtype) -> bool:
+def below_noise(pred: Any, f_new: Any, f_val: Any, dtype: torch.dtype) -> Any:
     """Whether a model predicts less than the rounding noise of ``f_val`` and the loss did not measurably rise.
 
     ``pred`` is the predicted decrease, ``f_new`` the loss at the trial point and ``f_val`` the current one. A failed
     trial for which this holds says that the current point is a minimiser to working precision.
     """
     noise = rounding_noise(f_val, dtype)
+    if isinstance(f_new, torch.Tensor):
+        return (pred <= noise) & torch.isfinite(f_new) & (f_new <= f_val + noise)
     return pred <= noise and math.isfinite(f_new) and f_new <= f_val + noise
 
 

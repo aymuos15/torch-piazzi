@@ -23,7 +23,15 @@ from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold
 from ._requests import Requests
 from ._results import OptimizeResult, RunReport
-from ._stopping import function_change_small, gradient_verdict, rounding_noise, start_verdict
+from ._stopping import (
+    accept_trial,
+    function_change_small,
+    gain_ratio,
+    gradient_verdict,
+    rounding_noise,
+    start_verdict,
+    trial_small,
+)
 from ._tensors import retract, transfer
 
 __all__ = ["Resume", "Step", "Subspace", "Trial", "TrustRegionStrategy", "predicted_decrease", "trust_region"]
@@ -352,14 +360,14 @@ def trust_region(
         # prediction) would evaluate the system there a second time, its model having been let go. Only a new point
         # that the search finds from it can be.
         known = repeated and torch.equal(x_new, x_first)
-        rho = (f_val - fn) / max(pred, 1e-20)
-        rho_path = (f_val - fn) / max(pred_path, 1e-20) if projected else rho
+        rho = gain_ratio(f_val - fn, pred)
+        rho_path = gain_ratio(f_val - fn, pred_path) if projected else rho
         noise = rounding_noise(f_val, f.dtype)
-        small = s.abs().max().item() < step_tol and fn <= f_val + noise
+        small = trial_small(s.abs().max().item(), fn, f_val, noise, step_tol)
         # At a minimiser the model predicts no decrease (pred = 0), so the gain ratio is 0 and would reject the zero
         # step forever: accept it when the value did not go up. Likewise a step below step_tol whose decrease is lost
         # to rounding. A non-finite trial value is never accepted: -inf would give rho = +inf.
-        accept = moved and not known and math.isfinite(fn) and (rho > min_gain or (pred <= 0 and fn <= f_val) or small)
+        accept = accept_trial(moved and not known, fn, f_val, pred, rho, small, min_gain)
         if accept and bounded:
             # A strict decrease of the trial's loss (after a search, Ceres's sufficient decrease too): no acceptance
             # on the noise floor with bounds.

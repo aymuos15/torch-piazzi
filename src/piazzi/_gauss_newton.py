@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import torch
 
@@ -32,6 +32,8 @@ from ._stopping import (
     below_noise,
     function_change_small,
     gradient_verdict,
+    maximum,
+    minimum,
     rounding_noise,
     start_verdict,
     step_small,
@@ -41,6 +43,20 @@ from ._tensors import LINALG_ERROR, check_x0, retract, transfer
 from ._trust_region import Resume, Step, predicted_decrease, trust_region
 
 __all__ = ["LevenbergMarquardtResume", "gauss_newton", "levenberg_marquardt"]
+
+
+def damping_after_accept(lam: Any, rho: Any, floor: Any) -> Any:
+    """Nielsen's update of Levenberg-Marquardt's damping after a trial accepted with gain ratio ``rho``.
+
+    ``lam * max(1/3, 1 - (2 rho - 1)^3)``, but never below ``min(lam, floor)``. Floats or tensors of shape ``(B,)``,
+    as the rules of :mod:`piazzi._stopping`.
+    """
+    return maximum(minimum(lam, floor), lam * maximum(1.0 / 3.0, 1.0 - (2.0 * rho - 1.0) ** 3))
+
+
+def damping_after_reject(lam: Any, increased: Any, cap: Any) -> Any:
+    """Levenberg-Marquardt's damping after a rejection: ``increased``, at most ``cap``, and never below ``lam``."""
+    return maximum(lam, minimum(increased, cap))
 
 
 @dataclass
@@ -57,6 +73,7 @@ class LevenbergMarquardtResume:
         pred_first (float): the predicted decrease of the first trial from the current point (``inf`` if unknown).
         first_x (Tensor, optional): that trial's point.
         step (Tensor, optional): the step of the next trial, already solved for (capped), in place of the solve.
+        point (Tensor, optional): with ``step``, the trial point that it gives (flat): the point that was evaluated.
         n_system (int): the evaluations of the system so far. n_fun (int): the value-only ones.
         recorded_best (tuple, optional): the lowest finite loss evaluated so far and its point, ``(x, loss)``.
     """
@@ -68,6 +85,7 @@ class LevenbergMarquardtResume:
     pred_first: float
     first_x: torch.Tensor | None
     step: torch.Tensor | None
+    point: torch.Tensor | None
     n_system: int
     n_fun: int
     recorded_best: tuple[torch.Tensor, torch.Tensor] | None
@@ -624,7 +642,7 @@ def gauss_newton(
         increased = lam * nu
         if solve_failed:
             increased = max(increased, solve_info.eps * curvature_unit(mc), solve_info.tiny)
-        return max(lam, min(increased, ridge_cap / d_max))
+        return damping_after_reject(lam, increased, ridge_cap / d_max)
 
     class LevenbergMarquardt:
         """The damped step and Nielsen's damping update, for :func:`piazzi._trust_region.trust_region`."""
@@ -639,9 +657,13 @@ def gauss_newton(
             self.gn_trial = self.try_gn = self.gn_tried = False
             self.gn_lam = 0.0  # the damping of the last Gauss-Newton trial
             self.forget_first()
-            self.injected: torch.Tensor | None = None  # a step solved before a hand-off, used in place of the solve
+            # A step solved before a hand-off, and its trial point, used in place of the solve.
+            self.injected: tuple[torch.Tensor, torch.Tensor] | None = None
             if _resume is not None:
-                self.lam, self.nu, self.injected = _resume.lam, _resume.nu, _resume.step
+                self.lam, self.nu = _resume.lam, _resume.nu
+                if _resume.step is not None:
+                    assert _resume.point is not None  # given with the step
+                    self.injected = _resume.step, _resume.point
                 self.pred_first, self.first_x = _resume.pred_first, _resume.first_x
 
         def forget_first(self):
@@ -682,9 +704,11 @@ def gauss_newton(
                 else:
                     damp = damping_vector(mc, self.lam)
                 if self.injected is not None:
-                    d, self.injected = self.injected, None  # solved with this damping before the hand-off
-                else:
-                    d = pinned_solve(lambda m, damp=damp, tol=tolerance: solve_damped(m, damp, tol))
+                    # Solved with this damping before the hand-off: the trial point is the one evaluated then.
+                    (d, point), self.injected = self.injected, None
+                    self.d, self.damp = d, damp
+                    return Step(d, x=point, s=d)
+                d = pinned_solve(lambda m, damp=damp, tol=tolerance: solve_damped(m, damp, tol))
             except LINALG_ERROR:
                 return None
             self.d, self.damp = d, damp
@@ -707,7 +731,7 @@ def gauss_newton(
             # The damping follows the decrease against the prediction for the unprojected step, as in Ceres, with the
             # loss of the accepted point as the system gives it.
             rho = (trial.f_val - trial.fn) / max(trial.pred_path, 1e-20) if bounded else trial.rho
-            lam = max(min(self.lam, lam_floor(mc_new)), self.lam * max(1.0 / 3.0, 1.0 - (2.0 * rho - 1.0) ** 3))
+            lam = damping_after_accept(self.lam, rho, lam_floor(mc_new))
             if self.gn_trial:
                 # The damping had grown out of the scale of the step, and the lightly damped step was good: back to
                 # that light damping, from which the gain ratio takes it up again where the model is not.

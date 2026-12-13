@@ -240,6 +240,7 @@ def test_levenberg_marquardt_resumed_at_its_start_is_the_uninterrupted_run(dampi
         pred_first=float("inf"),
         first_x=None,
         step=None,
+        point=None,
         n_system=1,
         n_fun=0,
         recorded_best=(x0.clone(), loss),
