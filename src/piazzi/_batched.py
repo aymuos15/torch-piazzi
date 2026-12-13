@@ -12,6 +12,7 @@ decisions never wait on the device row by row.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
@@ -26,7 +27,7 @@ from ._losses import Loss, check_loss, rho_and_derivatives
 from ._manifolds import Euclidean, Manifold, Scaled, XScale
 from ._progress import start_batched_run, with_progress
 from ._requests import SYSTEM, Requests, requests_of
-from ._results import Callback, IterationInfo, OptimizeResult
+from ._results import Callback, IterationInfo, OptimizeResult, _evaluation_cost
 from ._tensors import quiet_jvp_warnings, split_aux, transfer
 from ._trf import trf
 
@@ -80,22 +81,38 @@ class BatchedOptimizeResult:
 
     def row(self, i: int) -> OptimizeResult:
         """The :class:`piazzi.OptimizeResult` of problem ``i``."""
-        best = self.recorded_best_fun[i]
-        found = bool(torch.isfinite(best))
-        return OptimizeResult(
-            x=self.x[i],
-            fun=self.fun[i],
-            aux=self.aux[i],
-            n_iter=int(self.n_iter[i]),
-            n_fun_grad=int(self.n_fun_grad[i]),
-            n_fun=int(self.n_fun[i]),
-            n_system=int(self.n_system[i]),
-            converged=bool(self.converged[i]),
-            message=self.message[i],
-            n_linear_iter=int(self.n_linear_iter[i]),
-            recorded_best_x=self.recorded_best_x[i] if found else None,
-            recorded_best_fun=best if found else None,
-        )
+        values: dict[str, Any] = {}
+        for name, kind in _FIELDS.items():
+            value = getattr(self, name)[i]
+            if kind == "count":
+                value = int(value)
+            elif kind == "flag":
+                value = bool(value)
+            elif kind == "optional":  # NaN where the problem had none
+                value = value if bool(torch.isfinite(value).all()) else None
+            values[name] = value
+        return OptimizeResult(**values)
+
+    def evaluation_cost(self, *, fun: float = 1.0, fun_grad: float = 2.0, system: float | None = None) -> torch.Tensor:
+        """Weighted count of each problem's evaluations, as :meth:`piazzi.OptimizeResult.evaluation_cost`.
+
+        Keyword Args:
+            fun (float, optional): the cost of a value-only evaluation (``n_fun``). Default: ``1.0``
+            fun_grad (float, optional): the cost of a value-and-gradient evaluation (``n_fun_grad``). Default: ``2.0``
+            system (float, optional): the cost of an evaluation of second-order information (``n_system``);
+                ``None`` means ``1 + n`` for the ``n`` entries of one problem's ``x``. Default: ``None``
+
+        Returns:
+            Tensor: the weighted count of each problem, of shape ``(B,)``.
+        """
+        return _evaluation_cost(self, fun, fun_grad, system, self.x[0].numel())
+
+
+# How each field of OptimizeResult (but raw, the backend's own result, which native solvers leave None) is stacked: a
+# tensor along a new first dimension, a count or flag in an int64 or bool tensor, an optional tensor with NaN for a
+# problem without one, and anything else in a list. BatchedOptimizeResult declares the same fields (a test checks it).
+_KINDS = {"torch.Tensor": "tensor", "int": "count", "bool": "flag", "torch.Tensor | None": "optional"}
+_FIELDS = {f.name: _KINDS.get(str(f.type), "list") for f in dataclasses.fields(OptimizeResult) if f.name != "raw"}
 
 
 def _not_called(*_args: Any) -> Any:
@@ -241,29 +258,22 @@ def _value_replies(out: Any, k: int) -> list[torch.Tensor]:
 
 
 def _stack(results: list[OptimizeResult], device: torch.device, shape: torch.Size, dtype: torch.dtype):
-    def counts(name: str) -> torch.Tensor:
-        return torch.tensor([getattr(r, name) for r in results], dtype=torch.long)
-
-    nan_x = torch.full(shape, float("nan"), dtype=dtype)
-    nan_f = torch.tensor(float("nan"))
-    return BatchedOptimizeResult(
-        x=torch.stack([r.x.reshape(shape) for r in results]).to(device),
-        fun=torch.stack([r.fun.detach().reshape(()) for r in results]).to(device),
-        aux=[r.aux for r in results],
-        n_iter=counts("n_iter"),
-        n_fun_grad=counts("n_fun_grad"),
-        n_fun=counts("n_fun"),
-        n_system=counts("n_system"),
-        converged=torch.tensor([r.converged for r in results], dtype=torch.bool),
-        message=[r.message for r in results],
-        n_linear_iter=counts("n_linear_iter"),
-        recorded_best_x=torch.stack(
-            [nan_x if r.recorded_best_x is None else r.recorded_best_x.reshape(shape) for r in results]
-        ).to(device),
-        recorded_best_fun=torch.stack(
-            [nan_f.to(r.fun.dtype) if r.recorded_best_fun is None else r.recorded_best_fun.reshape(()) for r in results]
-        ).to(device),
-    )
+    """The results of the problems as one :class:`BatchedOptimizeResult`, tensors on the device of ``x0``."""
+    values: dict[str, Any] = {}
+    for name, kind in _FIELDS.items():
+        column = [getattr(r, name) for r in results]
+        if kind in ("count", "flag"):
+            values[name] = torch.tensor(column, dtype=torch.long if kind == "count" else torch.bool)
+        elif kind in ("tensor", "optional"):
+            # A point (x, recorded_best_x) has the shape of a problem's x; a loss is a scalar. NaN where there is none.
+            point = name == "x" or name.endswith("_x")
+            target = shape if point else torch.Size()
+            fill_dtype = dtype if point else results[0].fun.dtype
+            nan = torch.full(target, float("nan"), dtype=fill_dtype)
+            values[name] = torch.stack([nan if v is None else v.detach().reshape(target) for v in column]).to(device)
+        else:
+            values[name] = column
+    return BatchedOptimizeResult(**values)
 
 
 def _row_callback(callback: Callback | None, i: int, device: torch.device):

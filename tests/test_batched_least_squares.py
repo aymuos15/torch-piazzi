@@ -588,3 +588,20 @@ def test_a_reused_printer_prints_the_header_of_a_larger_batch(capsys):
     lines = capsys.readouterr().out.splitlines()
     headers = [n for n, line in enumerate(lines) if line.split()[0] == "problem"]
     assert len(headers) == 2 and lines[headers[1] + 1].split()[0] in ("1", "2")
+
+
+def test_batched_results_have_the_fields_of_optimize_result():
+    """BatchedOptimizeResult is OptimizeResult stacked: a field added to OptimizeResult must be added here too."""
+    import dataclasses
+
+    single = {f.name for f in dataclasses.fields(piazzi.OptimizeResult)} - {"raw"}
+    assert {f.name for f in dataclasses.fields(piazzi.BatchedOptimizeResult)} == single
+    x0, args = exponential_batch(3)
+    res = piazzi.least_squares_batched(exponential, x0, args=args)
+    for i in range(3):
+        alone_row = res.row(i)
+        assert isinstance(alone_row.n_iter, int) and isinstance(alone_row.converged, bool)
+        assert isinstance(alone_row.message, str) and alone_row.recorded_best_x is not None
+    cost = res.evaluation_cost()
+    assert cost.shape == (3,)
+    assert [float(c) for c in cost] == [res.row(i).evaluation_cost() for i in range(3)]

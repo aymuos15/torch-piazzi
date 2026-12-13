@@ -16,6 +16,6 @@ each problem's own :class:`IterationInfo` to ``callback``, with the problem's ro
    :members: evaluation_cost
 
 .. autoclass:: BatchedOptimizeResult
-   :members: row
+   :members: row, evaluation_cost
 
 .. autofunction:: print_progress

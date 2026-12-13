@@ -190,12 +190,16 @@ class OptimizeResult:
         return _evaluation_cost(self, fun, fun_grad, system)
 
 
-def _evaluation_cost(
-    counts: IterationInfo | OptimizeResult, fun: float, fun_grad: float, system: float | None
-) -> float:
+def _evaluation_cost(counts: Any, fun: float, fun_grad: float, system: float | None, size: int | None = None) -> Any:
+    """``fun * n_fun + fun_grad * n_fun_grad + system * n_system`` of ``counts``.
+
+    A float for one run's counts, a tensor for counts per problem. ``system=None`` is ``1 + size``, the entries of one
+    point (``x.numel()`` by default).
+    """
     if system is None:
-        system = 1.0 + counts.x.numel()
-    return float(fun * counts.n_fun + fun_grad * counts.n_fun_grad + system * counts.n_system)
+        system = 1.0 + (counts.x.numel() if size is None else size)
+    cost = fun * counts.n_fun + fun_grad * counts.n_fun_grad + system * counts.n_system
+    return cost if isinstance(cost, torch.Tensor) else float(cost)
 
 
 Callback = Callable[[IterationInfo], "bool | None"]
