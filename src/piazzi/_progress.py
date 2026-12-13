@@ -27,8 +27,9 @@ def print_progress(every: int = 1, file: TextIO | None = None) -> Callable[[Iter
 
     In a batched run (:func:`piazzi.least_squares_batched`), each row is one problem's iteration, with the problem's
     row of ``x0`` (``info.problem``) in a first column, ``problem``, and ``every`` counts each problem's own
-    iterations. The header is printed once per batched run: before the first row, and again when a problem that has
-    already printed starts over at iteration 0 (a new run with the same callback). A batch of many problems prints
+    iterations. The header is printed once per batched run, before its first row: the batched entry points tell the
+    printer that a run starts (and a printer called from another callback tells a new run by a problem that has
+    already printed starting over at iteration 0). A batch of many problems prints
     a row per problem per iteration, so pass ``every`` (``verbose=k``) to thin it. Every solver and wrapper also takes
     ``verbose=True`` (or ``verbose=k``), which runs this printer before its ``callback``; call
     ``print_progress`` yourself to print to another ``file``.
@@ -57,21 +58,34 @@ def print_progress(every: int = 1, file: TextIO | None = None) -> Callable[[Iter
     if not (isinstance(every, int) and every >= 1):
         raise ValueError(f"every must be a positive integer, got {every!r}")
 
-    seen: set[int] = set()  # the problems of the current batched run that have reported
+    return _Printer(every, file)
 
-    def callback(info: IterationInfo) -> None:
-        out = sys.stdout if file is None else file
+
+class _Printer:
+    """The callback that :func:`print_progress` returns: it prints, and ``new_run()`` starts a batched run."""
+
+    def __init__(self, every: int, file: TextIO | None):
+        self.every, self.file = every, file
+        self.seen: set[int] = set()  # the problems of the current batched run that have reported
+
+    def new_run(self) -> None:
+        """Start a batched run: its first row gets a header. The batched entry points call it before each run."""
+        self.seen.clear()
+
+    def __call__(self, info: IterationInfo) -> None:
+        out = sys.stdout if self.file is None else self.file
         problem = info.problem
-        batched = problem is not None
         if problem is not None:
-            if info.iteration == 0 and problem in seen:  # a new batched run with the same callback
-                seen.clear()
-            if not seen:
+            # Without new_run (a printer inside another callback): a problem that reported in this printer already and
+            # starts over at iteration 0 is in a new run.
+            if info.iteration == 0 and problem in self.seen:
+                self.seen.clear()
+            if not self.seen:
                 print(f"{'problem':>7}  {_HEADER}", file=out)
-            seen.add(problem)
+            self.seen.add(problem)
         elif info.iteration == 0:
             print(_HEADER, file=out)
-        if info.iteration % every:
+        if info.iteration % self.every:
             return
         fun, start = float(info.fun), float(info.fun_start)
         rel = (start - fun) / abs(start) if start != 0 and math.isfinite(start) else math.nan
@@ -80,9 +94,31 @@ def print_progress(every: int = 1, file: TextIO | None = None) -> Callable[[Iter
             f"{info.iteration:>5}  {fun:>13.6e}  {rel:>12.3e}  {step:>8}  "
             f"{info.n_fun_grad:>10}  {info.n_fun:>6}  {info.n_system:>8}"
         )
-        print(f"{problem:>7}  {row}" if batched else row, file=out)
+        print(f"{problem:>7}  {row}" if problem is not None else row, file=out)
 
-    return callback
+
+class _Chained:
+    """A printer followed by the user's callback, whose return value decides whether to stop."""
+
+    def __init__(self, printer: _Printer, callback: Callback):
+        self.printer, self.callback = printer, callback
+
+    def new_run(self) -> None:
+        self.printer.new_run()
+        start = getattr(self.callback, "new_run", None)
+        if callable(start):
+            start()
+
+    def __call__(self, info: IterationInfo) -> bool | None:
+        self.printer(info)
+        return self.callback(info)
+
+
+def start_batched_run(callback: Callback | None) -> None:
+    """Tell a printer (``print_progress``, ``verbose``, or a chain of them) that a batched run starts."""
+    start = getattr(callback, "new_run", None)
+    if callable(start):
+        start()
 
 
 def with_progress(callback: Callback | None, verbose: bool | int) -> Callback | None:
@@ -101,13 +137,7 @@ def with_progress(callback: Callback | None, verbose: bool | int) -> Callback | 
         raise ValueError(f"verbose must be a bool or a non-negative integer, got {verbose!r}")
     if every == 0:
         return callback
-    printer = print_progress(every=every)
+    printer = _Printer(every, None)
     if callback is None:
         return printer
-    user_callback = callback
-
-    def chained(info: IterationInfo) -> bool | None:
-        printer(info)
-        return user_callback(info)
-
-    return chained
+    return _Chained(printer, callback)

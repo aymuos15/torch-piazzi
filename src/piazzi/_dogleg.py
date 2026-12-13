@@ -469,6 +469,7 @@ def dogleg_requests(
             curvature = torch.dot(u, product(u)).item()
             self.alpha = g_norm2 / curvature if curvature > 0 else math.inf
             self.gn = self.gn_pred = self.gns = None
+            self.took_gn = False  # whether the last step() returned the Gauss-Newton step
             self.mu_used = math.inf
             while mu_state[0] < MAX_MU:
                 d = solve(mc, mu_state[0] * ridge_unit)
@@ -518,6 +519,9 @@ def dogleg_requests(
                     ss = self.subspace.step(self.gs, radius)
             if ss is None:
                 ss = _traditional_step(self.gs, self.gns, self.alpha, radius)
+            # Whether the step is the Gauss-Newton step itself (inside the region): ss / scale need not equal gn to the
+            # last bit with Marquardt damping, so this is told by identity, not by comparing the tensors.
+            self.took_gn = self.gns is not None and ss is self.gns
             return ss / self.scale, ss.norm().item()
 
         def steepest_step(self, radius):
@@ -650,7 +654,7 @@ def dogleg_requests(
                 # trial was the same point (it lies inside the shrinking radius) and the run spent max_rejections
                 # there: at a float64 minimiser whose Gauss-Newton step (1e-9) raised the loss by 2.8e-18 against a
                 # noise of 2.6e-18 and a prediction of 3.3e-18, "too many rejected steps in a row", unconverged.
-                gn_trial = not trial.clipped and torch.equal(trial.direction, d_gn)
+                gn_trial = not trial.clipped and model.took_gn
                 flat = fn - f_val <= rounding_noise(f_val, trial.dtype) + abs(model.gn_pred)
                 if gn_trial and flat and step_small(d_gn, x, manifold, step_tol, xtol):
                     return True, (True, "step below step_tol")

@@ -1,13 +1,13 @@
 """The batched entry point on the Moré-Garbow-Hillstrom benchmark, against the single-problem baseline.
 
-``least_squares_batched`` runs the solvers of ``least_squares`` problem by problem, so on the MGH benchmark it must
-do as well as they do: each problem's three starts (``tests/mgh_benchmark.py``) form one batch, solved with
-``lm``, ``gn``, ``dogleg`` or ``trf`` and the settings of the MGH benchmark, and each row is held to the rules of
-``tests/test_mgh_benchmark.py`` against the baseline entry of the same run (``tests/mgh_baseline.json``). The
-residuals of a batch are those of the benchmark problem, point by point, so a row differs from its single run only
-by the batched reductions of the loss and the normal equations: a few runs that depend abruptly on rounding
-(``PLATFORM_SENSITIVE``, and ``BATCH_SENSITIVE`` below) may end elsewhere. The lm batches whose three runs are all in
-the fast MGH test are in the default run too; the others are marked slow.
+``least_squares_batched`` runs the solvers of ``least_squares`` problem by problem, so on the MGH benchmark it must do
+as well as they do: each problem's three starts (``tests/mgh_benchmark.py``) form one batch, solved with ``lm``, ``gn``,
+``dogleg`` or ``trf`` and the settings of the MGH benchmark, and each row is held to the rules of
+``tests/test_mgh_benchmark.py`` against the baseline entry of the same run (``tests/mgh_baseline.json``). The residuals
+of a batch are those of the benchmark problem, point by point, so a row differs from its single run only by the batched
+reductions of the loss and the normal equations: a few runs that depend abruptly on rounding (``PLATFORM_SENSITIVE``,
+and ``BATCH_SENSITIVE`` below) may end elsewhere, and are an ``xfail`` when they do. The lm batches whose three runs are
+all in the fast MGH test are in the default run too; the others are marked slow.
 """
 
 from __future__ import annotations
@@ -78,12 +78,14 @@ def test_batched_runs_keep_the_single_problem_baseline(method, problem):
         except torch.linalg.LinAlgError:  # a singular solve that the single runs record as an error
             assert any("error" in BASELINE[bench.key(method, problem, s)] for s in bench.STARTS)
             return
-    failures = []
+    failures, sensitive = [], []
     for s in bench.STARTS:
         run_key = bench.key(method, problem, s)
         row = res.row(s)
         after = bench.score(pb, row.fun.item(), row.converged, row.n_fun_grad + row.n_fun + row.n_system)
         failure = check(run_key, after)
-        if failure and run_key not in bench.PLATFORM_SENSITIVE | BATCH_SENSITIVE:
-            failures.append(failure)
+        if failure:
+            (sensitive if run_key in bench.PLATFORM_SENSITIVE | BATCH_SENSITIVE else failures).append(failure)
     assert not failures, failures
+    if sensitive:  # as in test_mgh_benchmark: a run whose path depends abruptly on rounding is an xfail when it fails
+        pytest.xfail(f"the path depends abruptly on rounding: {sensitive}")

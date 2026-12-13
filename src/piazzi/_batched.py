@@ -24,7 +24,7 @@ from ._dogleg import dogleg_requests
 from ._gauss_newton import gauss_newton_requests
 from ._losses import Loss, check_loss, rho_and_derivatives
 from ._manifolds import Euclidean, Manifold, Scaled, XScale
-from ._progress import with_progress
+from ._progress import start_batched_run, with_progress
 from ._requests import SYSTEM, Requests
 from ._results import Callback, IterationInfo, OptimizeResult
 from ._tensors import quiet_jvp_warnings, split_aux, transfer
@@ -302,6 +302,8 @@ def _with_x_scale(
             "one run; pass a float or a tensor of scales (shared, or one row per problem)"
         )
     base = Euclidean() if manifold is None else manifold
+    if isinstance(x_scale, (list, tuple)):  # a sequence of numbers, or of rows of numbers (one per problem)
+        x_scale = torch.as_tensor(x_scale, dtype=torch.float64)  # float64, as Scaled keeps a float's precision
     per_problem = isinstance(x_scale, torch.Tensor) and x_scale.dim() == 2
     if per_problem:
         assert isinstance(x_scale, torch.Tensor)  # per_problem says so
@@ -390,12 +392,12 @@ def least_squares_system_batched(
         manifold (Manifold, optional): keeps each problem's ``x`` on a manifold; ``plus`` is applied to one point at
             a time. Default: ``None``
         x_scale (float or Tensor, optional): the characteristic size of each variable (each tangent coordinate on a
-            manifold), as in :func:`piazzi.least_squares_system`: a float, a tensor of shape ``(n,)`` shared by all
-            problems, or a tensor of shape ``(B, n)``, one row per problem. Each problem runs in its own scaled
-            coordinates, and the ``g`` and ``H`` of a call are rescaled for the problems in it, as a single run's
-            are. ``system`` stays in the variables ``x``. ``x_scale="jac"`` is not supported in batched runs (its
-            scales are observed along one run), nor is ``x_scale`` with ``method="trf"``, as in single runs.
-            Default: ``None``
+            manifold), as in :func:`piazzi.least_squares_system`: a float, a tensor (or sequence) of shape ``(n,)``
+            shared by all problems, or a tensor (or nested sequence) of shape ``(B, n)``, one row per problem. Each
+            problem runs in its own scaled coordinates, and the ``g`` and ``H`` of a call are rescaled for the problems
+            in it, as a single run's are. ``system`` stays in the variables ``x``. ``x_scale="jac"`` is not supported in
+            batched runs (its scales are observed along one run), nor is ``x_scale`` with ``method="trf"``, as in single
+            runs. Default: ``None``
         bounds (tuple, optional): ``(lb, ub)``, each a float, a tensor of shape ``shape`` shared by all problems, or
             a tensor of shape ``(B, *shape)``, one row per problem. Default: ``None``
         value_fun (Callable, optional): ``value_fun(x, *args) -> loss`` of shape ``(k,)``, the loss alone, for the
@@ -446,6 +448,7 @@ def least_squares_system_batched(
         raise ValueError("max_batch must be a positive integer or None")
     # One printer for the whole batch, so that its header comes once; each problem's rows carry info.problem.
     callback = with_progress(callback, kwargs.pop("verbose", False))
+    start_batched_run(callback)  # a printer reused from an earlier run prints this run's header
     batch, shape, device = x0.shape[0], x0.shape[1:], x0.device
     args = _check_args(args, batch)
     manifolds: list[Manifold | None] = [manifold] * batch

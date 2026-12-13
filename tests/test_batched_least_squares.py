@@ -502,7 +502,9 @@ def test_print_progress_reprints_its_header_for_a_new_batched_run(capsys):
 X_SCALES = {
     "float": lambda B: 0.5,
     "shared": lambda B: torch.tensor([2.0, 0.25], dtype=D),
+    "shared-list": lambda B: [2.0, 0.25],
     "per-problem": lambda B: torch.linspace(0.5, 4.0, 2 * B, dtype=D).reshape(B, 2),
+    "per-problem-list": lambda B: torch.linspace(0.5, 4.0, 2 * B, dtype=D).reshape(B, 2).tolist(),
 }
 
 
@@ -520,7 +522,7 @@ def test_x_scale_gives_each_problem_its_single_problem_path(method, kind):
     singles = []
     for i in range(12):
         rows = tuple(a[i : i + 1] for a in args)
-        scale = x_scale[i] if kind == "per-problem" else x_scale
+        scale = x_scale[i] if kind.startswith("per-problem") else x_scale
         singles.append(
             piazzi.least_squares_system(
                 lambda p, rows=rows: tuple(o[0] for o in exponential_system(p[None], *rows)),
@@ -571,3 +573,18 @@ def test_least_squares_batched_x_scale_matches_least_squares(method):
     # Including dogleg's row 1, which stalls at its minimiser alone too: the loss rounds by more than its noise bound.
     assert res.converged.tolist() == [s.converged for s in singles]
     torch.testing.assert_close(res.x, torch.stack([s.x for s in singles]), rtol=0, atol=1e-8)
+
+
+def test_a_reused_printer_prints_the_header_of_a_larger_batch(capsys):
+    """The second run's first rows come from problems the first run did not have (its problem 0 stops at x0): the
+    printer is told that a run starts, rather than inferring it from a problem it saw before."""
+    x0, args = exponential_batch(3)
+    printer = piazzi.print_progress()
+    piazzi.least_squares_batched(exponential, x0[:1], args=tuple(a[:1] for a in args), callback=printer)
+    start = x0.clone()
+    start[0] = float("nan")  # stops at x0, without an iteration
+    res = piazzi.least_squares_batched(exponential, start, args=args, callback=printer)
+    assert res.n_iter[0] == 0 and not res.converged[0]
+    lines = capsys.readouterr().out.splitlines()
+    headers = [n for n, line in enumerate(lines) if line.split()[0] == "problem"]
+    assert len(headers) == 2 and lines[headers[1] + 1].split()[0] in ("1", "2")
