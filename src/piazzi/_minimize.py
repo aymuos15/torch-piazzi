@@ -56,7 +56,8 @@ def minimize(
 
     ``method="hzcg"`` runs :func:`piazzi.hzcg`, Hager-Zhang nonlinear conjugate
     gradients with a fixed number of state vectors. It defaults to a Hager-Zhang
-    line search and the absolute gradient tolerance ``gtol=1e-5``.
+    line search and, with ``gtol=None``, to a gradient tolerance relative to the
+    initial gradient and the rounding of the point, as :func:`piazzi.hzcg` describes.
 
     ``method`` can also be a :class:`torch.optim.Optimizer` subclass, such as
     :class:`torch.optim.LBFGS` or :class:`torch.optim.Adam`. ``options`` then holds its
