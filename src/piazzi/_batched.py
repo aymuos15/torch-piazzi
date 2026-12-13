@@ -111,9 +111,23 @@ class BatchedOptimizeResult:
 
 # How each field of OptimizeResult (but raw, the backend's own result, which native solvers leave None) is stacked: a
 # tensor along a new first dimension, a count or flag in an int64 or bool tensor, an optional tensor with NaN for a
-# problem without one, and anything else in a list. BatchedOptimizeResult declares the same fields (a test checks it).
-_KINDS = {"torch.Tensor": "tensor", "int": "count", "bool": "flag", "torch.Tensor | None": "optional"}
-_FIELDS = {f.name: _KINDS.get(str(f.type), "list") for f in dataclasses.fields(OptimizeResult) if f.name != "raw"}
+# problem without one, and anything else in a list. BatchedOptimizeResult declares the same fields; a field added to
+# OptimizeResult must be added to both (the check below fails at import otherwise, and a test checks the types).
+_FIELDS = {
+    "x": "tensor",
+    "fun": "tensor",
+    "aux": "list",
+    "n_iter": "count",
+    "n_fun_grad": "count",
+    "n_fun": "count",
+    "n_system": "count",
+    "converged": "flag",
+    "message": "list",
+    "n_linear_iter": "count",
+    "recorded_best_x": "optional",
+    "recorded_best_fun": "optional",
+}
+assert set(_FIELDS) == {f.name for f in dataclasses.fields(OptimizeResult)} - {"raw"}, "update _FIELDS"
 
 
 def _not_called(*_args: Any) -> Any:

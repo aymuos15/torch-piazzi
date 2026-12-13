@@ -602,6 +602,31 @@ def test_batched_results_have_the_fields_of_optimize_result():
         alone_row = res.row(i)
         assert isinstance(alone_row.n_iter, int) and isinstance(alone_row.converged, bool)
         assert isinstance(alone_row.message, str) and alone_row.recorded_best_x is not None
+    # Each field has the type that BatchedOptimizeResult declares: tensors with a row per problem, or lists.
+    for f in dataclasses.fields(piazzi.BatchedOptimizeResult):
+        value = getattr(res, f.name)
+        if f.name in ("aux", "message"):
+            assert isinstance(value, list) and len(value) == 3, f.name
+        else:
+            assert isinstance(value, torch.Tensor) and value.shape[0] == 3, f.name
+    assert res.n_iter.dtype == torch.long and res.converged.dtype == torch.bool
     cost = res.evaluation_cost()
     assert cost.shape == (3,)
     assert [float(c) for c in cost] == [res.row(i).evaluation_cost() for i in range(3)]
+
+
+def test_a_callback_of_the_user_is_not_told_of_new_runs():
+    """Only piazzi's printers hear that a batched run starts: a user's own new_run() is never called."""
+    calls = []
+
+    class Logger:
+        def new_run(self):
+            calls.append("new_run")
+
+        def __call__(self, info):
+            calls.append(info.problem)
+
+    x0, args = exponential_batch(2)
+    piazzi.least_squares_batched(exponential, x0, args=args, callback=Logger())
+    piazzi.least_squares_batched(exponential, x0, args=args, callback=Logger(), verbose=True)
+    assert "new_run" not in calls and calls

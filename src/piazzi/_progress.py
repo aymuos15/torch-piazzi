@@ -105,9 +105,7 @@ class _Chained:
 
     def new_run(self) -> None:
         self.printer.new_run()
-        start = getattr(self.callback, "new_run", None)
-        if callable(start):
-            start()
+        start_batched_run(self.callback)  # the user's callback may be a printer too (print_progress with verbose)
 
     def __call__(self, info: IterationInfo) -> bool | None:
         self.printer(info)
@@ -115,10 +113,12 @@ class _Chained:
 
 
 def start_batched_run(callback: Callback | None) -> None:
-    """Tell a printer (``print_progress``, ``verbose``, or a chain of them) that a batched run starts."""
-    start = getattr(callback, "new_run", None)
-    if callable(start):
-        start()
+    """Tell a printer (``print_progress``, ``verbose``, or a chain of them) that a batched run starts.
+
+    Only piazzi's own printers are told: a user's callback is left alone, whatever methods it has.
+    """
+    if isinstance(callback, (_Printer, _Chained)):
+        callback.new_run()
 
 
 def with_progress(callback: Callback | None, verbose: bool | int) -> Callback | None:
