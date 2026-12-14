@@ -5,8 +5,9 @@ Modelled on Ceres Solver's ``DoglegStrategy`` (``internal/ceres/dogleg_strategy.
 is a strategy (``DoglegStrategy``) of the shared trust-region loop of :mod:`piazzi._trust_region`. The rules of the
 step, of the radius and of the verdicts are functions of numbers or tensors with one entry per problem
 (:func:`ridge_units`, :func:`cauchy_length`, :func:`dogleg_case`, :func:`boundary_stride`, :func:`radius_after_accept`,
-:func:`rejection_verdict`, ...), shared with the vectorised phases of batched runs (:class:`DoglegPhases`), which hand a
-problem that meets a rule they do not implement to its generator, resumed from a :class:`DoglegResume`.
+:func:`radius_after_reject`, :func:`rejection_verdict`, ...), shared with the vectorised phases of batched runs
+(:class:`DoglegPhases`), which hand a problem that meets a rule they do not implement to its generator, resumed from a
+:class:`DoglegResume`.
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ __all__ = [
     "dogleg",
     "dogleg_case",
     "radius_after_accept",
+    "radius_after_reject",
     "rejection_verdict",
     "ridge_after_accept",
     "ridge_after_failure",
@@ -75,6 +77,28 @@ def radius_after_accept(radius: Any, rho: Any, step_norm: Any, max_radius: float
     elif rho > 0.75 and may_expand:
         radius = max(radius, 3.0 * step_norm)
     return min(radius, max_radius)
+
+
+def radius_after_reject(radius: Any, inside: Any, step_norm: Any) -> Any:
+    """Dog-leg's trust radius after a rejected trial: halved, as in Ceres Solver, and again until below the step.
+
+    A rejected step inside the region (``inside``, the Gauss-Newton step of scaled norm ``step_norm``) stays the
+    trial step of every radius at least its norm: halving once would only repeat that point, which counts as a
+    rejection. The radius is halved as many times as it takes to fall below ``step_norm``, at once: the next trial is
+    the one that the repeated halvings would have reached. An infinite radius, which no halving brings below the step,
+    starts from the step's norm instead. Floats or tensors of shape ``(B,)``, as the rules of :mod:`piazzi._stopping`.
+    """
+    if isinstance(radius, torch.Tensor):
+        inside = inside & (step_norm > 0)
+        radius = torch.where(inside & torch.isinf(radius), step_norm, radius) * 0.5
+        while bool((again := inside & (radius >= step_norm)).any()):
+            radius = torch.where(again, radius * 0.5, radius)
+        return radius
+    inside = inside and step_norm > 0
+    radius = (step_norm if inside and math.isinf(radius) else radius) * 0.5
+    while inside and radius >= step_norm:
+        radius *= 0.5
+    return radius
 
 
 def ridge_after_accept(mu: Any) -> Any:
@@ -336,7 +360,10 @@ def dogleg(
     indefinite ``H``). The gain ratio ``rho`` (actual over predicted decrease) drives the
     radius, as in Ceres: a trial is accepted when ``rho > min_gain``, the radius is halved
     after an accepted step with ``rho < 0.25`` and raised to at least three times the step
-    after one with ``rho > 0.75``, and halved after a rejected one.
+    after one with ``rho > 0.75``, and halved after a rejected one. When the rejected trial was the Gauss-Newton step
+    inside the region, which a halved radius would only propose again, the radius is halved as many times as it takes
+    to fall below that step, at once: the next trial is a new point, the one that the repeated halvings would have
+    reached, and the rejections allowed (``max_rejections``) are spent on new points.
 
     Evaluations: the first trial from a linearisation either evaluates the full system (the
     bet that it is accepted, which saves a second evaluation at that point) or only the
@@ -742,7 +769,9 @@ def dogleg(
                 # the curvature and every trial at the radius raised the loss measurably.
                 self.radius = ceres_step(trial.a, f_val, trial.slope, fn) * self.step_norm
             else:
-                self.radius *= 0.5
+                # A rejected Gauss-Newton step inside the region is skipped past, not repeated (radius_after_reject).
+                inside = not trial.clipped and model.took_gn
+                self.radius = radius_after_reject(self.radius, inside, self.step_norm)
             if not stalled and bounded and math.isfinite(fn):
                 assert limits is not None and self.box is not None  # set with each new model when bounded
                 full_step = model.box_distance_step(self.box)
@@ -834,12 +863,13 @@ class DoglegPhases(TrustRegionPhases):
     each new point, the scaling, the Cauchy step and the Gauss-Newton step (batched LU solves, with the ridge raised
     where a solve gives no descent step); for each trial, the path through the Cauchy and Gauss-Newton points cut at
     the radius (:func:`boundary_stride`), with no new solve after a rejection; the radius and ridge updates
-    (:func:`radius_after_accept`, :func:`ridge_after_accept`); value-only trials and ``first_trial``; and the stops
-    after an accepted step (the Gauss-Newton step below ``step_tol`` or ``xtol``, :func:`trial_stalled`) and after a
-    rejected one (:func:`rejection_verdict`). The rules of the step are those of a single run (:func:`ridge_units`,
-    :func:`cauchy_length`, :func:`ridge_after_failure`, :func:`dogleg_case`). A problem whose iteration needs another
-    rule is handed to its generator, resumed at the start of that iteration: a singular solve (which raises there as
-    in a single run), and a step that does not move ``x`` or repeats the last rejected point.
+    (:func:`radius_after_accept`, :func:`radius_after_reject`, :func:`ridge_after_accept`); value-only trials and
+    ``first_trial``; and the stops after an accepted step (the Gauss-Newton step below ``step_tol`` or ``xtol``,
+    :func:`trial_stalled`) and after a rejected one (:func:`rejection_verdict`). The rules of the step are those of a
+    single run (:func:`ridge_units`, :func:`cauchy_length`, :func:`ridge_after_failure`, :func:`dogleg_case`). A
+    problem whose iteration needs another rule is handed to its generator, resumed at the start of that iteration: a
+    singular solve (which raises there as in a single run), and a step that does not move ``x`` or repeats the
+    last rejected point.
 
     ``settings`` are the keyword arguments of :func:`piazzi.dogleg` with their defaults.
     """
@@ -1009,7 +1039,8 @@ class DoglegPhases(TrustRegionPhases):
         for which, message in REJECTION_VERDICTS.items():
             self.driver.finish(rows.where(code == which), True, message, it[code == which])
         stay = code == 0
-        st.radius[rows.where(stay).idx] *= 0.5
+        kept = rows.where(stay)
+        kept.put(st.radius, radius_after_reject(kept.take(st.radius), kept.take(st.took_gn), kept.take(st.step_norm)))
         return stay
 
     def _resume_state(self, i: int, step_known: bool) -> DoglegResume:

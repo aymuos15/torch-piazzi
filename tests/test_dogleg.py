@@ -5,6 +5,7 @@ import math
 import pytest
 import torch
 from problems import fun_rosenbrock
+from test_batched_least_squares import exponential_batch
 
 import piazzi
 from piazzi._dogleg import _box_step
@@ -508,3 +509,121 @@ def test_a_rejected_gauss_newton_trial_ends_the_run_with_marquardt_damping_too()
     )
     assert (res.converged, res.message) == (True, "step below step_tol")
     assert res.n_system + res.n_fun == 2
+
+
+def exponential_float64_minimiser(t, y):
+    """The minimisers of the fits of ``exponential_batch``, in float64, and their loss."""
+    t, y = t[0].double(), y.double()
+
+    def fun(p, y):
+        return p[:, :1] * torch.exp(-p[:, 1:] * t) - y
+
+    res = piazzi.least_squares_batched(fun, torch.ones(len(y), 2, dtype=torch.float64), args=(y,), method="lm")
+    assert bool(res.converged.all())
+    return res.x, lambda x: 0.5 * (fun(x.double(), y) ** 2).sum(-1)
+
+
+@pytest.mark.parametrize("seed", [18, 84, 116, 183])
+def test_a_rejected_gauss_newton_step_inside_the_radius_is_not_tried_again(seed):
+    """In float32 the loss of these fits is rounded far beyond ``8 * eps * |loss|`` (by up to 90 eps |loss|: each
+    residual cancels two terms of order 1 down to 0.01), so near the minimiser it cannot tell the Gauss-Newton step,
+    about 2e-5 and inside the radius, from x: the step was rejected, and every halving of the radius left that step
+    the trial again, a repeat that counted as a rejection. 16 of the 20 rejections allowed went on it, and the run ended
+    "too many rejected steps in a row", unconverged, at the minimiser (9 of the first 512 fits; 31 of 2,048 batched on
+    the CPU and 30 on MPS). The radius now falls below the rejected step at once, to the trial that the halvings would
+    have reached, so the rejections go to new points and the collapsed trust region ends the run."""
+    _, (t, y) = exponential_batch(2048, dtype=torch.float32)
+    x_min, loss64 = exponential_float64_minimiser(t, y[seed : seed + 1])
+    t, ys = t[0], y[seed]
+
+    def jac(p):
+        decay = torch.exp(-p[1] * t)
+        return torch.stack((decay, -p[0] * t * decay), dim=-1)
+
+    rejected = []
+    res = piazzi.least_squares(
+        lambda p: p[0] * torch.exp(-p[1] * t) - ys,
+        torch.ones(2),
+        jac=jac,
+        method="dogleg",
+        callback=lambda info: rejected.append(not info.accepted),
+    )
+    assert res.converged, res.message
+    assert sum(rejected) < 12
+    excess = (loss64(res.x[None]) - loss64(x_min)) / loss64(x_min)
+    assert float(excess) < 1e-5 and float((res.x.double() - x_min[0]).abs().max()) < 1e-4
+
+
+def test_radius_after_reject_skips_the_repeats_of_a_step_inside():
+    """The radius after a rejection is the first halving below a step inside the region (any number of halvings), and
+    a single halving for a step on the boundary; the floats of a single run and the tensors of the phases agree to the
+    last bit."""
+    from piazzi._dogleg import radius_after_reject
+
+    gen = torch.Generator().manual_seed(0)
+    radius = torch.ldexp(torch.rand(4000, generator=gen, dtype=torch.float64) + 0.5, torch.randint(-40, 10, (4000,)))
+    ratio = torch.ldexp(torch.ones(4000, dtype=torch.float64), -torch.randint(0, 45, (4000,)))
+    jitter = torch.tensor([1.0, 1 + 2.0**-52, 1 - 2.0**-53, 0.7, 1.3], dtype=torch.float64)
+    step = radius * ratio * jitter[torch.randint(0, 5, (4000,), generator=gen)]
+    inside = torch.rand(4000, generator=gen) < 0.8
+    out = radius_after_reject(radius, inside, step)
+    for r, i, s, o in zip(radius.tolist(), inside.tolist(), step.tolist(), out.tolist(), strict=True):
+        halved = r * 0.5
+        while i and halved >= s:
+            halved *= 0.5
+        assert o == halved == radius_after_reject(r, i, s)
+    # An infinite radius, which no halving brings below a step inside, starts from the step's norm.
+    infinite = radius_after_reject(torch.tensor([math.inf, math.inf], dtype=torch.float64), torch.tensor([True, False]),
+                                   torch.tensor([1e-3, 1e-3], dtype=torch.float64))  # fmt: skip
+    assert infinite.tolist() == [5e-4, math.inf] == [radius_after_reject(math.inf, i, 1e-3) for i in (True, False)]
+
+
+@pytest.mark.parametrize("vectorised", [None, False, True])
+def test_a_rejected_gauss_newton_step_inside_an_infinite_radius_ends(vectorised):
+    """With an infinite radius every Gauss-Newton step is inside it, and halving it never brings it below the step: the
+    first rejected one hung the run (single, and batched in either mode). ``atan(x)`` from 3 rejects its first one,
+    which overshoots to -9.5. The radius starts from the step's norm."""
+    x0 = torch.tensor([[3.0], [2.5], [-3.0]], dtype=torch.float64)
+    options = {"method": "dogleg", "initial_radius": math.inf, "max_radius": math.inf}
+    if vectorised is None:
+        for start in x0:
+            rejected = []
+            record = lambda info, rejected=rejected: rejected.append(not info.accepted)  # noqa: E731
+            res = piazzi.least_squares(torch.atan, start, callback=record, **options)
+            assert res.converged and abs(res.x.item()) < 1e-6 and rejected[0], res.message
+    else:
+        res = piazzi.least_squares_batched(torch.atan, x0, vectorised=vectorised, **options)
+        assert bool(res.converged.all()) and float(res.x.abs().max()) < 1e-6, res.message
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("vectorised", [False, True])
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "mps", marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="mps is not available")
+        ),
+    ],
+)
+def test_float32_exponential_sweep_converges(device, vectorised):
+    """The rate behind the test above: of these 2,048 fits batched, 31 ended unconverged at the minimiser on the CPU
+    (macOS arm64) and 30 on MPS, in either mode (a few seconds). Every run must converge, at the minimiser."""
+    _, (t, y) = exponential_batch(2048, dtype=torch.float32)
+    x_min, loss64 = exponential_float64_minimiser(t, y)
+    td, yd = t[0].to(device), y.to(device)
+
+    def fun(p, y):
+        return p[:, :1] * torch.exp(-p[:, 1:] * td) - y
+
+    def jac(p, y):
+        decay = torch.exp(-p[:, 1:] * td)
+        return torch.stack((decay, -p[:, :1] * td * decay), dim=-1)
+
+    x0 = torch.ones(len(y), 2, device=device)
+    res = piazzi.least_squares_batched(fun, x0, jac=jac, args=(yd,), method="dogleg", vectorised=vectorised)
+    x = res.x.cpu()
+    excess = (loss64(x) - loss64(x_min)) / loss64(x_min)
+    failed = ~res.converged.cpu() | (excess > 1e-5) | ((x.double() - x_min).abs().amax(-1) > 1e-4)
+    assert not bool(failed.any()), [(i, res.message[i]) for i in failed.nonzero()[:, 0].tolist()]
