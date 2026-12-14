@@ -4,22 +4,32 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from typing import Any, Literal
 
 import torch
 
 from ._arguments import check_choice, check_tolerances
 from ._evaluation import ScalarEvaluator
-from ._line_search import curvature_steps
+from ._line_search import HZ_RESOLVED, curvature_steps, hager_zhang_lengths
 from ._manifolds import Manifold, XScale, scaled_manifold
 from ._progress import with_progress
-from ._requests import Requests, relay, solver
+from ._requests import FUN_GRAD, Requests, relay, solver
 from ._results import Callback, OptimizeResult, RunReport
-from ._stopping import function_change_small, gradient_small, relative_step_small, start_verdict, within
-from ._tensors import check_x0, host_scalars, retract
+from ._scalar_phases import ScalarPhases
+from ._stopping import (
+    function_change_small,
+    gradient_small,
+    maximum,
+    minimum,
+    over,
+    relative_step_small,
+    start_verdict,
+    within,
+)
+from ._tensors import check_x0, dot, host_scalars, lane, per_row, retract
 
-__all__ = ["hzcg"]
+__all__ = ["ConjugateGradientPhases", "hzcg"]
 
 # Hager-Zhang's psi_2: try twice the previous accepted length before the next search.
 STEP_GROWTH = 2.0
@@ -30,40 +40,68 @@ GRADIENT_ROUNDOFF_EPS = 4.0
 CYCLE_MEMORY = 8
 
 
-def _direction(g: torch.Tensor, g_new: torch.Tensor, d: torch.Tensor, eta: float) -> tuple[torch.Tensor, bool]:
-    """The safeguarded Hager-Zhang direction, or steepest descent after a degenerate update.
+# The verdicts of the gradient test, by code (0: none).
+STATIONARY = {1: "gradient is zero", 2: "gradient below gtol", 3: "gradient below rounding tolerance"}
 
-    Hager and Zhang (2006), Algorithm 851, equations (1.3)-(1.5): the original
-    coefficient with the factor 2, rather than the later limited-memory generalisation.
+
+def initial_length(lr: float, g_sum: Any, tiny: float) -> Any:
+    """The first step length at the start or a restart: ``lr * min(1, 1 / norm(g, 1))`` (numbers or tensors)."""
+    return lr * minimum(1.0, over(1.0, maximum(g_sum, tiny)))
+
+
+def stationary_verdict(g_max: Any, tolerance: Any, by_gtol: bool, near: Any) -> Any:
+    """The code in :data:`STATIONARY` of the gradient test (numbers or tensors, one entry per problem).
+
+    A zero gradient always stops. A gradient max-norm ``g_max`` at most ``tolerance`` (never for a tolerance of zero)
+    stops on ``gtol`` when the user gave it (``by_gtol``), else only when the latest uncapped accepted move was within
+    the resolution of ``x`` (``near``).
     """
-    y = g_new - g
-    dy, d_norm, y_norm, g_norm, yg, yy, dg = host_scalars(
-        torch.dot(d, y),
-        torch.linalg.vector_norm(d),
-        torch.linalg.vector_norm(y),
-        torch.linalg.vector_norm(g),
-        torch.dot(y, g_new),
-        torch.dot(y, y),
-        torch.dot(d, g_new),
-    )
-    eps = torch.finfo(g.dtype).eps
-    if not math.isfinite(dy) or dy <= eps * d_norm * y_norm:
-        return -g_new, False
-    lower_den = d_norm * min(eta, g_norm)
-    if not lower_den > 0:
-        return -g_new, False
+    if isinstance(g_max, torch.Tensor):
+        small = (tolerance > 0) & (g_max <= tolerance)
+        code = torch.where(small, 2 if by_gtol else torch.where(near, 3, 0), 0)
+        return torch.where(g_max == 0, 1, code)
+    if g_max == 0:
+        return 1
+    if gradient_small(tolerance, g_max):
+        return 2 if by_gtol else (3 if near else 0)
+    return 0
+
+
+def hz_beta(dy: Any, d_norm: Any, y_norm: Any, g_norm: Any, yg: Any, yy: Any, dg: Any, eta: float, eps: float) -> Any:
+    """The coefficient ``beta`` of the safeguarded update, NaN where it degenerates (float64 tensors, one per problem).
+
+    Hager and Zhang (2006), Algorithm 851, equations (1.3)-(1.5): the original coefficient with the factor 2, rather
+    than the later limited-memory generalisation, bounded below by ``-1 / (norm(d) * min(eta, norm(g)))``. It
+    degenerates, and the direction restarts from steepest descent, when the curvature ``d^T y`` is not finite or not
+    positive relative to ``norm(d) norm(y)``, when the lower bound is undefined, or when ``beta`` is not finite.
+    """
+    degenerate = ~torch.isfinite(dy) | (dy <= eps * d_norm * y_norm)
+    lower_den = d_norm * minimum(eta, g_norm)
+    degenerate |= ~(lower_den > 0)
     beta = (yg - 2 * (yy / dy) * dg) / dy
-    beta = max(beta, -1.0 / lower_den)
-    if not math.isfinite(beta):
+    beta = maximum(beta, over(-1.0, lower_den))
+    return torch.where(degenerate | ~torch.isfinite(beta), math.nan, beta)
+
+
+def descends(slope: Any, scale: Any, eps: float) -> Any:
+    """Whether a direction of slope ``g^T d`` is a finite descent direction, relative to ``scale = norm(g) norm(d)``."""
+    return torch.isfinite(slope) & ~(slope >= -eps * scale)
+
+
+def _direction(g: torch.Tensor, g_new: torch.Tensor, d: torch.Tensor, eta: float) -> tuple[torch.Tensor, bool]:
+    """The safeguarded Hager-Zhang direction (:func:`hz_beta`), or steepest descent after a degenerate update."""
+    y = g_new - g
+    norm = torch.linalg.vector_norm
+    eps = torch.finfo(g.dtype).eps
+    terms = (dot(d, y), norm(d), norm(y), norm(g), dot(y, g_new), dot(y, y), dot(d, g_new))
+    beta = hz_beta(*lane(torch.stack(terms)), eta=eta, eps=eps)
+    if not bool(torch.isfinite(beta)):
         return -g_new, False
-    candidate = -g_new + beta * d
-    slope, g_new_norm, candidate_norm = host_scalars(
-        torch.dot(g_new, candidate), torch.linalg.vector_norm(g_new), torch.linalg.vector_norm(candidate)
-    )
-    scale = g_new_norm * candidate_norm
-    if not math.isfinite(slope) or slope >= -eps * scale:
+    candidate = -g_new + beta.to(d.dtype) * d
+    slope, g_new_norm, candidate_norm = lane(torch.stack((dot(g_new, candidate), norm(g_new), norm(candidate))))
+    if not bool(descends(slope, g_new_norm * candidate_norm, eps)):
         return -g_new, False
-    return candidate, beta != 0
+    return candidate, bool(beta != 0)
 
 
 @solver
@@ -244,17 +282,16 @@ def hzcg(
         return run.notify(it, x, f, f_start, aux, accepted)
 
     def stationary(g_max, tolerance, previous=None):
-        if g_max == 0:
-            return "gradient is zero"
-        if gradient_small(tolerance, g_max):
-            if gtol is not None:
-                return "gradient below gtol"
-            if previous is not None and within(manifold, previous, x, resolution):
-                return "gradient below rounding tolerance"
-        return None
+        near = (
+            gtol is None
+            and previous is not None
+            and gradient_small(tolerance, g_max)
+            and within(manifold, previous, x, resolution)
+        )
+        return STATIONARY.get(stationary_verdict(g_max, tolerance, gtol is not None, near))
 
-    def initial_length():
-        return lr * min(1.0, 1.0 / max(g.abs().sum().item(), torch.finfo(g.dtype).tiny))
+    def first_length():
+        return initial_length(lr, g.abs().sum().item(), torch.finfo(g.dtype).tiny)
 
     f, aux, g = yield from evaluate(x)
     f_val = f.item()
@@ -272,10 +309,10 @@ def hzcg(
     last_uncapped_start = None
     # The latest earlier iterates, (x, f, aux, g), to detect a cycle.
     recent: deque[tuple[torch.Tensor, torch.Tensor, Any, torch.Tensor]] = deque(maxlen=CYCLE_MEMORY)
-    d, conjugate, length = -g, False, initial_length()
+    d, conjugate, length = -g, False, first_length()
     for it in range(max_iter):
         f_start, x_start = f, x
-        slope, d_max = host_scalars(torch.dot(g, d), d.abs().max())
+        slope, d_max = host_scalars(dot(g, d), d.abs().max())
         if not math.isfinite(slope) or slope >= 0:
             stop = notify(it, f_start, False)
             return result(it + 1, False, "stopped by callback" if stop else "no finite descent direction")
@@ -302,7 +339,7 @@ def hzcg(
                     if message is not None:
                         return result(it + 1, True, message)
                 return result(it + 1, False, "line search failed")
-            d, conjugate, length = -g, False, initial_length()
+            d, conjugate, length = -g, False, first_length()
             continue
         old_g, old_d, old_aux = g, d, aux
         x, f, aux, g, new_key, f_new_val, g_max = next_point
@@ -340,5 +377,372 @@ def hzcg(
         if stop:
             return result(it + 1, False, "stopped by callback")
         d, conjugate = _direction(old_g, g, old_d, eta)
-        length = STEP_GROWTH * length if conjugate else initial_length()
+        length = STEP_GROWTH * length if conjugate else first_length()
     return result(max_iter, False, "max_iter reached")
+
+
+# The stages of a problem in the vectorised phases: its first evaluation, the start of an iteration, waiting for the
+# evaluation of a trial of its line search, and between the two (its search's rules being answered).
+_START, _ITERATE, _EVALUATE, _SEARCH = range(4)
+
+
+class ConjugateGradientPhases(ScalarPhases):
+    """The loop of :func:`hzcg` with the Hager-Zhang search as vectorised phases (a batched run's fast path).
+
+    The problems at the same stage advance together on tensors with one row per problem (a
+    :class:`piazzi._batch_driver.PhaseProgram`): the start of each iteration (its slope, step cap and first length), the
+    trial points of the line searches, their evaluations (one call for every problem that waits for one), their slopes,
+    the reuse of points already evaluated, the stopping rules, the cycle test and the direction update, with the rules
+    of a single run written once (:func:`initial_length`, :func:`stationary_verdict`, :func:`hz_beta`,
+    :func:`descends`). Each problem's line search runs the rules of a single run's,
+    :func:`piazzi._line_search.hager_zhang_lengths`, a generator on numbers whose questions (the loss and slope at a
+    step, whether two steps' points are told apart) the phases answer for all problems at once. Every rule of these
+    runs is implemented, so no problem is handed to its generator. The state is on the CPU, points and gradients in
+    the dtype of ``x0``, decisions in float64.
+    """
+
+    @staticmethod
+    def refuses(settings: dict[str, Any]) -> str | None:
+        """Why the phases do not cover a run with these ``settings``, or None if they do."""
+        if settings["line_search"] != "hager_zhang":
+            return f"line_search={settings['line_search']!r}: they cover 'hager_zhang'"
+        return None
+
+    def __init__(self, driver, x: torch.Tensor, *, manifold, settings: dict[str, Any]):
+        super().__init__(driver, x, manifold=manifold)
+        self.max_iter, self.lr, self.eta = settings["max_iter"], settings["lr"], settings["eta"]
+        self.c1, self.c2, self.hz_epsilon = settings["c1"], settings["c2"], settings["hz_epsilon"]
+        self.max_ls, self.max_step = settings["max_backtracks"], settings["max_step"]
+        self.ftol, self.gtol, self.xtol = settings["ftol"], settings["gtol"], settings["xtol"]
+        batch, dtype = x.shape[0], x.dtype
+        self.tiny, self.resolution = torch.finfo(dtype).tiny, self.eps**0.5
+        f64, long, flag = torch.float64, torch.long, torch.bool
+        self.stage = torch.full((batch,), _START, dtype=long)
+        # The gradient's max-norm, and the gradient tolerance of each problem (relative to its first gradient).
+        self.g_max, self.roundoff, self.tolerance = (torch.zeros(batch, dtype=f64) for _ in range(3))
+        # The direction, whether it is a conjugate one, the next first step length, and the iteration.
+        self.d = torch.zeros(batch, self.n, dtype=dtype)
+        self.conjugate = torch.zeros(batch, dtype=flag)
+        self.length = torch.zeros(batch, dtype=f64)
+        self.it = torch.zeros(batch, dtype=long)
+        # The start of the latest uncapped accepted move (the gradient test's evidence of a minimiser).
+        self.last, self.has_last = x.clone(), torch.zeros(batch, dtype=flag)
+        # The current line search: its slope, step cap and whether its first trial was uncapped, the trial waiting for
+        # its evaluation, and the slot in the cache of each point it has evaluated (its point ``k`` at column ``k``).
+        self.slope, self.cap = torch.zeros(batch, dtype=f64), torch.zeros(batch, dtype=f64)
+        self.uncapped = torch.zeros(batch, dtype=flag)
+        self.x_trial = x.clone()
+        self.points = torch.zeros(batch, self.max_ls + 2, dtype=long)
+        self.n_points = torch.zeros(batch, dtype=long)
+        self.rules: dict[int, Generator[tuple, Any, tuple[int, float, bool]]] = {}
+        # The points evaluated since the last accepted one (that one first), whose evaluations a search reuses: at most
+        # two searches' (a failed one and its retry). The slots are shared by the batch: grown when a problem needs
+        # another, and shrunk again once the problems still running need fewer (_compact).
+        self.cache_x = torch.zeros(batch, 4, x.shape[1], dtype=dtype)
+        self.cache_f = torch.zeros(batch, 4, dtype=f64)
+        self.cache_g = torch.zeros(batch, 4, self.n, dtype=dtype)
+        self.n_cache = torch.zeros(batch, dtype=long)
+        # The latest earlier iterates and their losses (oldest first, right-aligned), to detect a cycle.
+        self.recent_x = torch.zeros(batch, CYCLE_MEMORY, x.shape[1], dtype=dtype)
+        self.recent_f = torch.zeros(batch, CYCLE_MEMORY, dtype=f64)
+        self.n_recent = torch.zeros(batch, dtype=long)
+
+    # The program, as the driver runs it.
+
+    def requests(self, live):
+        while True:  # an iteration may end without an evaluation (and the next one start)
+            starting = live.where(self.stage[live.idx] == _ITERATE)
+            if not len(starting):
+                break
+            self._iterate(starting)
+            live = live.where(~self.driver.done[live.idx])
+        waiting = live.where(self.stage[live.idx] == _EVALUATE)
+        return [(FUN_GRAD, waiting, waiting.take(self.x_trial))] if len(waiting) else []
+
+    def receive(self, rows, reply) -> None:
+        if bool((self.stage[rows.idx] == _START).all()):
+            self._begin(rows, reply)
+        else:
+            self._evaluated(rows, reply)
+
+    def receive_gradients(self, rows, g: torch.Tensor) -> None:  # pragma: no cover - every evaluation has its gradient
+        raise AssertionError("the phases of hzcg ask for no deferred gradient")
+
+    # The phases.
+
+    def _begin(self, rows, reply) -> None:
+        """The value and gradient at ``x0``: the stops there, then the first direction (steepest descent)."""
+        self.loss_dtype = reply.loss.dtype
+        rows, f, g = self._first_evaluation(rows, reply)
+        if not len(rows):
+            return
+        self._cache(rows, rows.take(self.x), f, g, reset=True)
+        bad = ~torch.isfinite(g).all(-1)
+        self.driver.finish(rows.where(bad), False, "gradient is not finite at x0", 0)
+        rows, g = rows.keep(~bad, g)
+        g_max = lane(g.abs().amax(-1))
+        roundoff = self.eps * g_max
+        tolerance = GRADIENT_PROGRESS_EPS * roundoff if self.gtol is None else torch.full_like(g_max, self.gtol)
+        rows.put(self.g_max, g_max)
+        rows.put(self.roundoff, roundoff)
+        rows.put(self.tolerance, tolerance)
+        code = stationary_verdict(g_max, tolerance, self.gtol is not None, torch.zeros_like(g_max, dtype=torch.bool))
+        self.driver.finish_by_code(rows, code, STATIONARY, 0)
+        rows, g = rows.keep(code == 0, g)
+        rows.put(self.d, -g)
+        rows.put(self.length, initial_length(self.lr, lane(g.abs().sum(-1)), self.tiny))
+        rows.put(self.stage, _ITERATE)
+
+    def _iterate(self, rows) -> None:
+        """Start an iteration: its stops, the slope and step cap of its direction, then its line search."""
+        over_budget = rows.take(self.it) >= self.max_iter
+        self.driver.finish(rows.where(over_budget), False, "max_iter reached", self.max_iter)
+        rows = rows.where(~over_budget)
+        if not len(rows):
+            return
+        g, d = rows.take(self.g), rows.take(self.d)
+        slope, d_max = lane(dot(g, d)), lane(d.abs().amax(-1))
+        bad = ~torch.isfinite(slope) | (slope >= 0)
+        self.driver.finish(rows.where(bad), False, "no finite descent direction", rows.where(bad).take(self.it) + 1)
+        rows, slope, d_max = rows.keep(~bad, slope, d_max)
+        cap = over(self.max_step, d_max)
+        length = minimum(rows.take(self.length), cap)
+        rows.put(self.slope, slope)
+        rows.put(self.cap, cap)
+        rows.put(self.length, length)
+        rows.put(self.uncapped, (length > 0) & (length < cap))
+        # Scaling lr or max_step can underflow: neither search accepts a zero initial length.
+        self._no_point(rows.where(~(length > 0)))
+        searching = rows.where(length > 0)
+        if not len(searching):
+            return
+        searching.put(self.n_points, 1)  # the search's point 0 is x
+        searching.put(self.stage, _SEARCH)
+        f, slope, length, cap = (searching.take(t).tolist() for t in (self.f, self.slope, self.length, self.cap))
+        dtype_eps = self.eps
+        for k, i in enumerate(searching.tolist()):
+            self.rules[i] = hager_zhang_lengths(
+                f[k], slope[k], length[k], cap[k], self.c1, self.c2, self.hz_epsilon, self.max_ls, dtype_eps
+            )
+        self._drive(dict.fromkeys(searching.tolist()))
+
+    def _evaluated(self, rows, reply) -> None:
+        """The value and gradient at the trials of some searches: kept for reuse, then sent to the searches' rules."""
+        f, g = lane(reply.loss), reply.g
+        x_t = rows.take(self.x_trial)
+        self._record(rows, x_t, f)
+        self.n_fun_grad[rows.idx] += 1
+        slot = self._cache(rows, x_t, f, g)
+        self._add_point(rows, slot)
+        slope = lane(dot(g, rows.take(self.d)))
+        rows.put(self.stage, _SEARCH)
+        self._drive(dict(zip(rows.tolist(), zip(f.tolist(), slope.tolist(), strict=True), strict=True)))
+
+    def _drive(self, answers: dict[int, Any]) -> None:
+        """Send each search's rules their answer, and answer what they ask next, all problems at once.
+
+        A search goes on until it waits for the evaluation of a trial not evaluated yet, or ends (and its iteration
+        with it).
+        """
+        ended: dict[int, tuple[int, float, bool]] = {}
+        while answers:
+            resolved: list[tuple[int, float, float]] = []
+            trials: list[tuple[int, float]] = []
+            for i, answer in answers.items():
+                try:
+                    question = self.rules[i].send(answer)
+                except StopIteration as stop:
+                    ended[i] = stop.value
+                    del self.rules[i]
+                    continue
+                if question[0] == HZ_RESOLVED:
+                    resolved.append((i, question[1], question[2]))
+                else:
+                    trials.append((i, question[1]))
+            answers = {}
+            if resolved:
+                rows = self.driver.rows(torch.tensor([i for i, _, _ in resolved]))
+                a = torch.tensor([a for _, a, _ in resolved], dtype=torch.float64)
+                b = torch.tensor([b for _, _, b in resolved], dtype=torch.float64)
+                x, d = rows.take(self.x), rows.take(self.d)
+                same = within(self.manifold, self._retract(x, a, d), self._retract(x, b, d), self.eps, batch=True)
+                answers.update(zip(rows.tolist(), same.tolist(), strict=True))
+            if trials:
+                rows = self.driver.rows(torch.tensor([i for i, _ in trials]))
+                t = torch.tensor([t for _, t in trials], dtype=torch.float64)
+                d = rows.take(self.d)
+                x_t = self._retract(rows.take(self.x), t, d)
+                slot = self._look_up(rows, x_t)
+                hit = slot >= 0
+                if bool(hit.any()):  # evaluated already in this search or the one it retries: reused
+                    again = rows.where(hit)
+                    self._add_point(again, slot[hit])
+                    f = self.cache_f[again.idx, slot[hit]]
+                    slope = lane(dot(self.cache_g[again.idx, slot[hit]], d[hit]))
+                    answers.update(zip(again.tolist(), zip(f.tolist(), slope.tolist(), strict=True), strict=True))
+                waiting = rows.where(~hit)
+                waiting.put(self.x_trial, x_t[~hit])
+                waiting.put(self.stage, _EVALUATE)
+        if ended:
+            self._ended(ended)
+
+    def _ended(self, ended: dict[int, tuple[int, float, bool]]) -> None:
+        """Searches that have ended: their accepted points, or the iteration's failure."""
+        rows = self.driver.rows(torch.tensor(list(ended)))
+        index = torch.tensor([i for i, _, _ in ended.values()])
+        t = torch.tensor([t for _, t, _ in ended.values()], dtype=torch.float64)
+        ok = torch.tensor([ok for _, _, ok in ended.values()])
+        slot = self.points[rows.idx, index]
+        x_new, f_new, g_new = (c[rows.idx, slot] for c in (self.cache_x, self.cache_f, self.cache_g))
+        g_new_max = lane(g_new.abs().amax(-1))
+        moved = ~(x_new == rows.take(self.x)).all(-1)
+        good = ok & (index > 0) & moved & torch.isfinite(f_new) & torch.isfinite(g_new_max)
+        self._no_point(rows.where(~good))
+        self._accept(rows.where(good), x_new[good], f_new[good], g_new[good], g_new_max[good], t[good])
+
+    def _no_point(self, rows) -> None:
+        """An iteration without a new point: a retry with steepest descent, or the end of the run."""
+        if not len(rows):
+            return
+        conjugate = rows.take(self.conjugate)
+        steepest = rows.where(~conjugate)
+        iterations = steepest.take(self.it) + 1
+        code = torch.zeros(len(steepest), dtype=torch.long)
+        if self.gtol is None:  # a failed uncapped search may still be at a minimiser
+            g_max = steepest.take(self.g_max)
+            tolerance = GRADIENT_ROUNDOFF_EPS * steepest.take(self.roundoff)
+            near = steepest.take(self.has_last) & within(
+                self.manifold, steepest.take(self.last), steepest.take(self.x), self.resolution, batch=True
+            )
+            code = torch.where(steepest.take(self.uncapped), stationary_verdict(g_max, tolerance, False, near), 0)
+        self.driver.finish_by_code(steepest, code, STATIONARY, iterations)
+        self.driver.finish(steepest.where(code == 0), False, "line search failed", iterations[code == 0])
+        retry = rows.where(conjugate)
+        g = retry.take(self.g)
+        retry.put(self.d, -g)
+        retry.put(self.conjugate, False)
+        retry.put(self.length, initial_length(self.lr, lane(g.abs().sum(-1)), self.tiny))
+        self.it[retry.idx] += 1
+        retry.put(self.stage, _ITERATE)
+
+    def _accept(self, rows, x_new, f_new, g_new, g_new_max, t) -> None:
+        """An accepted point: the move, the stopping rules, the cycle test and the next direction."""
+        if not len(rows):
+            return
+        x_start, f_start, g_old, d_old = rows.take(self.x), rows.take(self.f), rows.take(self.g), rows.take(self.d)
+        for name, value in (("x", x_new), ("f", f_new), ("g", g_new), ("g_max", g_new_max)):
+            rows.put(getattr(self, name), value)
+        uncapped = t < rows.take(self.cap)
+        rows.put(self.last, x_start)
+        rows.put(self.has_last, uncapped)
+        self._cache(rows, x_new, f_new, g_new, reset=True)
+        self._compact()
+        iterations = rows.take(self.it) + 1
+        near = uncapped & within(self.manifold, x_start, x_new, self.resolution, batch=True)
+        code = stationary_verdict(g_new_max, rows.take(self.tolerance), self.gtol is not None, near)
+        self.driver.finish_by_code(rows, code, STATIONARY, iterations)
+        rows, x_start, f_start, g_old, d_old, x_new, f_new, g_new, t, uncapped, iterations = rows.keep(
+            code == 0, x_start, f_start, g_old, d_old, x_new, f_new, g_new, t, uncapped, iterations
+        )
+        if not len(rows):
+            return
+        cycle = self._cycle(rows, x_start, f_start, x_new)
+        stop = cycle.clone()
+        small_change = ~stop & uncapped & function_change_small(self.ftol, f_start, f_new)
+        self.driver.finish(rows.where(small_change), False, "function change below ftol", iterations[small_change])
+        stop |= small_change
+        small_step = ~stop & relative_step_small(self.xtol, x_start, x_new, batch=True)
+        self.driver.finish(rows.where(small_step), True, "step below xtol", iterations[small_step])
+        stop |= small_step
+        going = ~stop
+        rows, g_old, g_new, d_old, t = rows.keep(going, g_old, g_new, d_old, t)
+        if not len(rows):
+            return
+        d, conjugate = self._direction(g_old, g_new, d_old)
+        rows.put(self.d, d)
+        rows.put(self.conjugate, conjugate)
+        steepest_length = initial_length(self.lr, lane(g_new.abs().sum(-1)), self.tiny)
+        rows.put(self.length, torch.where(conjugate, STEP_GROWTH * t, steepest_length))
+        self.it[rows.idx] += 1
+        rows.put(self.stage, _ITERATE)
+
+    # Helpers.
+
+    def _cycle(self, rows, x_start, f_start, x_new) -> torch.Tensor:
+        """Note each row's earlier iterate, and end the runs whose step repeats an earlier step between two iterates.
+
+        Those end at the lowest point of the cycle (all evaluated), without converging. Returns the mask of them.
+        """
+        idx = rows.idx
+        self.recent_x[idx] = torch.cat([self.recent_x[idx, 1:], x_start[:, None]], 1)
+        self.recent_f[idx] = torch.cat([self.recent_f[idx, 1:], f_start[:, None]], 1)
+        self.n_recent[idx] = torch.clamp(self.n_recent[idx] + 1, max=CYCLE_MEMORY)
+        points, count = self.recent_x[idx], self.n_recent[idx]
+        slot = torch.arange(CYCLE_MEMORY - 1)
+        # Slot j holds the earlier iterate i = j - (CYCLE_MEMORY - count) of a single run's list, for i <= count - 3.
+        valid = (slot >= CYCLE_MEMORY - count[:, None]) & (slot <= CYCLE_MEMORY - 3)
+        match = (points[:, 1:] == x_new[:, None]).all(-1) & (points[:, :-1] == x_start[:, None]).all(-1) & valid
+        cycle = match.any(-1)
+        if bool(cycle.any()):
+            first = match[cycle].to(torch.long).argmax(-1)
+            losses = self.recent_f[idx[cycle]]
+            later = torch.arange(CYCLE_MEMORY) >= first[:, None]
+            lowest = torch.where(later, losses, math.inf).argmin(-1)  # the earliest on ties, as min()
+            ends = rows.where(cycle)
+            ends.put(self.x, self.recent_x[ends.idx, lowest])
+            ends.put(self.f, losses[torch.arange(len(lowest)), lowest])
+            self.driver.finish(ends, False, "iterates cycle", ends.take(self.it) + 1)
+        return cycle
+
+    def _direction(self, g: torch.Tensor, g_new: torch.Tensor, d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Each row's next direction (:func:`hz_beta`, or steepest descent) and whether it is a conjugate one."""
+        y = g_new - g
+        norm = torch.linalg.vector_norm
+        terms = (dot(d, y), norm(d, dim=-1), norm(y, dim=-1), norm(g, dim=-1), dot(y, g_new), dot(y, y), dot(d, g_new))
+        beta = hz_beta(*lane(torch.stack(terms, -1)).unbind(-1), eta=self.eta, eps=self.eps)
+        candidate = -g_new + per_row(beta, d) * d
+        slope, g_new_norm, candidate_norm = lane(
+            torch.stack((dot(g_new, candidate), norm(g_new, dim=-1), norm(candidate, dim=-1)), -1)
+        ).unbind(-1)
+        conjugate = torch.isfinite(beta) & descends(slope, g_new_norm * candidate_norm, self.eps)
+        return torch.where(conjugate[:, None], candidate, -g_new), conjugate & (beta != 0)
+
+    def _cache(self, rows, x, f, g, *, reset: bool = False) -> torch.Tensor:
+        """Keep the evaluations at ``x`` (one point per row), after the others or in place of them; their slots."""
+        slot = torch.zeros(len(rows), dtype=torch.long) if reset else rows.take(self.n_cache)
+        if len(rows) and int(slot.max()) >= self.cache_x.shape[1]:
+            grow = self.cache_x.shape[1]
+            self.cache_x = torch.cat([self.cache_x, torch.zeros_like(self.cache_x[:, :grow])], 1)
+            self.cache_f = torch.cat([self.cache_f, torch.zeros_like(self.cache_f[:, :grow])], 1)
+            self.cache_g = torch.cat([self.cache_g, torch.zeros_like(self.cache_g[:, :grow])], 1)
+        self.cache_x[rows.idx, slot] = x
+        self.cache_f[rows.idx, slot] = f
+        self.cache_g[rows.idx, slot] = g
+        rows.put(self.n_cache, slot + 1)
+        return slot
+
+    def _compact(self) -> None:
+        """Shrink the cache to what the problems still running hold, when that is under half of its slots.
+
+        A long search of one problem grows the slots of the whole batch; they go once its point is accepted (or its run
+        ends), so that the batch does not keep the largest cache any problem ever needed.
+        """
+        running = ~self.driver.done
+        need = max(4, int(self.n_cache[running].max()) if bool(running.any()) else 0)
+        if 2 * need <= self.cache_x.shape[1]:
+            self.cache_x = self.cache_x[:, :need].clone()
+            self.cache_f = self.cache_f[:, :need].clone()
+            self.cache_g = self.cache_g[:, :need].clone()
+
+    def _look_up(self, rows, x: torch.Tensor) -> torch.Tensor:
+        """The slot of each row's point ``x`` in its cache (the first that holds it), or -1."""
+        kept = self.cache_x[rows.idx]
+        valid = torch.arange(kept.shape[1]) < rows.take(self.n_cache)[:, None]
+        equal = (kept == x[:, None]).all(-1) & valid
+        return torch.where(equal.any(-1), equal.to(torch.long).argmax(-1), -1)
+
+    def _add_point(self, rows, slot: torch.Tensor) -> None:
+        """Add the evaluated points in ``slot`` of the cache to each row's search."""
+        count = rows.take(self.n_points)
+        self.points[rows.idx, count] = slot
+        rows.put(self.n_points, count + 1)

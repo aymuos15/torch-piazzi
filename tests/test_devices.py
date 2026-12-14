@@ -678,6 +678,45 @@ def test_minimize_batched_with_a_non_finite_start(device, dtype, state):
 
 
 @device_dtype
+@pytest.mark.parametrize("method", ["lbfgs", "bfgs", "hzcg"])
+def test_minimize_batched_in_vectorised_phases(device, dtype, method):
+    """The vectorised phases of lbfgs, bfgs and hzcg: the calls run on the device of x0, the state on the CPU, and the
+    results come back to the device of x0, with a shared float64 scale and a problem that starts at NaN."""
+    target = tensor([[1.0, -2.0, 0.5], [0.3, 0.2, -0.1], [2.0, 1.0, -1.0]] * 6, device, dtype)
+    seen = []
+
+    def fun(x, target):
+        seen.append(x.device.type)
+        return ((x - target) ** 2).sum(-1) + 0.1 * (x**4).sum(-1)
+
+    x0 = torch.zeros(19, 3, dtype=dtype, device=device)
+    x0[18, 0] = float("nan")
+    target = torch.cat([target, target[:1]])
+    scale = torch.tensor([1.0, 2.0, 0.5], dtype=torch.float64)
+    res = piazzi.minimize_batched(
+        fun, x0, method, args=(target,), x_scale=scale, vectorised=True, options={"max_iter": 500}
+    )
+    if method == "hzcg":  # at the rounding floor its searches may go round a cycle, and it ends at the lowest point
+        assert set(res.message[:18]) <= {"gradient below rounding tolerance", "iterates cycle"}, res.message
+    else:
+        assert res.converged[:18].all(), res.message
+    assert not res.converged[18] and res.recorded_best_x[18].isnan().all()
+    assert set(seen) == {device}
+    assert res.x.device.type == device and res.x.dtype == dtype and res.fun.device.type == device
+    targets = target[:3].cpu().double()
+    expected = [
+        piazzi.minimize(
+            lambda x, t=targets[i]: ((x - t) ** 2).sum() + 0.1 * (x**4).sum(),
+            torch.zeros(3, dtype=torch.float64),
+            method,
+            options={"max_iter": 500},
+        ).x
+        for i in range(3)
+    ]
+    torch.testing.assert_close(res.x[:18].cpu().double(), torch.stack(expected * 6), atol=100 * atol(dtype), rtol=0)
+
+
+@device_dtype
 @placement
 @pytest.mark.parametrize("damping", ["identity", "marquardt"])
 @pytest.mark.parametrize("method", ["lm", "dogleg"])

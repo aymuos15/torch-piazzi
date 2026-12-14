@@ -4,22 +4,25 @@ A batched run (:mod:`piazzi._batched`, :mod:`piazzi._batched_minimize`) drives o
 (:mod:`piazzi._requests`), whose Python rules cost a fixed amount per problem and iteration, whatever the evaluation
 costs. A *phase program* instead advances the problems that are at the same stage of a solver together, in tensor
 operations with one entry per problem, with the rules of a single run (the trust-region loop's
-:class:`piazzi._trust_region_phases.TrustRegionPhases`, for Levenberg-Marquardt and dog-leg). What a program does not
-implement it hands to the problem's generator, resumed where the problem was: the generator answers for that problem
-from there to its end.
+:class:`piazzi._trust_region_phases.TrustRegionPhases`, for Levenberg-Marquardt and dog-leg, and
+:class:`piazzi._lbfgs.QuasiNewtonPhases`, for L-BFGS and BFGS, and :class:`piazzi._hzcg.ConjugateGradientPhases`, for
+HZCG). What a program does not implement it hands to the problem's generator, resumed where the problem was: the
+generator answers for that problem from there to its end.
 
 :class:`BatchDriver` runs both. Each round, it groups the pending requests of the generators and those of the program by
 kind, and answers each group with one call of the batched function (split into calls of at most ``max_batch``
 problems); a call of trials has a second phase, in which the generators that ask for their trial's gradient get it from
-one backward through the call's graph (deferred gradients). It answers a handed-off generator from the evaluations
-its program made for it before the hand-off (so that nothing is evaluated twice), records how each problem ended, and
-gathers the results. A run without phases is a driver without a program, every problem in its generator from the start.
-:class:`Rows` (a subset of the problems) and :class:`Reply` (a call's output for them) keep the indexing in one place.
+one backward through the call's graph (deferred gradients), which the program's trials that ask for theirs share. It
+answers a handed-off generator from the evaluations its program made for it before the hand-off (so that nothing is
+evaluated twice), records how each problem ended, and gathers the results. A run without phases is a driver without a
+program, every problem in its generator from the start.
+:class:`Rows` (a subset of the problems) and :class:`Reply` or :class:`ScalarReply` (a call's output for them, of a
+least-squares system or of a scalar objective) keep the indexing in one place.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -27,10 +30,10 @@ import torch
 import torch.utils._pytree as pytree
 
 from ._batch import _slice_tree
-from ._requests import GRADIENT, SYSTEM, Requests
+from ._requests import GRADIENT, SYSTEM, TRIAL, VALUE, Requests
 from ._results import OptimizeResult
 
-__all__ = ["Answer", "BatchDriver", "Deferred", "PhaseProgram", "Reply", "Rows", "rows_of"]
+__all__ = ["Answer", "BatchDriver", "Deferred", "PhaseProgram", "Reply", "Rows", "ScalarReply", "rows_of"]
 
 
 def rows_of(args: tuple, rows: list[int]) -> tuple:
@@ -66,6 +69,10 @@ class Rows:
     def where(self, mask: torch.Tensor) -> Rows:
         """The rows for which ``mask`` (a boolean tensor with one entry per row, on the CPU) holds."""
         return Rows(self.idx[mask], self.on_solve[mask.to(self.on_solve.device)])
+
+    def keep(self, mask: torch.Tensor, *values: torch.Tensor) -> tuple[Any, ...]:
+        """The rows for which ``mask`` holds, then the same rows of each of ``values`` (one row per row of these)."""
+        return (self.where(mask), *(v[mask] for v in values))
 
     def _index(self, t: torch.Tensor) -> torch.Tensor:
         return self.idx if t.device == self.idx.device else self.on_solve
@@ -116,20 +123,54 @@ class Reply:
         return self.loss[j]
 
 
+@dataclass
+class ScalarReply:
+    """The output of a call of a scalar objective for some problems.
+
+    Their losses (on the state device), their gradients for a :data:`~piazzi._requests.FUN_GRAD` call (``(k, n)``, on
+    the state device), the auxiliary output of each (with ``has_aux``, else ``None``), and for a call of
+    :data:`~piazzi._requests.TRIAL` requests the object that marks the call, whose rows' gradients come from its graph.
+    """
+
+    kind: str
+    loss: torch.Tensor
+    g: torch.Tensor | None = None
+    aux: list[Any] | None = None
+    call: object | None = None
+
+    def part(self, start: int, stop: int) -> ScalarReply:
+        g = None if self.g is None else self.g[start:stop]
+        return ScalarReply(self.kind, self.loss[start:stop], g, None if self.aux is None else self.aux[start:stop])
+
+    def handle(self, j: int) -> tuple[object | None, int]:
+        """The handle of row ``j``'s trial, from which :data:`Deferred` takes its gradient."""
+        return self.call, j
+
+    def row(self, j: int) -> Any:
+        """Row ``j`` as a generator's request expects it: ``(loss, aux, g)``, ``(loss, aux, handle)`` or the loss."""
+        if self.kind == VALUE:
+            return self.loss[j]
+        aux = None if self.aux is None else self.aux[j]
+        if self.kind == TRIAL:
+            return self.loss[j], aux, self.handle(j)
+        assert self.g is not None  # a value-and-gradient reply has them
+        return self.loss[j], aux, self.g[j]
+
+
 Request = tuple[str, Rows, torch.Tensor]  # (kind, the problems, their points, one flat row each)
 
-Deferred = Callable[[list[Any]], list[Any]]
-"""The gradients of some rows of a call of trials, from one backward through its graph: their handles -> replies."""
+Deferred = Callable[[list[Any]], torch.Tensor]
+"""The gradients of some rows of a call of trials, from one backward through its graph: their handles -> ``(m, n)``."""
 
-Answer = Callable[[str, torch.Tensor, tuple], tuple["Reply | Sequence[Any]", "Deferred | None"]]
+Answer = Callable[[str, torch.Tensor, tuple], tuple["Reply | ScalarReply", "Deferred | None"]]
 """How a batched run answers a group of requests of one kind: ``answer(kind, x, args) -> (replies, deferred)``.
 
 ``x`` holds the points of the call, of shape ``(k, *shape)`` on the device of ``x0``, and ``args`` the rows of ``args``
-for them; ``replies`` is a :class:`Reply` (least squares, whose rows a phase program can take as they are) or one raw
-output per row, in order. ``deferred`` is ``None``, or, for a call of :data:`~piazzi._requests.TRIAL` requests, the
-function that answers the :data:`~piazzi._requests.GRADIENT` requests of some of the call's rows with one backward
-through the call's graph, given the handles (``Evaluation.pending``) that the trials' replies carried: it refuses a
-handle from another call.
+for them; ``replies`` is a :class:`Reply` (least squares) or a :class:`ScalarReply` (a scalar objective), whose rows a
+phase program takes as they are and a generator one at a time. ``deferred`` is ``None``, or, for a call of
+:data:`~piazzi._requests.TRIAL` requests, the function that answers the :data:`~piazzi._requests.GRADIENT` requests
+of some of the call's rows with one backward through the call's graph, given the handles that the trials' replies
+carried (:meth:`ScalarReply.handle`, sent back as ``Evaluation.pending``): it refuses a handle from another call.
 """
 
 
@@ -144,8 +185,15 @@ class PhaseProgram(Protocol):
         """Advance the problems ``live`` (in the phases, not finished) to their next evaluations, and ask for them."""
         ...
 
-    def receive(self, rows: Rows, reply: Reply) -> None:
-        """Take the reply of an evaluation that ``rows`` asked for."""
+    def receive(self, rows: Rows, reply: Any) -> torch.Tensor | None:
+        """Take the reply of an evaluation that ``rows`` asked for.
+
+        For a call of trials, the rows (a boolean mask) that ask for their trial's gradient, else ``None``.
+        """
+        ...
+
+    def receive_gradients(self, rows: Rows, g: torch.Tensor) -> None:
+        """Take the gradients ``g``, of shape ``(len(rows), n)``, of the trials of ``rows`` that asked for them."""
         ...
 
     def columns(self) -> dict[str, Any]:
@@ -195,6 +243,19 @@ class BatchDriver:
         self.done[rows.idx], self.converged[rows.idx], self.n_iter[rows.idx] = True, converged, iterations
         for i in rows.tolist():
             self.messages[i] = message
+
+    def finish_by_code(
+        self, rows: Rows, codes: torch.Tensor, messages: dict[int, str], iterations: torch.Tensor | int
+    ) -> None:
+        """Record that the problems of ``rows`` whose verdict codes are keys of ``messages`` ended, as converged.
+
+        Each ends with the message of its code (``codes`` has one per row), after its entry of ``iterations`` (or after
+        ``iterations`` if it is a number).
+        """
+        for code, message in messages.items():
+            mask = codes == code
+            count = iterations if isinstance(iterations, int) else iterations[mask]
+            self.finish(rows.where(mask), True, message, count)
 
     def adopt(self, i: int, gen: Requests[OptimizeResult]) -> None:
         """Run problem ``i`` in its generator ``gen`` from the start."""
@@ -267,16 +328,27 @@ class BatchDriver:
             x = everything[start : start + len(chunk)].reshape(len(chunk), *self._shape).to(self._device)
             replies, deferred = self._answer(kind, x, rows_of(self._args, chunk))
             n_mine = max(0, min(len(chunk), len(mine) - start))
+            ours, wants = None, None
             if n_mine:
-                assert program is not None and isinstance(replies, Reply)  # a program answers least squares
-                program.receive(self.rows(mine[start : start + n_mine]), replies.part(0, n_mine))
+                assert program is not None  # only a program's requests are in ``mine``
+                ours = self.rows(mine[start : start + n_mine])
+                wants = program.receive(ours, replies.part(0, n_mine))
             generators = chunk[n_mine:]
             for j, i in enumerate(generators, start=n_mine):
-                self._advance(i, replies.row(j) if isinstance(replies, Reply) else replies[j])
+                self._advance(i, replies.row(j))
             if deferred is None:
                 continue
+            # One backward through the call's graph for the trials whose gradients are asked for: the program's first.
+            assert isinstance(replies, ScalarReply)  # a call of trials is of a scalar objective
+            handles = [] if wants is None else [replies.handle(j) for j in wants.nonzero().reshape(-1).tolist()]
+            n_ours = len(handles)
             asking = [i for i in generators if i in self._pending and self._pending[i].kind == GRADIENT]
-            if asking:
-                for i, reply in zip(asking, deferred([self._pending[i].pending for i in asking]), strict=True):
-                    self._advance(i, reply)
+            handles += [self._pending[i].pending for i in asking]
+            if handles:
+                g = deferred(handles)
+                if n_ours:
+                    assert program is not None and ours is not None and wants is not None
+                    program.receive_gradients(ours.where(wants), g[:n_ours])
+                for j, i in enumerate(asking, start=n_ours):
+                    self._advance(i, g[j])
             del deferred  # the call's graph goes with it

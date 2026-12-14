@@ -40,6 +40,14 @@ def minimum(a: Any, b: Any) -> Any:
     return torch.where(b < a, b, a)
 
 
+def over(a: float, b: Any) -> Any:
+    """``a / b`` for a float ``a``, rounded as a Python division also for a tensor ``b``.
+
+    PyTorch computes ``float / tensor`` as ``float * tensor.reciprocal()``, which can round differently.
+    """
+    return torch.full_like(b, a) / b if isinstance(b, torch.Tensor) else a / b
+
+
 def gain_ratio(actual: Any, pred: Any) -> Any:
     """The decrease ``actual`` against the decrease ``pred`` that a model predicted, ``pred`` floored at ``1e-20``."""
     return actual / maximum(pred, 1e-20)

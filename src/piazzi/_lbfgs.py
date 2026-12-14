@@ -14,24 +14,31 @@ from ._evaluation import ScalarEvaluator
 from ._lbfgsb import bounded_direction
 from ._line_search import (
     NonmonotoneTracker,
+    armijo_ok,
     armijo_search,
     check_nonmonotone,
     curvature_steps,
+    quadratic_step,
 )
 from ._manifolds import Manifold, XScale, coordinate_scale, rescales_vectors, scaled_manifold
 from ._progress import with_progress
-from ._requests import Requests, relay, solver
+from ._requests import FUN_GRAD, TRIAL, Requests, relay, solver
 from ._results import Callback, OptimizeResult, RunReport
+from ._scalar_phases import ScalarPhases
 from ._stopping import (
     RESOLUTION_ULPS,
     function_change_small,
     gradient_verdict,
+    maximum,
+    minimum,
+    over,
     relative_step_small,
     rounding_noise,
     start_verdict,
+    unmoved,
     within,
 )
-from ._tensors import check_x0, retract, transfer
+from ._tensors import check_x0, dot, lane, matvec, per_row, retract, transfer
 
 LineSearch = Literal["armijo", "gll", "zh_average", "strong_wolfe", "hager_zhang"]
 
@@ -47,6 +54,112 @@ NEAR_ULPS = 16 * RESOLUTION_ULPS
 # pair is taken as rounding noise and skipped. Noise-made pairs at a float32 noise floor measured 3 to 5 % of
 # the bound, sound pairs 70 % and more; 0.25 skipped sound pairs on the NIST benchmark.
 NOISY_CURVATURE = 0.1
+
+# The rules of an iteration, written once for a single run (Python floats and bools) and for the vectorised phases of
+# a batched run (float64 and boolean tensors with one entry per problem, on the CPU), with the same arithmetic.
+
+# The verdicts of a failed line search: a minimiser to working precision, or none (0).
+SEARCH_VERDICTS = {
+    1: "step below the resolution of x",
+    2: "step below step_tol",
+    3: "predicted decrease below rounding noise",
+}
+# The verdicts of an accepted step that end the run as converged, or none (0).
+STEP_VERDICTS = {1: "step below step_tol", 2: "function change below ftol"}
+
+
+def _choose(condition: Any, a: Any, b: Any) -> Any:
+    """``a if condition else b``, elementwise for a tensor ``condition``."""
+    if isinstance(condition, torch.Tensor):
+        return torch.where(condition, a, b)
+    return a if condition else b
+
+
+def not_descent(gtd: Any, norms: Any, eps: float) -> Any:
+    """Whether a direction ``d`` with slope ``gtd = g.d`` does not descend.
+
+    That is, ``gtd`` is not finite or not below ``-eps |g| |d|`` (``norms``): relative to the scale of ``g`` and ``d``,
+    so that an objective with tiny gradients still descends.
+    """
+    if isinstance(gtd, torch.Tensor):
+        return ~torch.isfinite(gtd) | (gtd >= -eps * norms)
+    return not math.isfinite(gtd) or gtd >= -eps * norms
+
+
+def first_step(lr: float, used_memory: Any, g_sum: Any, d_max: Any, max_step: float) -> Any:
+    """The first trial step along ``d``.
+
+    ``lr``, times ``min(1, 1 / |g|_1)`` without curvature pairs (``g_sum``), capped so that no coordinate moves more
+    than ``max_step`` (``d_max``, the max-norm of ``d``).
+    """
+    t = _choose(used_memory, lr, lr * minimum(1.0, over(1.0, maximum(g_sum, 1e-12))))
+    return minimum(t, over(max_step, maximum(d_max, 1e-12)))
+
+
+def search_verdict(
+    first_unmoved: Any, f_new: Any, f_val: Any, noise: Any, step0_small: Any, pred: Any, near_small: Any
+) -> Any:
+    """The code (:data:`SEARCH_VERDICTS`) of what a failed line search shows, or 0.
+
+    A minimiser to working precision when its first trial left ``x`` unmoved; or when its last trial ``f_new`` did not
+    measurably rise above ``f_val`` (by more than ``noise``) and the full step was below ``step_tol``
+    (``step0_small``), or the decrease predicted (``pred``) is below the noise, or the last trial was below
+    ``step_tol`` with a full step from the memory that barely moved ``x`` (``near_small``).
+    """
+    if isinstance(f_new, torch.Tensor):
+        flat = torch.isfinite(f_new) & (f_new <= f_val + noise)
+        code = torch.where(step0_small, 2, torch.where(pred <= noise, 3, torch.where(near_small, 2, 0)))
+        return torch.where(first_unmoved, 1, torch.where(flat, code, 0))
+    if first_unmoved:
+        return 1
+    if not (math.isfinite(f_new) and f_new <= f_val + noise):
+        return 0
+    return 2 if step0_small else 3 if pred <= noise else 2 if near_small else 0
+
+
+def after_failure(stalled: Any, verdict: Any, used_memory: Any, fails: Any) -> tuple[Any, Any, Any]:
+    """``(stalled, new, ends)`` after a failed line search with ``verdict``, given the ``stalled`` verdict so far.
+
+    A failure from the memory gives the verdict; steepest-descent attempts, whose unscaled step and prediction say
+    nothing about the distance to the minimiser, keep that of the last such failure (``new``: the verdict and its
+    point were replaced). The run ends after two failures in a row or one of a steepest-descent step, as converged
+    when the verdict is a minimiser.
+    """
+    if isinstance(stalled, torch.Tensor):
+        new = used_memory | (stalled == 0)
+        return torch.where(new, verdict, stalled), new, (fails >= 2) | ~used_memory
+    new = used_memory or not stalled
+    return (verdict if new else stalled), new, fails >= 2 or not used_memory
+
+
+def noisy_curvature(t: Any, t0: Any, sy: Any, gtd: Any, c1: float) -> Any:
+    """Whether a step cut back from ``t0`` to ``t`` has a curvature ``sy`` made of rounding noise.
+
+    A backtracked step's failed (finite) first trial bounds the curvature along ``d`` from below (on a quadratic,
+    ``sy >= 2 (1 - c1) |g.d| t^2 / t0``); a pair far below that bound would inflate the inverse Hessian (#131).
+    """
+    bound = NOISY_CURVATURE * 2 * (1 - c1) * -gtd * t * t / t0
+    if isinstance(sy, torch.Tensor):
+        return (t < t0) & (sy < bound)
+    return t < t0 and sy < bound
+
+
+def step_verdict(
+    step_small: Any, step0_small: Any, near: Any, decrease: Any, noise: Any, ftol: float, f_start: Any, f: Any
+) -> Any:
+    """The code (:data:`STEP_VERDICTS`) of an accepted step from the memory that ends the run, or 0.
+
+    A short step (``step_small``) counts if the full step was short too (``step0_small``), if the full step barely
+    moved ``x`` (``near``), or if it made no measurable progress (``decrease`` within ``noise``); a change of the loss
+    from ``f_start`` to ``f`` within ``ftol`` ends the run on its own.
+    """
+    by_ftol = function_change_small(ftol, f_start, f)
+    if isinstance(step_small, torch.Tensor):
+        by_step = step_small & (step0_small | near | (decrease <= noise))
+        return torch.where(by_step, 1, torch.where(by_ftol, 2, 0))
+    if step_small and (step0_small or near or decrease <= noise):
+        return 1
+    return 2 if by_ftol else 0
 
 
 class LimitedMemory:
@@ -95,21 +208,21 @@ class LimitedMemory:
         """``-H g`` for the inverse Hessian ``H`` of the stored pairs, with ``H = (s.y / y.y) I`` before them."""
         # Fill the cache lazily: L-BFGS-B reads the pairs through host_pairs and does not use these coefficients.
         for i in range(len(self._rho), len(self._steps)):
-            self._rho.append(1.0 / torch.dot(self._gradient_changes[i], self._steps[i]))
+            self._rho.append(1.0 / dot(self._gradient_changes[i], self._steps[i]))
         pairs = list(zip(self._steps, self._gradient_changes, self._rho, strict=True))
         qv = -g
         alphas = []
         for s_, y_, rho in reversed(pairs):
-            a = rho * torch.dot(s_, qv)
+            a = rho * dot(s_, qv)
             qv = qv - a * y_
             alphas.append(a)
         if pairs:
             if self._scale is None:
                 s, y, _ = pairs[-1]
-                self._scale = torch.dot(s, y) / torch.dot(y, y)
+                self._scale = dot(s, y) / dot(y, y)
             qv = qv * self._scale
         for (s_, y_, rho), a in zip(pairs, reversed(alphas), strict=True):
-            b = rho * torch.dot(y_, qv)
+            b = rho * dot(y_, qv)
             qv = qv + s_ * (a - b)
         return qv
 
@@ -131,21 +244,21 @@ class DenseMemory:
         self.H = None
 
     def update(self, s: torch.Tensor, y: torch.Tensor) -> None:
-        sy = torch.dot(s, y)
+        sy = dot(s, y)
         if self.H is None:
-            self.H = torch.eye(s.numel(), dtype=s.dtype, device=s.device) * (sy / torch.dot(y, y))
+            self.H = torch.eye(s.numel(), dtype=s.dtype, device=s.device) * (sy / dot(y, y))
         rho = 1.0 / sy
-        hy = self.H @ y
+        hy = matvec(self.H, y)
         # Expanded form of the product above, which needs no (n, n) matrix products.
         self.H = (
             self.H
             - rho * (torch.outer(s, hy) + torch.outer(hy, s))
-            + (rho * rho * torch.dot(y, hy) + rho) * torch.outer(s, s)
+            + (rho * rho * dot(y, hy) + rho) * torch.outer(s, s)
         )
 
     def direction(self, g: torch.Tensor) -> torch.Tensor:
         """``-H g``, or ``-g`` before the first pair."""
-        return -g if self.H is None else -(self.H @ g)
+        return -g if self.H is None else -matvec(self.H, g)
 
 
 def quasi_newton(
@@ -257,7 +370,7 @@ def quasi_newton(
             d_h = bounded_direction(x_h / scale_h, g_h, lb_h / scale_h, ub_h / scale_h, s_h, y_h)
         return transfer(d_h, x.device, x.dtype)
 
-    fails, stalled, x_stalled = 0, None, None
+    fails, stalled, x_stalled = 0, 0, None
     eps = torch.finfo(g.dtype).eps
     for it in range(max_iter):
         f_val = f.item()
@@ -271,18 +384,17 @@ def quasi_newton(
             return mk_result(it, True, message)
         # Two-loop recursion or dense product (L-BFGS-B: the generalised Cauchy point and a subspace minimisation).
         d = box_direction(True) if bounded else mem.direction(g)
-        gtd = torch.dot(g, d).item()
+        gtd = dot(g, d).item()
         # Not a descent direction (relative to the scale of g and d, so that objectives with
         # tiny gradients still count as descending): restart from steepest descent.
-        if not math.isfinite(gtd) or gtd >= -eps * (torch.linalg.vector_norm(g) * torch.linalg.vector_norm(d)).item():
+        if not_descent(gtd, (torch.linalg.vector_norm(g) * torch.linalg.vector_norm(d)).item(), eps):
             mem.clear()
             d = box_direction(False) if bounded else -g
-            gtd = torch.dot(g, d).item()
+            gtd = dot(g, d).item()
         used_memory = bool(mem)
-        t = lr if used_memory else lr * min(1.0, 1.0 / max(g.abs().sum().item(), 1e-12))
         d_max = d.abs().max().item()
+        t = first_step(lr, used_memory, g.abs().sum().item(), d_max, max_step)
         t_cap = max_step / max(d_max, 1e-12)
-        t = min(t, t_cap)
         # Armijo only backtracks from t and does not use t_cap; retract_ls clips each trial to the box.
         # The extrapolating searches need the cap: they may not step past max_step or (after the first
         # iteration in L-BFGS-B) past the box along d.
@@ -328,29 +440,20 @@ def quasi_newton(
             # rounding: near a zero residual the loss's noise is absolute, so a trial that leaves the
             # loss unchanged can miss a sufficient decrease smaller than an ulp of the loss (#131).
             noise = rounding_noise(f_val, f.dtype)
-            verdict = None
-            if first_unmoved:
-                verdict = "step below the resolution of x"
-            else:
-                f_new_value = f_new.item()
-                if math.isfinite(f_new_value) and f_new_value <= f_val + noise:
-                    last_small = (step_tol > 0 and t * d_max < step_tol) or relative_step_small(xtol, x, x_new)
-                    if step0_small:
-                        verdict = "step below step_tol"
-                    elif pred <= noise:
-                        verdict = "predicted decrease below rounding noise"
-                    elif (
-                        used_memory
-                        and last_small
-                        and x_first is not None
-                        and within(manifold, x, x_first, NEAR_ULPS * torch.finfo(x.dtype).eps)
-                    ):
-                        verdict = "step below step_tol"
-            if used_memory or stalled is None:
-                stalled, x_stalled = verdict, x
-            if fails >= 2 or not used_memory:
-                if stalled is not None:
-                    return mk_result(it + 1, True, stalled)
+            last_small = (step_tol > 0 and t * d_max < step_tol) or relative_step_small(xtol, x, x_new)
+            near_small = (
+                used_memory
+                and last_small
+                and x_first is not None
+                and within(manifold, x, x_first, NEAR_ULPS * torch.finfo(x.dtype).eps)
+            )
+            verdict = search_verdict(first_unmoved, f_new.item(), f_val, noise, step0_small, pred, near_small)
+            stalled, new, ends = after_failure(stalled, verdict, used_memory, fails)
+            if new:
+                x_stalled = x
+            if ends:
+                if stalled:
+                    return mk_result(it + 1, True, SEARCH_VERDICTS[stalled])
                 message = "line search failed twice in a row" if fails >= 2 else "line search failed"
                 return mk_result(it + 1, False, message)
             if stop:
@@ -373,11 +476,11 @@ def quasi_newton(
         # its scale) every point is a minimiser to working precision. Near a zero residual the
         # loss's noise is absolute, so the size of the decrease cannot tell noise from progress.
         if (
-            stalled is not None
+            stalled
             and x_stalled is not None
             and (used_memory or not within(manifold, x_stalled, x_new, torch.finfo(x.dtype).eps ** 0.5))
         ):
-            stalled = None
+            stalled = 0
         if g_new is None:  # Armijo accepted on a value_fun evaluation: need a full eval for g
             f_new, aux_new, g_new = yield from eval_full(x_new)
             if reference is not None and not (math.isfinite(f_new.item()) and f_new.item() <= reference + c1 * t * gtd):
@@ -396,7 +499,7 @@ def quasi_newton(
         # Keep only pairs with positive curvature, relative to the scale of s and y. Armijo does
         # not guarantee it, nor does a strong Wolfe search that ended on Armijo alone (budget
         # spent, or step capped by max_step).
-        sy = torch.dot(s_vec, y_vec).item()
+        sy = dot(s_vec, y_vec).item()
         # A backtracked step's failed (finite) first trial bounds the curvature along d from below (on a quadratic,
         # sy >= 2 (1 - c1) |g.d| t^2 / t0). A pair far below that bound has a gradient change made of rounding
         # noise, as at a float32 noise floor, and would inflate the inverse Hessian: the next step would be
@@ -405,8 +508,7 @@ def quasi_newton(
             backtracking
             and not bounded
             and x_first is not None  # a non-finite first trial bounds nothing
-            and t < t0
-            and sy < NOISY_CURVATURE * 2 * (1 - c1) * -gtd * t * t / t0
+            and noisy_curvature(t, t0, sy, gtd, c1)
         )
         if not noisy and sy > eps * (torch.linalg.vector_norm(s_vec) * torch.linalg.vector_norm(y_vec)).item():
             mem.update(s_vec, y_vec)
@@ -423,17 +525,12 @@ def quasi_newton(
         if used_memory:
             step_small = (step_tol > 0 and s_vec.abs().max().item() < step_tol) or relative_step_small(xtol, x_prev, x)
             near = x_first is not None and within(manifold, x_prev, x_first, NEAR_ULPS * torch.finfo(x.dtype).eps)
-            if step_small and (step0_small or near):
-                return mk_result(it + 1, True, "step below step_tol")
-            if step_small or ftol > 0:
-                f_start_value, f_value = f_start.item(), f.item()
-                decrease = f_start_value - f_value
-                if tracker is not None:
-                    decrease = abs(decrease)
-                if step_small and decrease <= rounding_noise(f_start_value, f.dtype):
-                    return mk_result(it + 1, True, "step below step_tol")
-                if function_change_small(ftol, f_start_value, f_value):
-                    return mk_result(it + 1, True, "function change below ftol")
+            f_start_value, f_value = f_start.item(), f.item()
+            decrease = f_start_value - f_value if tracker is None else abs(f_start_value - f_value)
+            noise = rounding_noise(f_start_value, f.dtype)
+            verdict = step_verdict(step_small, step0_small, near, decrease, noise, ftol, f_start_value, f_value)
+            if verdict:
+                return mk_result(it + 1, True, STEP_VERDICTS[verdict])
         if stop:
             return mk_result(it + 1, False, "stopped by callback")
     return mk_result(max_iter, False, "max_iter reached")
@@ -865,3 +962,338 @@ def bfgs(
             verbose=verbose,
         )
     )
+
+
+# The stage of a problem in the vectorised phases: its step to compute, its trial waiting for its value, or its start
+# waiting for its value and gradient. An accepted trial's gradient comes in the same call as its value.
+_STEP, _TRIAL, _START = range(3)
+
+
+class _BatchedPairs:
+    """The L-BFGS memories of a batch: each problem's last ``size`` curvature pairs, the newest last.
+
+    The arithmetic of :class:`LimitedMemory`, row by row, with the pairs of each problem right-aligned so that its
+    newest pair is always the last: a slot before its first pair is skipped.
+    """
+
+    def __init__(self, batch: int, n: int, size: int, dtype: torch.dtype):
+        self.size = size
+        self.S = torch.zeros(batch, size, n, dtype=dtype)
+        self.Y = torch.zeros(batch, size, n, dtype=dtype)
+        self.rho = torch.zeros(batch, size, dtype=dtype)
+        self.scale = torch.zeros(batch, dtype=dtype)
+        self.count = torch.zeros(batch, dtype=torch.long)
+
+    def used(self, rows) -> torch.Tensor:
+        return rows.take(self.count) > 0
+
+    def clear(self, rows) -> None:
+        rows.put(self.count, 0)
+
+    def update(self, rows, s: torch.Tensor, y: torch.Tensor) -> None:
+        idx = rows.idx
+        self.S[idx] = torch.cat([self.S[idx, 1:], s[:, None]], 1)
+        self.Y[idx] = torch.cat([self.Y[idx, 1:], y[:, None]], 1)
+        self.rho[idx] = torch.cat([self.rho[idx, 1:], (1.0 / dot(y, s))[:, None]], 1)
+        self.scale[idx] = dot(s, y) / dot(y, y)
+        self.count[idx] = (self.count[idx] + 1).clamp(max=self.size)
+
+    def direction(self, rows, g: torch.Tensor) -> torch.Tensor:
+        """``-H g`` for each row, by the two-loop recursion over its pairs (``-g`` without any)."""
+        idx = rows.idx
+        S, Y, rho, count = self.S[idx], self.Y[idx], self.rho[idx], self.count[idx]
+        first = self.size - int(count.max()) if len(rows) else self.size
+        qv = -g
+        alphas: dict[int, torch.Tensor] = {}
+        for j in reversed(range(first, self.size)):
+            valid = (count >= self.size - j)[:, None]
+            a = rho[:, j] * dot(S[:, j], qv)
+            qv = torch.where(valid, qv - a[:, None] * Y[:, j], qv)
+            alphas[j] = a
+        qv = torch.where((count > 0)[:, None], qv * self.scale[idx][:, None], qv)
+        for j in range(first, self.size):
+            valid = (count >= self.size - j)[:, None]
+            b = rho[:, j] * dot(Y[:, j], qv)
+            qv = torch.where(valid, qv + S[:, j] * (alphas[j] - b)[:, None], qv)
+        return qv
+
+
+class _BatchedInverse:
+    """The dense BFGS inverse Hessians of a batch: the arithmetic of :class:`DenseMemory`, row by row."""
+
+    def __init__(self, batch: int, n: int, dtype: torch.dtype):
+        self.H = torch.zeros(batch, n, n, dtype=dtype)
+        self.has = torch.zeros(batch, dtype=torch.bool)
+
+    def used(self, rows) -> torch.Tensor:
+        return rows.take(self.has)
+
+    def clear(self, rows) -> None:
+        rows.put(self.has, False)
+
+    def update(self, rows, s: torch.Tensor, y: torch.Tensor) -> None:
+        idx, n = rows.idx, s.shape[-1]
+        sy = dot(s, y)
+        start = torch.eye(n, dtype=s.dtype)[None] * (sy / dot(y, y))[:, None, None]
+        H = torch.where(self.has[idx][:, None, None], self.H[idx], start)
+        rho = 1.0 / sy
+        hy = matvec(H, y)
+        outer_shy = s[:, :, None] * hy[:, None, :] + hy[:, :, None] * s[:, None, :]
+        self.H[idx] = (
+            H
+            - rho[:, None, None] * outer_shy
+            + (rho * rho * dot(y, hy) + rho)[:, None, None] * (s[:, :, None] * s[:, None, :])
+        )
+        self.has[idx] = True
+
+    def direction(self, rows, g: torch.Tensor) -> torch.Tensor:
+        return torch.where(self.used(rows)[:, None], -matvec(self.H[rows.idx], g), -g)
+
+
+class QuasiNewtonPhases(ScalarPhases):
+    """The loop of :func:`quasi_newton` with the Armijo search as vectorised phases (a batched run's fast path).
+
+    The problems at the same stage advance together on tensors with one row per problem (a
+    :class:`piazzi._batch_driver.PhaseProgram`): the directions from each problem's curvature pairs (or dense inverse
+    Hessian), the trial steps and their Armijo tests, the backtracking, the deferred gradients of the accepted trials
+    (one backward through each call's graph, with those of the generators of the call), the curvature updates and the
+    stopping rules, with the rules of a single run written once (:func:`first_step`, :func:`search_verdict`,
+    :func:`after_failure`, :func:`noisy_curvature`, :func:`step_verdict`, :func:`piazzi._line_search.quadratic_step`).
+    Every rule of these runs is implemented, so no problem is handed to its generator. The state is on the CPU,
+    points and gradients in the dtype of ``x0``, decisions in float64.
+    """
+
+    @staticmethod
+    def refuses(settings: dict[str, Any]) -> str | None:
+        """Why the phases do not cover a run with these ``settings``, or None if they do."""
+        if settings["line_search"] != "armijo":
+            return f"line_search={settings['line_search']!r}: they cover 'armijo'"
+        return None
+
+    def __init__(self, driver, x: torch.Tensor, *, manifold, settings: dict[str, Any]):
+        super().__init__(driver, x, manifold=manifold)
+        self.max_iter, self.lr, self.c1 = settings["max_iter"], settings["lr"], settings["c1"]
+        self.max_backtracks, self.max_step = settings["max_backtracks"], settings["max_step"]
+        self.step_tol, self.ftol, self.gtol, self.xtol = (settings[k] for k in ("step_tol", "ftol", "gtol", "xtol"))
+        batch, dtype = x.shape[0], x.dtype
+        f64, long, flag = torch.float64, torch.long, torch.bool
+        self.stage = torch.full((batch,), _START, dtype=long)
+        # ``f`` is the loss that the result reports, ``f_val`` what the decisions read: the same, but for a problem
+        # that stops on a step that does not move x.
+        self.f_val = torch.zeros(batch, dtype=f64)
+        self.it, self.fails, self.stalled = (torch.zeros(batch, dtype=long) for _ in range(3))
+        self.x_stalled = x.clone()
+        # The current line search: its direction and first step, the slope and the decrease it predicts, the max-norm
+        # of the direction, the current trial (step, point, loss and backtracks so far), and its first trial point.
+        self.d = torch.zeros(batch, self.n, dtype=dtype)
+        self.t, self.t0, self.gtd, self.pred, self.d_max = (torch.zeros(batch, dtype=f64) for _ in range(5))
+        self.step0_small, self.used, self.has_first = (torch.zeros(batch, dtype=flag) for _ in range(3))
+        self.n_back = torch.zeros(batch, dtype=long)
+        self.x_trial, self.x_first = x.clone(), x.clone()
+        self.f_trial = torch.zeros(batch, dtype=f64)
+        history_size = settings["history_size"]
+        self.memory: _BatchedPairs | _BatchedInverse = (
+            _BatchedInverse(batch, self.n, dtype)
+            if history_size is None
+            else _BatchedPairs(batch, self.n, history_size, dtype)
+        )
+
+    # The program, as the driver runs it.
+
+    def requests(self, live):
+        self._step(live.where(self.stage[live.idx] == _STEP))
+        trial = live.where(self.stage[live.idx] == _TRIAL)
+        return [(TRIAL, trial, trial.take(self.x_trial))] if len(trial) else []
+
+    def receive(self, rows, reply) -> torch.Tensor | None:
+        if reply.kind == FUN_GRAD:
+            self._begin(rows, reply)
+            return None
+        return self._judge(rows, reply)
+
+    def receive_gradients(self, rows, g: torch.Tensor) -> None:
+        self._accept(rows, g)
+
+    # The phases.
+
+    def _begin(self, rows, reply) -> None:
+        """The value and gradient at ``x0``: its stops (:meth:`ScalarPhases._first_evaluation`), then the first step."""
+        rows, f, _ = self._first_evaluation(rows, reply)
+        rows.put(self.f_val, f)
+        rows.put(self.stage, _STEP)
+
+    def _step(self, rows) -> None:
+        """Start an iteration: the stops at its point, the direction, the first trial step and its point."""
+        if not len(rows):
+            return
+        over = rows.take(self.it) >= self.max_iter
+        self.driver.finish(rows.where(over), False, "max_iter reached", self.max_iter)
+        rows = rows.where(~over)
+        g = rows.take(self.g)
+        g_max = lane(g.abs().amax(-1))
+        zero = g_max == 0
+        small = ~zero & (g_max <= self.gtol) if self.gtol > 0 else torch.zeros_like(zero)
+        self.driver.finish(rows.where(zero), True, "gradient is zero", rows.where(zero).take(self.it))
+        self.driver.finish(rows.where(small), True, "gradient below gtol", rows.where(small).take(self.it))
+        keep = ~(zero | small)
+        rows, g = rows.keep(keep, g)
+        if not len(rows):
+            return
+        d = self.memory.direction(rows, g)
+        gtd = lane(dot(g, d))
+        norms = lane(torch.linalg.vector_norm(g, dim=-1) * torch.linalg.vector_norm(d, dim=-1))
+        bad = not_descent(gtd, norms, self.eps)
+        if bool(bad.any()):  # not a descent direction: restart from steepest descent
+            self.memory.clear(rows.where(bad))
+            d = torch.where(bad[:, None], -g, d)
+            gtd = torch.where(bad, lane(dot(g, d)), gtd)
+        used = self.memory.used(rows)
+        d_max = lane(d.abs().amax(-1))
+        t = first_step(self.lr, used, lane(g.abs().sum(-1)), d_max, self.max_step)
+        x = rows.take(self.x)
+        x_trial = self._retract(x, t, d)
+        step0_small = t * d_max < self.step_tol
+        if self.xtol > 0:
+            step0_small |= relative_step_small(self.xtol, x, x_trial, batch=True)
+        for name, value in (
+            ("d", d),
+            ("t", t),
+            ("t0", t),
+            ("gtd", gtd),
+            ("pred", -t * gtd),
+            ("d_max", d_max),
+            ("step0_small", step0_small),
+            ("used", used),
+            ("x_trial", x_trial),
+        ):
+            rows.put(getattr(self, name), value)
+        rows.put(self.n_back, 0)
+        rows.put(self.stage, _TRIAL)
+
+    def _judge(self, rows, reply) -> torch.Tensor:
+        """A trial's value: the Armijo test, the next trial of a rejected one, or the end of a failed search.
+
+        The rows (a boolean mask) whose trials are accepted, which ask for their gradients.
+        """
+        f_t = lane(reply.loss)
+        x_trial = rows.take(self.x_trial)
+        self._record(rows, x_trial, f_t)
+        first = rows.take(self.n_back) == 0
+        rows.put(self.has_first, torch.where(first, torch.isfinite(f_t), rows.take(self.has_first)))
+        rows.put(self.x_first, torch.where(first[:, None], x_trial, rows.take(self.x_first)))
+        rows.put(self.f_trial, f_t)
+        t, gtd, f_val = rows.take(self.t), rows.take(self.gtd), rows.take(self.f_val)
+        ok = armijo_ok(f_t, f_val + self.c1 * t * gtd)
+        rejected = rows.where(~ok)
+        self.n_fun[rejected.idx] += 1
+        again = ~ok & (rows.take(self.n_back) < self.max_backtracks)
+        if bool(again.any()):
+            more = rows.where(again)
+            t_next = quadratic_step(t[again], f_t[again], f_val[again], gtd[again])
+            more.put(self.t, t_next)
+            self.n_back[more.idx] += 1
+            more.put(self.x_trial, self._retract(more.take(self.x), t_next, more.take(self.d)))
+        self._fail(rows.where(~ok & ~again))
+        return ok
+
+    def _fail(self, rows) -> None:
+        """A line search without sufficient decrease: its verdict, then the end of the run or a steepest-descent try."""
+        if not len(rows):
+            return
+        x, x_first, used = rows.take(self.x), rows.take(self.x_first), rows.take(self.used)
+        has_first = rows.take(self.has_first)
+        first_unmoved = used & has_first & unmoved(self.manifold, x, x_first, batch=True)
+        self.memory.clear(rows)
+        self.fails[rows.idx] += 1
+        f_val, t, d_max = rows.take(self.f_val), rows.take(self.t), rows.take(self.d_max)
+        noise = rounding_noise(f_val, self.loss_dtype)
+        last_small = (t * d_max < self.step_tol) | relative_step_small(
+            self.xtol, x, rows.take(self.x_trial), batch=True
+        )
+        near = within(self.manifold, x, x_first, NEAR_ULPS * self.eps, batch=True)
+        near_small = used & last_small & has_first & near
+        verdict = search_verdict(
+            first_unmoved,
+            rows.take(self.f_trial),
+            f_val,
+            noise,
+            rows.take(self.step0_small),
+            rows.take(self.pred),
+            near_small,
+        )
+        fails = rows.take(self.fails)
+        stalled, new, ends = after_failure(rows.take(self.stalled), verdict, used, fails)
+        rows.put(self.stalled, stalled)
+        renewed = rows.where(new)
+        renewed.put(self.x_stalled, renewed.take(self.x))
+        done = rows.where(ends)
+        self.driver.finish_by_code(done, done.take(self.stalled), SEARCH_VERDICTS, done.take(self.it) + 1)
+        failed = ends & (stalled == 0)
+        twice = failed & (fails >= 2)
+        self.driver.finish(
+            rows.where(twice), False, "line search failed twice in a row", rows.where(twice).take(self.it) + 1
+        )
+        once = failed & ~twice
+        self.driver.finish(rows.where(once), False, "line search failed", rows.where(once).take(self.it) + 1)
+        retry = rows.where(~ends)
+        self.it[retry.idx] += 1
+        retry.put(self.stage, _STEP)
+
+    def _accept(self, rows, g_new: torch.Tensor) -> None:
+        """An accepted trial with its gradient: the move, the curvature update and the stopping rules."""
+        self.n_fun_grad[rows.idx] += 1
+        rows.put(self.fails, 0)
+        x, x_new = rows.take(self.x), rows.take(self.x_trial)
+        same = (x_new == x).all(-1)
+        if bool(same.any()):  # every later iteration would repeat a step that does not change x
+            still = rows.where(same)
+            at_noise = still.take(self.pred) <= rounding_noise(still.take(self.f_val), self.loss_dtype)
+            iterations = still.take(self.it) + 1
+            self.driver.finish(
+                still.where(at_noise), True, "predicted decrease below rounding noise", iterations[at_noise]
+            )
+            self.driver.finish(still.where(~at_noise), False, "step does not change x", iterations[~at_noise])
+            moved = ~same
+            rows, x, x_new, g_new = rows.keep(moved, x, x_new, g_new)
+            if not len(rows):
+                return
+        used = rows.take(self.used)
+        # An earlier verdict holds across steepest-descent steps that succeed on noise near where it was given.
+        root_eps = self.eps**0.5
+        reset = (rows.take(self.stalled) != 0) & (
+            used | ~within(self.manifold, rows.take(self.x_stalled), x_new, root_eps, batch=True)
+        )
+        rows.where(reset).put(self.stalled, 0)
+        f_start = rows.take(self.f_val)
+        f = rows.take(self.f_trial)
+        rows.put(self.x, x_new)
+        rows.put(self.f, f)
+        rows.put(self.f_val, f)
+        finite = torch.isfinite(g_new).all(-1)
+        if not bool(finite.all()):
+            bad = rows.where(~finite)
+            self.driver.finish(bad, False, "gradient is not finite", bad.take(self.it) + 1)
+            rows, x, x_new, g_new, used, f_start, f = rows.keep(finite, x, x_new, g_new, used, f_start, f)
+            if not len(rows):
+                return
+        t, t0, gtd = rows.take(self.t), rows.take(self.t0), rows.take(self.gtd)
+        s = per_row(t, g_new) * rows.take(self.d)
+        y = g_new - rows.take(self.g)
+        sy = lane(dot(s, y))
+        has_first = rows.take(self.has_first)
+        noisy = has_first & noisy_curvature(t, t0, sy, gtd, self.c1)
+        norms = lane(torch.linalg.vector_norm(s, dim=-1) * torch.linalg.vector_norm(y, dim=-1))
+        keep = ~noisy & (sy > self.eps * norms)
+        if bool(keep.any()):
+            self.memory.update(rows.where(keep), s[keep], y[keep])
+        rows.put(self.g, g_new)
+        # A step from the memory may end the run (an unscaled steepest-descent step says nothing about convergence).
+        step_small = (lane(s.abs().amax(-1)) < self.step_tol) | relative_step_small(self.xtol, x, x_new, batch=True)
+        near = has_first & within(self.manifold, x, rows.take(self.x_first), NEAR_ULPS * self.eps, batch=True)
+        noise = rounding_noise(f_start, self.loss_dtype)
+        verdict = step_verdict(step_small, rows.take(self.step0_small), near, f_start - f, noise, self.ftol, f_start, f)
+        verdict = torch.where(used, verdict, 0)
+        self.driver.finish_by_code(rows, verdict, STEP_VERDICTS, rows.take(self.it) + 1)
+        going = rows.where(verdict == 0)
+        self.it[going.idx] += 1
+        going.put(self.stage, _STEP)

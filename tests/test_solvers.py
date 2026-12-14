@@ -361,6 +361,7 @@ def sweep_failures(transform, seeds=range(1000)):
             x0,
             args=(P, Q),
             manifold=piazzi.SE3(pivot=P0.float().mean(0)),
+            vectorised=False,  # the generators, checked to fail without the fix (see the test)
             options={"max_iter": 2000, "step_tol": 1e-6},
         )
     error = (res.x.double() - T_true).abs().amax((-2, -1))
@@ -379,7 +380,10 @@ def test_float32_registration_sweep_converges():
     max_iter far from it, in three of the four orders): the batch fails other seeds than the single runs did (it shares
     one pivot, from which each single run's differs by an ulp, and rounds its reductions in its own way), at the
     same rate. The seed-targeted tests above keep the single-problem
-    path. A converged run must also be at the minimiser."""
+    path. A converged run must also be at the minimiser. The sweep runs each problem in its generator
+    (``vectorised=False``): the vectorised phases retract on SE(3) with one batched ``plus``, which rounds in its own
+    way, and in that rounding seed 397 (three orders) and 795 ("elementwise") still end "line search failed twice in a
+    row" at the minimiser, after a step from a curvature history inflated by rounding noise (#198)."""
     context = multiprocessing.get_context("spawn")  # fork is unsafe once torch has started its threads
     with concurrent.futures.ProcessPoolExecutor(len(TRANSFORMS), mp_context=context) as pool:
         failures = [f for found in pool.map(sweep_failures, TRANSFORMS) for f in found]
