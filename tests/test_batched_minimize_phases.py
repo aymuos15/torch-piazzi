@@ -1,10 +1,10 @@
-"""The vectorised phases of batched L-BFGS and BFGS, against the problems' generators.
+"""The vectorised phases of batched L-BFGS, BFGS and HZCG, against the problems' generators.
 
-With ``vectorised=True`` the problems advance together in tensor operations (``piazzi._lbfgs.QuasiNewtonPhases``, run by
-``piazzi._batch_driver``). Each problem must take its generator's path in a batched run without the phases
-(``vectorised=False``) bit for bit, with the same evaluations and the same message: the phases share the rules and the
-dot products (``piazzi._tensors.dot``, a sum over the last dimension, which on the small problems here rounds the same
-for one vector as for a row of a batch).
+With ``vectorised=True`` the problems advance together in tensor operations (``piazzi._lbfgs.QuasiNewtonPhases`` and
+``piazzi._hzcg.ConjugateGradientPhases``, run by ``piazzi._batch_driver``). Each problem must take its generator's path
+in a batched run without the phases (``vectorised=False``) bit for bit, with the same evaluations and the same message:
+the phases share the rules and the dot products (``piazzi._tensors.dot``, a sum over the last dimension, which on the
+small problems here rounds the same for one vector as for a row of a batch).
 """
 
 import math
@@ -14,7 +14,9 @@ import torch
 from test_batched_minimize import rosenbrock
 
 import piazzi
+import piazzi._hzcg as hz
 import piazzi._lbfgs as qn
+from piazzi.benchmark import get_problem
 
 D = torch.float64
 
@@ -69,6 +71,59 @@ def test_each_problem_takes_its_generators_path(method, dtype, options):
         assert any(m.startswith("line search failed") for m in res.message) or (res.n_fun == 0).all()
 
 
+# The settings of the HZCG comparisons: the defaults, a monotone search, no gradient tolerance (runs to the end of what
+# the searches find, with many reused evaluations), gtol, ftol, xtol, small steps, spent search budgets (failed searches
+# and steepest-descent retries), a long first step, and another safeguard of beta.
+HZCG_OPTIONS = [
+    {},
+    {"hz_epsilon": 0.0},
+    {"gtol": 0.0, "max_iter": 3000},
+    {"gtol": 1e-6},
+    {"ftol": 1e-10},
+    {"xtol": 1e-8},
+    {"max_step": 0.05},
+    {"max_backtracks": 0},
+    {"max_backtracks": 1},
+    {"lr": 4.0, "max_step": math.inf},
+    {"eta": 0.5},
+]
+
+
+@pytest.mark.parametrize("options", HZCG_OPTIONS, ids=str)
+@pytest.mark.parametrize("dtype", [D, torch.float32])
+def test_hzcg_each_problem_takes_its_generators_path(dtype, options):
+    x0, args = batch(dtype=dtype)
+    both(rosenbrock, x0, "hzcg", args=args, options={"max_iter": 2000, **options})
+
+
+def test_hzcg_reuses_evaluations_as_a_single_run(monkeypatch):
+    """A search that comes back to a point evaluated since the last accepted one (x itself, a trial of the failed search
+    it retries) reuses its evaluation: the phases find the same points, with the same counts."""
+    reused = []
+    look_up = hz.ConjugateGradientPhases._look_up
+
+    def counted(self, rows, x):
+        slot = look_up(self, rows, x)
+        reused.append(int((slot >= 0).sum()))
+        return slot
+
+    monkeypatch.setattr(hz.ConjugateGradientPhases, "_look_up", counted)
+    x0, args = batch(dtype=torch.float32)
+    res = both(rosenbrock, x0, "hzcg", args=args, options={"gtol": 0.0, "max_iter": 3000})
+    assert sum(reused) > 0
+    assert "line search failed" in res.message
+
+
+def test_hzcg_cycles_end_at_their_lowest_point():
+    """On NIST's BoxBOD at its rounding floor, the approximate Wolfe conditions let the searches go round a cycle of
+    neighbouring points: the phases detect each cycle where the generator does, and end at the same lowest point."""
+    pb = get_problem("nist.strd.BoxBOD")
+    fun = torch.vmap(lambda x: 0.5 * pb.fun(x).square().sum())
+    x0 = pb.x0.to(D) * (1 + 1e-3 * torch.linspace(-1, 1, 32, dtype=D)[:, None])
+    res = both(fun, x0, "hzcg", options={"max_iter": 2000})
+    assert res.message.count("iterates cycle") > 16
+
+
 def test_float32_noise_floor_verdicts():
     """Near a zero residual in float32, runs end on the evidence of a failed search ("step below the resolution of x",
     "step below step_tol" from a near full step): the phases weigh it as the generators do."""
@@ -92,9 +147,11 @@ class _NanGradient(torch.autograd.Function):
         return torch.where(broken, math.nan, grad), None
 
 
-def test_non_finite_starts_trials_and_gradients():
-    """A start with a non-finite loss stops at once, a trial with an infinite loss is rejected, and an accepted trial
-    whose gradient is not finite stops the run: each problem as its generator."""
+@pytest.mark.parametrize("method", ["lbfgs", "hzcg"])
+def test_non_finite_starts_trials_and_gradients(method):
+    """A start with a non-finite loss or gradient stops at once, a trial with an infinite loss is rejected, and a trial
+    whose gradient is not finite is not accepted (L-BFGS stops when it accepts one, from its value alone; HZCG's
+    search, which needs every trial's slope, shrinks the step): each problem as its generator."""
 
     def fun(x, a, wall, fragile):
         loss = rosenbrock(x, a)
@@ -107,10 +164,14 @@ def test_non_finite_starts_trials_and_gradients():
     fragile = torch.zeros(32, dtype=torch.bool)
     fragile[::4] = True  # a NaN gradient once x[0] > 0.5
     x0[1, 0] = math.nan
-    res = both(fun, x0, args=(a, wall, fragile), options={"max_iter": 300})
+    x0[4, 0] = 0.7  # fragile: a NaN gradient at x0
+    res = both(fun, x0, method, args=(a, wall, fragile), options={"max_iter": 300})
     assert res.message[1] == "objective is not finite at x0" and res.n_iter[1] == 0
-    assert "gradient is not finite" in res.message
-    assert (res.n_fun > 0).any()
+    if method == "lbfgs":
+        assert "gradient is not finite" in res.message
+        assert (res.n_fun > 0).any()
+    else:
+        assert res.message[4] == "gradient is not finite at x0" and res.n_iter[4] == 0
 
 
 def test_a_step_that_does_not_move_x():
@@ -130,19 +191,23 @@ def test_a_step_that_does_not_move_x():
     assert set(res.message[1::2]) == {"step does not change x"} and not res.converged[1::2].any()
 
 
-def test_no_free_parameters():
+@pytest.mark.parametrize("method", ["lbfgs", "hzcg"])
+def test_no_free_parameters(method):
     def fun(x, a):
         return a + x.sum(-1)
 
-    res = both(fun, torch.zeros(16, 0, dtype=D), args=(torch.ones(16, dtype=D),))
+    res = both(fun, torch.zeros(16, 0, dtype=D), method, args=(torch.ones(16, dtype=D),))
     assert set(res.message) == {"no free parameters"} and res.converged.all()
 
 
-@pytest.mark.parametrize("method", ["lbfgs", "bfgs"])
+@pytest.mark.parametrize("method", ["lbfgs", "bfgs", "hzcg"])
 def test_registration_on_se3_with_a_shared_scale(method):
     """Rigid registrations on SE(3), with and without a shared x_scale: the phases retract through one batched plus.
 
-    To a tolerance, not bit for bit: the batched exponential of SE(3) rounds differently from one point at a time.
+    To a tolerance, not bit for bit: the batched exponential of SE(3) rounds differently from one point at a time. HZCG
+    often ends "line search failed" at the minimiser there (as single runs do), on a path that this rounding moves:
+    its phases are compared with the true poses only (its generators, whose runs can stop elsewhere, by a few
+    1e-5, after max_iter, are left out).
     """
     gen = torch.Generator().manual_seed(0)
     B = 24
@@ -157,16 +222,21 @@ def test_registration_on_se3_with_a_shared_scale(method):
     x0 = torch.eye(4, dtype=D).expand(B, 4, 4).clone()
     scale = torch.tensor([0.1, 0.1, 0.1, 1.0, 1.0, 1.0], dtype=D)
     for x_scale in (None, scale):
-        options = {"max_iter": 2000, "step_tol": 1e-10}
+        options = {"max_iter": 2000} if method == "hzcg" else {"max_iter": 2000, "step_tol": 1e-10}
         kwargs = {"args": (P, Q), "manifold": piazzi.SE3(), "x_scale": x_scale, "options": options}
-        a = piazzi.minimize_batched(fun, x0, method, vectorised=False, **kwargs)
         b = piazzi.minimize_batched(fun, x0, method, vectorised=True, **kwargs)
+        if method == "hzcg":
+            torch.testing.assert_close(b.x, T, atol=1e-6, rtol=0)
+            assert set(b.message) <= {"gradient below rounding tolerance", "line search failed"}
+            continue
+        a = piazzi.minimize_batched(fun, x0, method, vectorised=False, **kwargs)
         assert b.converged.all(), set(b.message)
         torch.testing.assert_close(b.x, T, atol=1e-6, rtol=1e-6)
         torch.testing.assert_close(b.x, a.x, atol=1e-10, rtol=0)
 
 
-def test_chunked_calls_and_finished_problems():
+@pytest.mark.parametrize("method", ["lbfgs", "hzcg"])
+def test_chunked_calls_and_finished_problems(method):
     """Calls split by max_batch give the same runs, and a problem is evaluated exactly as often as it counts."""
     x0, (a,) = batch(40)
     x0[0] = 1.0  # the minimiser: a zero gradient at x0
@@ -177,10 +247,11 @@ def test_chunked_calls_and_finished_problems():
         return rosenbrock(x, a)
 
     args = (a, torch.arange(40))
-    whole = piazzi.minimize_batched(fun, x0, args=args, vectorised=True, options={"max_iter": 300})
+    options = {"max_iter": 300}
+    whole = piazzi.minimize_batched(fun, x0, method, args=args, vectorised=True, options=options)
     assert torch.equal(rows, whole.n_fun_grad + whole.n_fun)
     assert whole.message[0] == "gradient is zero" and whole.n_iter[0] == 0
-    chunked = piazzi.minimize_batched(fun, x0, args=args, vectorised=True, max_batch=7, options={"max_iter": 300})
+    chunked = piazzi.minimize_batched(fun, x0, method, args=args, vectorised=True, max_batch=7, options=options)
     same_runs(whole, chunked)
 
 
@@ -209,27 +280,28 @@ def test_deferred_gradients_take_one_backward_per_call():
     assert int(res.n_fun_grad.sum() + res.n_fun.sum()) == sum(calls)
 
 
-def test_auto_uses_the_phases_from_16_problems(monkeypatch):
+@pytest.mark.parametrize(("method", "program"), [("lbfgs", qn.QuasiNewtonPhases), ("hzcg", hz.ConjugateGradientPhases)])
+def test_auto_uses_the_phases_from_16_problems(method, program, monkeypatch):
     created = []
-    original = qn.QuasiNewtonPhases.__init__
+    original = program.__init__
 
     def counted(self, *args, **kwargs):
         created.append(True)
         original(self, *args, **kwargs)
 
-    monkeypatch.setattr(qn.QuasiNewtonPhases, "__init__", counted)
+    monkeypatch.setattr(program, "__init__", counted)
     for B, expected in ((15, 0), (16, 1)):
         created.clear()
         x0, args = batch(B)
-        piazzi.minimize_batched(rosenbrock, x0, args=args, options={"max_iter": 5})
+        piazzi.minimize_batched(rosenbrock, x0, method, args=args, options={"max_iter": 5})
         assert len(created) == expected, B
 
 
 @pytest.mark.parametrize(
     ("kwargs", "reason"),
     [
-        ({"method": "hzcg"}, "method='hzcg'"),
-        ({"options": {"line_search": "strong_wolfe"}}, "line_search='strong_wolfe'"),
+        ({"options": {"line_search": "strong_wolfe"}}, "line_search='strong_wolfe': they cover 'armijo'"),
+        ({"method": "hzcg", "options": {"line_search": "strong_wolfe"}}, "they cover 'hager_zhang'"),
         ({"bounds": (-1.0, 1.0)}, "bounds"),
         ({"callback": lambda info: False}, "a callback"),
         ({"verbose": True}, "a callback or verbose"),

@@ -6,8 +6,9 @@ with its own line search, curvature history, stopping rules, counts and message.
 one call of the user's batched function on just those rows. The gradient of a call comes from one reverse-mode pass on
 the sum of its losses, which relies on the rows being independent. A call of Armijo trials keeps its graph, and the rows
 that accept their trial get their gradients from one backward through it before the next call (deferred gradients).
-With ``vectorised``, ``lbfgs`` and ``bfgs`` with the Armijo search run instead in the vectorised phases of
-:class:`piazzi._lbfgs.QuasiNewtonPhases`, on the same driver.
+With ``vectorised``, ``lbfgs`` and ``bfgs`` with the Armijo search and ``hzcg`` with the Hager-Zhang search run instead
+in vectorised phases (:class:`piazzi._lbfgs.QuasiNewtonPhases`, :class:`piazzi._hzcg.ConjugateGradientPhases`), on the
+same driver.
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ from ._batched import (
     _value_losses,
 )
 from ._evaluation import tangent_leaf
-from ._hzcg import hzcg
+from ._hzcg import ConjugateGradientPhases, hzcg
 from ._lbfgs import QuasiNewtonPhases, bfgs, lbfgs
 from ._manifolds import Manifold, XScale, scaled_manifold
 from ._requests import FUN_GRAD, TRIAL, VALUE, requests_of
@@ -205,14 +206,16 @@ def minimize_batched(
         state_device (str or torch.device, optional): where each problem's solver state is kept, apart from the device
             of ``x0`` where ``fun`` runs. It must support the dtype of ``x0`` (MPS has no float64).
             Default: ``"cpu"``
-        vectorised (bool or str, optional): whether ``method="lbfgs"`` or ``"bfgs"`` with the Armijo search (the
-            default) runs in vectorised phases: the problems at the same stage advance together in tensor operations
-            (the directions from each problem's own curvature pairs or inverse Hessian, the trial steps, the Armijo
-            tests and backtracking, the curvature updates and the stopping tests), with the rules of a single run and
-            the same evaluations. This removes most of the per-problem Python work, which matters when the evaluations
-            are cheap. The phases cover runs without ``bounds``, ``callback``, ``verbose``, ``has_aux`` or
-            ``value_fun``, with a shared ``manifold`` and ``x_scale`` and the state on the CPU; ``True`` refuses any
-            other run, ``"auto"`` uses the phases for such a run of at least 16 problems, and ``False`` never does.
+        vectorised (bool or str, optional): whether ``method="lbfgs"`` or ``"bfgs"`` with the Armijo search (their
+            default), or ``"hzcg"`` with the Hager-Zhang search (its default), runs in vectorised phases: the problems
+            at the same stage advance together in tensor operations (the directions from each problem's own curvature
+            pairs, inverse Hessian or conjugate update, the trial steps, the line-search tests, the curvature updates
+            and the stopping tests; each Hager-Zhang search's rules run per problem on numbers), with the rules of a
+            single run and the same evaluations. This removes most of the per-problem Python work, which matters when
+            the evaluations are cheap. The phases cover runs without ``bounds``, ``callback``, ``verbose``,
+            ``has_aux`` or ``value_fun``, with a shared ``manifold`` and ``x_scale`` and the state on the CPU; ``True``
+            refuses any other run, ``"auto"`` uses the phases for such a run of at least 16 problems, and ``False``
+            never does.
             Default: ``"auto"``
         options (dict, optional): the keyword arguments of the method's solver (``max_iter``, ``line_search``,
             ``history_size``, ``gtol``, ...), applied to every problem. ``value_fun``, if given, is batched like
@@ -300,6 +303,14 @@ def minimize_batched(
     )
 
 
+# The vectorised phases of each method that has them.
+_PHASES: dict[str, type[QuasiNewtonPhases] | type[ConjugateGradientPhases]] = {
+    "lbfgs": QuasiNewtonPhases,
+    "bfgs": QuasiNewtonPhases,
+    "hzcg": ConjugateGradientPhases,
+}
+
+
 def _settings(method: str, options: dict[str, Any]) -> dict[str, Any]:
     """The keyword arguments of ``method``'s solver: its defaults, overridden by ``options``."""
     signature = inspect.signature(requests_of(_SOLVERS[method])).parameters
@@ -320,8 +331,6 @@ def _not_in_phases(
     settings: dict[str, Any],
 ) -> str | None:
     """Why the vectorised phases do not cover a batched minimisation, or None if they do."""
-    if method not in ("lbfgs", "bfgs"):
-        return f"method={method!r}: they cover 'lbfgs' and 'bfgs'"
     if bounds is not None:
         return "bounds"
     if callback is not None:
@@ -334,7 +343,7 @@ def _not_in_phases(
         return "an x_scale per problem"
     if state_device.type != "cpu":
         return f"state_device={state_device.type!r}: the state must be on the CPU"
-    return QuasiNewtonPhases.refuses(settings)
+    return _PHASES[method].refuses(settings)
 
 
 def _in_phases(
@@ -348,7 +357,7 @@ def _in_phases(
     options: dict[str, Any],
     settings: dict[str, Any],
 ) -> BatchedOptimizeResult:
-    """Run ``method`` on every problem of ``x0`` in the vectorised phases of :class:`QuasiNewtonPhases`."""
+    """Run ``method`` on every problem of ``x0`` in its vectorised phases (:data:`_PHASES`)."""
     batch, shape, device = x0.shape[0], x0.shape[1:], x0.device
     host = x0.detach().to("cpu")
     primer = requests_of(_SOLVERS[method])(_not_called, host[0], manifold=manifold, x_scale=x_scale, **options)
@@ -358,7 +367,7 @@ def _in_phases(
     x = host.reshape(batch, -1).clone()
     if manifold is not None:  # as check_x0: onto the manifold
         x = torch.stack([manifold.project(row).reshape(-1) for row in x])
-    program = QuasiNewtonPhases(driver, x, manifold=scaled_manifold(manifold, x_scale), settings=settings)
+    program = _PHASES[method](driver, x, manifold=scaled_manifold(manifold, x_scale), settings=settings)
     columns, handed = driver.run(program)
     assert columns is not None and not handed  # every rule is in the phases: no problem leaves them
     columns["x"] = columns["x"].reshape(batch, *shape)

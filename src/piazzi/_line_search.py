@@ -685,96 +685,54 @@ class _SearchEnded(Exception):
     """
 
 
-def hager_zhang_steps(
-    x: torch.Tensor,
+HZ_TRIAL = "trial"
+HZ_RESOLVED = "resolved"
+
+
+def hager_zhang_lengths(
     f_val: float,
-    g: torch.Tensor,
-    aux,
-    d: torch.Tensor,
+    gtd: float,
     t_init: float,
     t_max: float,
-    gtd: float,
-    used_memory: bool,
-    manifold,
     c1: float,
     c2: float,
     epsilon: float,
     max_ls: int,
-    retract,
-) -> Generator[torch.Tensor, tuple[torch.Tensor, Any, torch.Tensor], tuple]:
-    """Hager-Zhang line search: bracketing, secant steps and bisection with approximate Wolfe conditions.
+    dtype_eps: float,
+) -> Generator[tuple, Any, tuple[int, float, bool]]:
+    """The rules of the Hager-Zhang search on numbers: the step lengths to try, and which point it accepts.
 
-    A generator of plain steps, as :func:`wolfe_steps`: it yields each trial point and receives ``(f, aux, g)`` there.
-    A test drives it with a function; a solver relays it inside its requests.
-
-    Implements Algorithm 851 (CG_DESCENT) of Hager and Zhang (2006), in the form of
-    ``LineSearches.jl::HagerZhang`` (MIT licence, itself from Optim.jl): bracket (stages B0-B3),
-    then secant steps (S1-S4) with the bracket update (U0-U3) and bisection. A trial point is
-    accepted when it satisfies the Wolfe conditions with ``delta = c1`` and ``sigma = c2``, or the
-    approximate Wolfe conditions ``(2 c1 - 1) g.d <= g_t.d <= c2 g.d`` with ``f_t <= f + epsilon |f|``,
-    which stay meaningful where the loss differences are lost in rounding noise. Every trial
-    needs the gradient, so every evaluation is a value-and-gradient one.
-
-    As in the references, a point that satisfies the approximate conditions may be higher than
-    the starting value, by at most ``epsilon |f|``; ``epsilon=0`` makes the search monotone.
-
-    If the gradient is inconsistent with the values, so that a bracket end that must descend does
-    not, the search ends like a spent budget: it returns its best acceptable point, or fails.
-
-    Difference from the Julia code: the budget is a number of evaluations (``max_ls`` after the
-    first), enforced exactly. When the budget is spent, or no finite point is found, the best
-    evaluated point whose loss is at most ``f + epsilon |f|`` and which satisfies Armijo (or the
-    Wolfe conditions) is returned, else ``search_ok=False``. A non-finite value or slope shrinks
-    the step (first trial) or bisects towards the last good step (expansion).
-
-    Args:
-        x (Tensor): current flat iterate.
-        f_val (float): objective value at ``x``.
-        g (Tensor): gradient at ``x`` (flat, tangent coordinates).
-        aux: auxiliary output at ``x`` (returned if the search ends back at ``x``).
-        d (Tensor): search direction (flat, tangent coordinates).
-        t_init (float): initial step length.
-        t_max (float): largest step length (``max_step`` over the largest entry of ``d``).
-        gtd (float): directional derivative ``g . d`` at ``x`` (must be negative).
-        used_memory (bool): whether the direction came from L-BFGS memory (vs steepest descent).
-        manifold: manifold object or ``None``.
-        c1 (float): sufficient-decrease constant ``delta`` (``0 < c1 < min(c2, 1/2)``).
-        c2 (float): curvature constant ``sigma`` (``c1 < c2 < 1``).
-        epsilon (float): relative tolerance of the approximate Wolfe conditions.
-        max_ls (int): number of trial points after the first one.
-        retract: ``retract(manifold, x, delta)`` -> ``x_new``.
-
-    Returns:
-        tuple: ``(x_new, f_new, aux_new, g_new, t, x_first, first_unmoved, search_ok)``
+    A generator of questions about the line, which :func:`hager_zhang_steps` answers for one problem and the vectorised
+    phases of :func:`piazzi.hzcg` for each problem of a batch (``piazzi._hzcg.ConjugateGradientPhases``): it yields
+    ``(HZ_TRIAL, t)``, answered with the loss and the slope ``g_t^T d`` at the step ``t`` (floats), and
+    ``(HZ_RESOLVED, a, b)``, answered with whether the points at the steps ``a`` and ``b`` are within the resolution of
+    ``x`` (asked only once the steps themselves are not). It returns ``(i, t, ok)``: the index of the point it ends at
+    (``0`` for ``x``, ``k`` for its ``k``-th trial), its step, and whether it is acceptable. See
+    :func:`hager_zhang_steps` for the rules.
     """
     rho, gamma, psi3 = 5.0, 2.0 / 3.0, 0.1  # HZ's expansion factor, contraction test and shrink factor
-    dtype_eps = torch.finfo(g.dtype).eps
     phi_lim = f_val + epsilon * abs(f_val)
 
     # Every evaluated point; index 0 is the start.
     alphas, values, slopes = [0.0], [f_val], [gtd]
-    pts_x, pts_f, pts_aux, pts_g = [x], [torch.tensor(f_val, dtype=g.dtype, device=g.device)], [aux], [g]
 
-    def evaluate(t: float) -> Generator[torch.Tensor, Any, int]:
+    def evaluate(t: float) -> Generator[tuple, Any, int]:
         if len(alphas) - 1 > max_ls:
             raise _SearchEnded
-        x_t = retract(manifold, x, t * d)
-        f_t, aux_t, g_t = yield x_t
+        f_value, slope = yield HZ_TRIAL, t
         alphas.append(t)
-        f_value, slope = host_scalars(f_t, dot(g_t, d))
         values.append(f_value)
         slopes.append(slope)
-        pts_x.append(x_t)
-        pts_f.append(f_t)
-        pts_aux.append(aux_t)
-        pts_g.append(g_t)
         return len(alphas) - 1
 
     def finite(i: int) -> bool:
         return math.isfinite(values[i]) and math.isfinite(slopes[i])
 
-    def collapsed(a: float, b: float) -> bool:  # bracket below the resolution of t, or of x (entry by entry)
-        return b - a <= 2.2e-16 * abs(b) or _bracket_resolved(manifold, retract, x, d, a, b)
+    def collapsed(a: float, b: float) -> Generator[tuple, Any, bool]:
+        # bracket below the resolution of t, or of x (entry by entry)
+        if b - a <= 2.2e-16 * abs(b):
+            return True
+        return (yield HZ_RESOLVED, a, b)
 
     def satisfies_wolfe(i: int) -> bool:
         t, f_t, df_t = alphas[i], values[i], slopes[i]
@@ -792,9 +750,8 @@ def hager_zhang_steps(
             and (values[i] <= f_val + c1 * t * gtd or satisfies_wolfe(i))
         )
 
-    def result(i: int):
-        ok = acceptable(i)
-        return pts_x[i], pts_f[i], pts_aux[i], pts_g[i], alphas[i], x_first, first_unmoved, ok
+    def result(i: int) -> tuple[int, float, bool]:
+        return i, alphas[i], acceptable(i)
 
     def secant(ia: int, ib: int) -> float:
         den = slopes[ib] - slopes[ia]
@@ -802,10 +759,10 @@ def hager_zhang_steps(
             return math.nan
         return (alphas[ia] * slopes[ib] - alphas[ib] * slopes[ia]) / den
 
-    def bisect(ia: int, ib: int) -> Generator[torch.Tensor, Any, tuple[int, int, bool]]:
+    def bisect(ia: int, ib: int) -> Generator[tuple, Any, tuple[int, int, bool]]:
         # HZ, stage U3 with theta = 1/2: returns (ia, ib, wolfe found at ib)
         a, b = alphas[ia], alphas[ib]
-        while not collapsed(a, b):
+        while not (yield from collapsed(a, b)):
             mid = 0.5 * (a + b)
             im = yield from evaluate(mid)
             if satisfies_wolfe(im):
@@ -818,7 +775,7 @@ def hager_zhang_steps(
                 b, ib = mid, im
         return ia, ib, False
 
-    def update(ia: int, ib: int, ic: int) -> Generator[torch.Tensor, Any, tuple[int, int, bool]]:  # HZ, U0-U3
+    def update(ia: int, ib: int, ic: int) -> Generator[tuple, Any, tuple[int, int, bool]]:  # HZ, U0-U3
         a, b, c = alphas[ia], alphas[ib], alphas[ic]
         if not a < c < b:  # only a point strictly inside can narrow the bracket
             return ia, ib, False
@@ -828,7 +785,7 @@ def hager_zhang_steps(
             return ic, ib, False
         return (yield from bisect(ia, ic))
 
-    def secant2(ia: int, ib: int) -> Generator[torch.Tensor, Any, tuple[bool, int, int]]:
+    def secant2(ia: int, ib: int) -> Generator[tuple, Any, tuple[bool, int, int]]:
         # HZ, stages S1-S4: returns (wolfe found, iA, iB)
         if not slopes[ia] < 0.0:  # the bracket invariant: inaccurate gradients can break it
             raise _SearchEnded
@@ -855,14 +812,10 @@ def hager_zhang_steps(
                 return True, i_b, i_b
         return False, i_a, i_b
 
-    x_first: torch.Tensor | None = None
-    first_unmoved = False
     try:
         # ---- first trial: shrink while the value or slope is not finite ----
         c = min(t_init, t_max)
         ic = yield from evaluate(c)
-        x_first = pts_x[ic] if math.isfinite(values[ic]) else None
-        first_unmoved = used_memory and x_first is not None and unmoved(manifold, x, x_first)
         for _ in range(math.ceil(-math.log2(dtype_eps))):
             if finite(ic):
                 break
@@ -906,7 +859,7 @@ def hager_zhang_steps(
         # ---- secant steps and bisection inside the bracket (HZ, stages L1-L3) ----
         while True:
             a, b = alphas[ia], alphas[ib]
-            if collapsed(a, b):
+            if (yield from collapsed(a, b)):
                 return result(ia)
             found, i_a, i_b = yield from secant2(ia, ib)
             if found:
@@ -927,6 +880,95 @@ def hager_zhang_steps(
     # Budget spent, or no finite point: the best acceptable point, if any.
     best = min((i for i in range(1, len(alphas)) if acceptable(i)), key=lambda i: values[i], default=None)
     return result(best if best is not None else min(1, len(alphas) - 1))
+
+
+def hager_zhang_steps(
+    x: torch.Tensor,
+    f_val: float,
+    g: torch.Tensor,
+    aux,
+    d: torch.Tensor,
+    t_init: float,
+    t_max: float,
+    gtd: float,
+    used_memory: bool,
+    manifold,
+    c1: float,
+    c2: float,
+    epsilon: float,
+    max_ls: int,
+    retract,
+) -> Generator[torch.Tensor, tuple[torch.Tensor, Any, torch.Tensor], tuple]:
+    """Hager-Zhang line search: bracketing, secant steps and bisection with approximate Wolfe conditions.
+
+    A generator of plain steps, as :func:`wolfe_steps`: it yields each trial point and receives ``(f, aux, g)`` there.
+    A test drives it with a function; a solver relays it inside its requests. The rules are those of
+    :func:`hager_zhang_lengths`, which works on numbers: this generator answers its questions for one problem.
+
+    Implements Algorithm 851 (CG_DESCENT) of Hager and Zhang (2006), in the form of
+    ``LineSearches.jl::HagerZhang`` (MIT licence, itself from Optim.jl): bracket (stages B0-B3),
+    then secant steps (S1-S4) with the bracket update (U0-U3) and bisection. A trial point is
+    accepted when it satisfies the Wolfe conditions with ``delta = c1`` and ``sigma = c2``, or the
+    approximate Wolfe conditions ``(2 c1 - 1) g.d <= g_t.d <= c2 g.d`` with ``f_t <= f + epsilon |f|``,
+    which stay meaningful where the loss differences are lost in rounding noise. Every trial
+    needs the gradient, so every evaluation is a value-and-gradient one.
+
+    As in the references, a point that satisfies the approximate conditions may be higher than
+    the starting value, by at most ``epsilon |f|``; ``epsilon=0`` makes the search monotone.
+
+    If the gradient is inconsistent with the values, so that a bracket end that must descend does
+    not, the search ends like a spent budget: it returns its best acceptable point, or fails.
+
+    Difference from the Julia code: the budget is a number of evaluations (``max_ls`` after the
+    first), enforced exactly. When the budget is spent, or no finite point is found, the best
+    evaluated point whose loss is at most ``f + epsilon |f|`` and which satisfies Armijo (or the
+    Wolfe conditions) is returned, else ``search_ok=False``. A non-finite value or slope shrinks
+    the step (first trial) or bisects towards the last good step (expansion).
+
+    Args:
+        x (Tensor): current flat iterate.
+        f_val (float): objective value at ``x``.
+        g (Tensor): gradient at ``x`` (flat, tangent coordinates).
+        aux: auxiliary output at ``x`` (returned if the search ends back at ``x``).
+        d (Tensor): search direction (flat, tangent coordinates).
+        t_init (float): initial step length.
+        t_max (float): largest step length (``max_step`` over the largest entry of ``d``).
+        gtd (float): directional derivative ``g . d`` at ``x`` (must be negative).
+        used_memory (bool): whether the direction came from L-BFGS memory (vs steepest descent).
+        manifold: manifold object or ``None``.
+        c1 (float): sufficient-decrease constant ``delta`` (``0 < c1 < min(c2, 1/2)``).
+        c2 (float): curvature constant ``sigma`` (``c1 < c2 < 1``).
+        epsilon (float): relative tolerance of the approximate Wolfe conditions.
+        max_ls (int): number of trial points after the first one.
+        retract: ``retract(manifold, x, delta)`` -> ``x_new``.
+
+    Returns:
+        tuple: ``(x_new, f_new, aux_new, g_new, t, x_first, first_unmoved, search_ok)``
+    """
+    pts_x, pts_f, pts_aux, pts_g = [x], [torch.tensor(f_val, dtype=g.dtype, device=g.device)], [aux], [g]
+    x_first: torch.Tensor | None = None
+    first_unmoved = False
+    rules = hager_zhang_lengths(f_val, gtd, t_init, t_max, c1, c2, epsilon, max_ls, torch.finfo(g.dtype).eps)
+    answer: Any = None
+    while True:
+        try:
+            question = rules.send(answer)
+        except StopIteration as stop:
+            i, t, ok = stop.value
+            return pts_x[i], pts_f[i], pts_aux[i], pts_g[i], t, x_first, first_unmoved, ok
+        if question[0] == HZ_RESOLVED:
+            answer = _bracket_resolved(manifold, retract, x, d, question[1], question[2])
+            continue
+        x_t = retract(manifold, x, question[1] * d)
+        f_t, aux_t, g_t = yield x_t
+        answer = f_value, _ = host_scalars(f_t, dot(g_t, d))
+        pts_x.append(x_t)
+        pts_f.append(f_t)
+        pts_aux.append(aux_t)
+        pts_g.append(g_t)
+        if len(pts_x) == 2:  # the first trial
+            x_first = x_t if math.isfinite(f_value) else None
+            first_unmoved = used_memory and x_first is not None and unmoved(manifold, x, x_first)
 
 
 def curvature_steps(

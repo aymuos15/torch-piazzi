@@ -30,6 +30,7 @@ from ._stopping import (
     gradient_verdict,
     maximum,
     minimum,
+    over,
     relative_step_small,
     rounding_noise,
     start_verdict,
@@ -73,14 +74,6 @@ def _choose(condition: Any, a: Any, b: Any) -> Any:
     return a if condition else b
 
 
-def _over(a: float, b: Any) -> Any:
-    """``a / b`` for a float ``a``, rounded as a Python division also for a tensor ``b``.
-
-    PyTorch computes ``float / tensor`` as ``float * tensor.reciprocal()``, which can round differently.
-    """
-    return torch.full_like(b, a) / b if isinstance(b, torch.Tensor) else a / b
-
-
 def not_descent(gtd: Any, norms: Any, eps: float) -> Any:
     """Whether a direction ``d`` with slope ``gtd = g.d`` does not descend.
 
@@ -98,8 +91,8 @@ def first_step(lr: float, used_memory: Any, g_sum: Any, d_max: Any, max_step: fl
     ``lr``, times ``min(1, 1 / |g|_1)`` without curvature pairs (``g_sum``), capped so that no coordinate moves more
     than ``max_step`` (``d_max``, the max-norm of ``d``).
     """
-    t = _choose(used_memory, lr, lr * minimum(1.0, _over(1.0, maximum(g_sum, 1e-12))))
-    return minimum(t, _over(max_step, maximum(d_max, 1e-12)))
+    t = _choose(used_memory, lr, lr * minimum(1.0, over(1.0, maximum(g_sum, 1e-12))))
+    return minimum(t, over(max_step, maximum(d_max, 1e-12)))
 
 
 def search_verdict(
