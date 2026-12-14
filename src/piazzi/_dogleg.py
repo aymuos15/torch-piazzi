@@ -222,8 +222,8 @@ def rejection_verdict(
 class DoglegResume:
     """The state of a dog-leg run without bounds at the start of an iteration, from which it continues.
 
-    What the vectorised phases of a batched run (:class:`DoglegPhases`) hand to the generator of a
-    problem that meets a rule they leave to it: the run continues from there, as the uninterrupted generator would have.
+    What the vectorised phases of a batched run (:class:`DoglegPhases`) hand to the generator of a problem that meets a
+    rule they leave to it: the run continues from there, as the uninterrupted generator would have.
 
     Attributes:
         loop (Resume): the state of the trust-region loop.
@@ -760,7 +760,6 @@ def dogleg(
                     gn_x = retract(manifold, x, transfer(d_gn, x.device, x.dtype))
                     self.gn_unmoved = unmoved(manifold, x, gn_x)
                 gn_unmoved = self.gn_unmoved
-                gn_small = step_small(d_gn, x, manifold, step_tol, xtol)
             # The last verdict: the trial was the Gauss-Newton step itself, inside the region, and that step, the
             # estimate of the distance to the minimiser, is below step_tol: the evidence that ends a run after an
             # accepted step, here at the current point, which is checked. Without it, every later trial was the same
@@ -768,6 +767,10 @@ def dogleg(
             # minimiser whose Gauss-Newton step (1e-9) raised the loss by 2.8e-18 against a noise of 2.6e-18 and a
             # prediction of 3.3e-18, "too many rejected steps in a row", unconverged.
             gn_trial = not trial.clipped and model.took_gn
+            # Read only for a rejected Gauss-Newton trial: not worth a device read (and with xtol, a retraction) else.
+            if measured and gn_trial:
+                assert d_gn is not None  # measured
+                gn_small = step_small(d_gn, x, manifold, step_tol, xtol)
             gn_pred = model.gn_pred if model.gn_pred is not None else 0.0
             code = rejection_verdict(stalled, measured, gn_unmoved, gn_pred, gn_trial, gn_small, fn, f_val, trial.dtype)
             return True, ((True, REJECTION_VERDICTS[code]) if code else None)
@@ -972,9 +975,8 @@ class DoglegPhases(TrustRegionPhases):
         return rows.take(self.state.full_first)
 
     def _judged(self, rows, accepted):
-        if (
-            self.first_trial == "auto"
-        ):  # bet on the full system after a first trial that was accepted, else on the value
+        # Bet on the full system after a first trial that was accepted, else on the value.
+        if self.first_trial == "auto":
             first = rows.take(self.rejected.rejections) == 0
             rows.where(first).put(self.state.full_first, accepted[first])
 

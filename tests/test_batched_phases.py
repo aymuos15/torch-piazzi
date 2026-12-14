@@ -365,3 +365,21 @@ def test_dogleg_without_a_gauss_newton_step_takes_the_cauchy_step():
     b = piazzi.least_squares_system_batched(system, x0, method="dogleg", max_iter=6, vectorised=True)
     same_runs(a, b)
     assert set(b.message) == {"max_iter reached"}
+
+
+def test_dogleg_hands_a_singular_solve_to_its_generator(hand_offs):
+    """A zero curvature with a float32 solve: the ridge (1e-8 times the smallest float32) rounds to zero, the
+    Gauss-Newton solve is exactly singular, and the phases hand the problem to its generator, whose dense solve raises
+    the LinAlgError of a single run."""
+
+    def system(x):
+        return x.sum(-1), torch.ones_like(x), torch.zeros(len(x), 2, 2, dtype=x.dtype)
+
+    x0 = torch.arange(32, dtype=torch.float64).reshape(16, 2)
+    options = {"method": "dogleg", "solve_dtype": torch.float32}
+    with pytest.raises(torch.linalg.LinAlgError) as alone:
+        piazzi.least_squares_system_batched(system, x0, vectorised=False, **options)
+    with pytest.raises(torch.linalg.LinAlgError) as phases:
+        piazzi.least_squares_system_batched(system, x0, vectorised=True, **options)
+    assert str(phases.value) == str(alone.value)
+    assert hand_offs["n"] >= 1

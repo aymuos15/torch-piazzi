@@ -593,13 +593,14 @@ def least_squares_system_batched(
             problems at the same stage advance together in tensor operations (the linear solves in one batched LU, the
             trial steps, the acceptance tests, the damping or radius updates and the stopping tests), with the rules
             of a single run, and a problem that meets a rule that the phases leave to its generator (a failed solve, a
-            repeated trial point, the evidence at a minimiser) continues there from where it was, with nothing
-            evaluated twice. This removes most of the per-problem Python work, which matters when the evaluations are
-            cheap. The phases cover ``lm`` and traditional ``dogleg`` in the ellipsoid, without bounds, ``callback``,
-            ``verbose`` or ``has_aux``, with a shared ``manifold`` and ``x_scale``, the default dense linear solver
-            and the state on the CPU. ``"auto"`` uses them
-            when they cover the run and there are at least 16 problems; ``True`` requires them (a run that they do not
-            cover raises a :class:`ValueError`); ``False`` runs every problem in its generator. Default: ``"auto"``
+            repeated trial point, and for ``lm`` the evidence at a minimiser that needs a Gauss-Newton solve, which
+            dog-leg's phases weigh themselves) continues there from where it was, with nothing evaluated twice. This
+            removes most of the per-problem Python work, which matters when the evaluations are cheap. The phases
+            cover ``lm`` and traditional ``dogleg`` in the ellipsoid, without bounds, ``callback``, ``verbose`` or
+            ``has_aux``, with a shared ``manifold`` and ``x_scale``, the default dense linear solver and the state on
+            the CPU. ``"auto"`` uses them when they cover the run and there are at least 16 problems; ``True`` requires
+            them (a run that they do not cover raises a :class:`ValueError`); ``False`` runs every problem in its
+            generator. Default: ``"auto"``
         **kwargs: other keyword arguments of the method's solver, :func:`piazzi.gauss_newton`, :func:`piazzi.dogleg` or
             :func:`piazzi.trf` (``max_iter``, ``step_tol``, ``tau``, ``damping``, ...), applied to every problem. A
             ``linear_solver`` that works on ``J`` or ``r`` (``"qr"``, ``"lsmr"``) is refused: the system gives the
