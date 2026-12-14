@@ -57,11 +57,11 @@ Each problem's solver state is kept on `state_device`, the CPU by default, in th
 
 The per-problem decisions read each problem's small tensors one at a time, which on an accelerator waits for the device at every read. `state_device` keeps the state elsewhere than the device of `x0`, where the user's function runs, as `solve_device` does for the normal equations; it must support the dtype of `x0` (MPS has no float64). On the exponential fits below on MPS in float32, keeping the state on MPS rather than the CPU made `lm` 7.6 to 10 times slower (512 and 2,048 problems) and `trf` 6.1 to 7.6 times slower, so the CPU is the default; a device whose small reads cost less, or problems with a larger state, may balance differently.
 
-### Vectorised phases of Levenberg-Marquardt
+### Vectorised phases of Levenberg-Marquardt and dog-leg
 
-For `method="lm"`, the per-problem Python work can go too. With `vectorised=True`, or by default (`"auto"`) from 16 problems, the problems that are at the same stage advance together in tensor operations on one entry per problem: the damped solves in one batched LU, the trial points, the acceptance test, the damping update and the stopping tests. These are the rules of a single run, written once for numbers and for tensors, not a second Levenberg-Marquardt. The phases leave the rare rules to the generators: a failed solve, a Marquardt damping beyond the largest number of the solve dtype (which the generator rescales), a step that does not move `x` or repeats the last rejected point, the evidence at a minimiser that needs a Gauss-Newton step, and the noise-floor verdicts. A problem that meets one of them is handed to its generator, which resumes at the start of that iteration with the step and the evaluations that the phases made, so nothing is evaluated twice, and runs the problem to its end. On the tests' batches of 64 fits, in float32 and float64, every problem takes its generator's path bit for bit, hand-offs included.
+For `method="lm"` and `method="dogleg"`, the trust-region methods, the per-problem Python work can go too. With `vectorised=True`, or by default (`"auto"`) from 16 problems, the problems that are at the same stage advance together in tensor operations on one entry per problem: the linear solves in one batched LU, the trial points, the acceptance test, the damping or radius update and the stopping tests. These are the rules of a single run, written once for numbers and for tensors, not a second solver: the trust-region loop once for both methods, and each method's own step and update. Dog-leg solves once per new point (its Gauss-Newton step, with the ridge raised where the solve gives no descent step) and, after a rejection, cuts the same path through the Cauchy and Gauss-Newton points at the smaller radius, for every problem at once. The phases leave the rare rules to the generators: a failed solve, a Marquardt damping beyond the largest number of the solve dtype (which the generator rescales), a step that does not move `x` or repeats the last rejected point, and, for `lm`, the evidence at a minimiser that needs a Gauss-Newton step of its own and the noise-floor verdicts (dog-leg's need no solve, and the phases reach them themselves). A problem that meets one of them is handed to its generator, which resumes at the start of that iteration with the evaluations that the phases made, so nothing is evaluated twice, and runs the problem to its end. On the tests' batches of 64 fits, in float32 and float64, with and without a `value_fun`, every problem takes its generator's path bit for bit, hand-offs included.
 
-The phases cover `lm` without bounds, `callback`, `verbose` or `has_aux`, with a manifold and an `x_scale` shared by all problems, the default dense linear solver and the state on the CPU. Any other run uses the generators, and `vectorised=True` then raises a {class}`ValueError` that says why. `vectorised=False` always uses the generators. Below about 16 problems, the fixed cost of a round's tensor operations outweighs the per-problem work that they save.
+The phases cover `lm` and traditional `dogleg` in the ellipsoid (not `dogleg_type="subspace"` or `region="box"`), without bounds, `callback`, `verbose` or `has_aux`, with a manifold and an `x_scale` shared by all problems, the default dense linear solver and the state on the CPU. Any other run uses the generators, and `vectorised=True` then raises a {class}`ValueError` that says why. `vectorised=False` always uses the generators. Below about 16 problems, the fixed cost of a round's tensor operations outweighs the per-problem work that they save.
 
 Batched products and reductions can round differently from one problem at a time, and the result of a batched kernel can depend on how many rows share the call. A problem solved in a batch can then differ from its single-problem run in the last bits, and its path can diverge near a tolerance (an extra iteration, a different verdict). Compare batched results with single-problem ones to a tolerance, and rate-based tests by their failure rates, not by seeds.
 
@@ -103,6 +103,19 @@ The `lm` rows of these two tables are the generators (`vectorised=False`, the on
 | CPU, float64, autodiff | 2,048 | 944 | 20.7 | 45.6 | |
 | MPS, float32 | 512 | 312 | 107 | 2.9 | 192 |
 | MPS, float32 | 2,048 | 1,079 | 269 | 4.0 | 209 |
+
+The phases of `dogleg` on the same fits, measured in another session, with `lm`'s measured alongside (the machine ran slower than for the table above: `lm`'s phases took 10.4 and 18.6 ms on 512 and 2,048 problems, the same on `main` before dog-leg's phases):
+
+| Method | Device, dtype | Jacobian | Problems | Generators (ms) | Phases (ms) | Speed-up |
+|---|---|---|---:|---:|---:|---:|
+| `dogleg` | CPU, float64 | analytic | 16 | 9.0 | 5.3 | 1.7 |
+| `dogleg` | CPU, float64 | analytic | 512 | 284 | 11.9 | 23.9 |
+| `dogleg` | CPU, float64 | analytic | 2,048 | 1,257 | 21.4 | 58.7 |
+| `dogleg` | CPU, float64 | autodiff | 2,048 | 1,197 | 23.3 | 51.3 |
+| `dogleg` | MPS, float32 | analytic | 512 | 355 | 108 | 3.3 |
+| `dogleg` | MPS, float32 | analytic | 2,048 | 1,288 | 228 | 5.6 |
+| `lm` | CPU, float64 | analytic | 2,048 | 776 | 20.8 | 37.2 |
+| `lm` | MPS, float32 | analytic | 2,048 | 904 | 257 | 3.5 |
 
 On the float32 registrations, the phases take 0.41 to 0.51 s per 1,000 problems on the CPU and on MPS, against 1.27 to 1.39 s for the generators (2.6 to 3.1 times faster, with no problem off its minimiser either way): there the autodiff evaluations on SE(3) are most of the time.
 

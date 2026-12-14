@@ -1,7 +1,8 @@
-"""The vectorised phases of batched Levenberg-Marquardt, against the problems' generators.
+"""The vectorised phases of batched Levenberg-Marquardt and dog-leg, against the problems' generators.
 
 With ``vectorised=True`` the problems advance together in tensor operations, and a problem that meets a rule that the
-phases leave to its generator is handed to it, resumed where it was (``piazzi._batch_driver``). Each problem must then
+phases leave to its generator is handed to it, resumed where it was (``piazzi._batch_driver``,
+``piazzi._trust_region_phases``). Each problem must then
 take the path that its generator takes in a batched run without the phases (``vectorised=False``): on the small problems
 here, whose batched reductions round as the generator's do, the same path bit for bit, hand-offs included.
 """
@@ -21,24 +22,43 @@ from test_batched_least_squares import (
 
 import piazzi
 import piazzi._batched as batched
+import piazzi._dogleg as dl
 import piazzi._levenberg_marquardt as lm
+import piazzi._trust_region_phases
 
-# The settings each comparison runs: the defaults, Marquardt damping, a far damping and none, and xtol in place of
-# step_tol (the batched relative step test against a single run's).
-OPTIONS = [{}, {"damping": "marquardt"}, {"tau": 1e-14}, {"tau": 0.0}, {"xtol": 1e-6, "step_tol": 0.0}]
+# The settings each comparison runs. For lm: the defaults, Marquardt damping, a far damping and none, and xtol in place
+# of step_tol (the batched relative step test against a single run's). For dogleg: the defaults, Marquardt scaling,
+# each first_trial, a small initial radius (many rejections, each a cut of the same path), every gain accepted, xtol.
+OPTIONS = [
+    *({"method": "lm", **o} for o in ({}, {"damping": "marquardt"}, {"tau": 1e-14}, {"tau": 0.0})),
+    *(
+        {"method": "dogleg", **o}
+        for o in (
+            {},
+            {"damping": "marquardt"},
+            {"first_trial": "value"},
+            {"first_trial": "system"},
+            {"initial_radius": 1e-4},
+            {"min_gain": 0.0},
+        )
+    ),
+    *({"method": m, "xtol": 1e-6, "step_tol": 0.0} for m in ("lm", "dogleg")),
+]
+METHODS = ["lm", "dogleg"]
 
 
 @pytest.fixture
 def hand_offs(monkeypatch):
     """The number of problems that the phases hand to their generators."""
     count = collections.Counter()
+    for module, name in ((lm, "LevenbergMarquardtResume"), (dl, "DoglegResume")):
 
-    class Counted(lm.LevenbergMarquardtResume):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            count["n"] += 1
+        class Counted(getattr(module, name)):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                count["n"] += 1
 
-    monkeypatch.setattr(lm, "LevenbergMarquardtResume", Counted)
+        monkeypatch.setattr(module, name, Counted)
     return count
 
 
@@ -60,13 +80,36 @@ def test_each_problem_takes_its_generators_path(options, dtype, noise, hand_offs
 
 def test_problems_handed_off_continue_as_their_generators(hand_offs):
     """Noisy float32 fits end on the evidence at a minimiser ("step below the resolution of x", the noise-floor
-    verdicts), which the generators weigh: those problems leave the phases and finish as their generators."""
+    verdicts), which LM's generators weigh with solves of their own: those problems leave the phases and finish as
+    their generators."""
     x0, args = exponential_batch(64, dtype=torch.float32, noise=0.01)
     a = piazzi.least_squares_batched(exponential, x0, args=args, jac=exponential_jac, vectorised=False)
     b = piazzi.least_squares_batched(exponential, x0, args=args, jac=exponential_jac, vectorised=True)
     same_runs(a, b)
     assert hand_offs["n"] >= 10
     assert "step below the resolution of x" in b.message
+
+
+def test_dogleg_ends_on_the_evidence_at_a_minimiser_in_the_phases(monkeypatch):
+    """Dog-leg's verdicts after a rejection need no solve (rejection_verdict, shared with the generator): noisy float32
+    fits end on them in the phases, as their generators would, and a problem leaves the phases only before its trial
+    is evaluated (a step that does not move x), never with an evaluation to hand on."""
+    stages = []
+    original = piazzi._trust_region_phases.TrustRegionPhases._hand_off
+
+    def hand_off(self, rows, *, step_known):
+        stages.extend(self.stage[rows.idx].tolist())
+        return original(self, rows, step_known=step_known)
+
+    monkeypatch.setattr(piazzi._trust_region_phases.TrustRegionPhases, "_hand_off", hand_off)
+    x0, args = exponential_batch(64, dtype=torch.float32, noise=0.01)
+    options = {"args": args, "jac": exponential_jac, "method": "dogleg"}
+    a = piazzi.least_squares_batched(exponential, x0, vectorised=False, **options)
+    b = piazzi.least_squares_batched(exponential, x0, vectorised=True, **options)
+    same_runs(a, b)
+    verdicts = set(dl.REJECTION_VERDICTS.values())
+    assert sum(message in verdicts for message in b.message) > len(stages)
+    assert set(stages) <= {piazzi._trust_region_phases._STEP}
 
 
 def test_a_failed_solve_is_handed_off(hand_offs):
@@ -123,34 +166,39 @@ def test_the_phases_make_the_evaluations_of_the_generators(options, hand_offs):
     assert hand_offs["n"] >= 1
 
 
-def test_without_value_fun_every_trial_is_a_system():
+@pytest.mark.parametrize("options", [{"tau": 1e-14}, {"method": "dogleg", "first_trial": "value"}], ids=str)
+def test_without_value_fun_every_trial_is_a_system(options):
     x0, args = exponential_batch(16, noise=0.01)
-    a = piazzi.least_squares_system_batched(exponential_system, x0, args=args, tau=1e-14, vectorised=False)
-    b = piazzi.least_squares_system_batched(exponential_system, x0, args=args, tau=1e-14, vectorised=True)
+    a = piazzi.least_squares_system_batched(exponential_system, x0, args=args, vectorised=False, **options)
+    b = piazzi.least_squares_system_batched(exponential_system, x0, args=args, vectorised=True, **options)
     same_runs(a, b)
     assert b.n_fun.sum() == 0
 
 
-def test_calls_split_by_max_batch_give_the_same_runs():
+@pytest.mark.parametrize("method", METHODS)
+def test_calls_split_by_max_batch_give_the_same_runs(method):
     x0, args = exponential_batch(20, noise=0.01)
-    a = piazzi.least_squares_batched(exponential, x0, args=args, vectorised=True)
-    b = piazzi.least_squares_batched(exponential, x0, args=args, vectorised=True, max_batch=3)
+    a = piazzi.least_squares_batched(exponential, x0, args=args, method=method, vectorised=True)
+    b = piazzi.least_squares_batched(exponential, x0, args=args, method=method, vectorised=True, max_batch=3)
     same_runs(a, b)
 
 
-def test_stopping_rules_of_the_phases():
-    """A non-finite start, max_iter, ftol and gtol, decided in the phases, as the generators decide them."""
+@pytest.mark.parametrize("method", METHODS)
+def test_stopping_rules_of_the_phases(method):
+    """A non-finite start, max_iter, ftol, gtol and max_rejections, decided in the phases, as the generators decide."""
     x0, args = exponential_batch(16, noise=0.01)
     x0[3] = float("nan")
-    for options in ({"max_iter": 2}, {"ftol": 1e-3}, {"gtol": 1e-2}, {"max_rejections": 1, "tau": 1e-14}):
-        a = piazzi.least_squares_batched(exponential, x0, args=args, vectorised=False, **options)
-        b = piazzi.least_squares_batched(exponential, x0, args=args, vectorised=True, **options)
+    far = {"tau": 1e-14} if method == "lm" else {"initial_radius": 1e3}
+    for options in ({"max_iter": 2}, {"ftol": 1e-3}, {"gtol": 1e-2}, {"max_rejections": 1, **far}):
+        a = piazzi.least_squares_batched(exponential, x0, args=args, method=method, vectorised=False, **options)
+        b = piazzi.least_squares_batched(exponential, x0, args=args, method=method, vectorised=True, **options)
         assert [path(a.row(i)) for i in range(16)] == [path(b.row(i)) for i in range(16)], options
         assert torch.equal(a.x.isnan(), b.x.isnan())
         torch.testing.assert_close(a.x[~a.x.isnan()], b.x[~b.x.isnan()], rtol=0, atol=0)
 
 
-def test_registration_on_se3_with_a_shared_x_scale():
+@pytest.mark.parametrize("method", METHODS)
+def test_registration_on_se3_with_a_shared_x_scale(method):
     """A manifold (the batched plus of SE(3)) and a shared x_scale: the phases take each problem to its minimiser."""
     gen = torch.Generator().manual_seed(1)
     B = 12
@@ -168,7 +216,7 @@ def test_registration_on_se3_with_a_shared_x_scale():
 
     x0 = torch.eye(4, dtype=torch.float64).expand(B, 4, 4).clone()
     scale = torch.tensor([1.0, 1.0, 1.0, 0.5, 0.5, 0.5], dtype=torch.float64)
-    options = {"manifold": piazzi.SE3(), "x_scale": scale, "args": (points, moved)}
+    options = {"manifold": piazzi.SE3(), "x_scale": scale, "args": (points, moved), "method": method}
     a = piazzi.least_squares_batched(residuals, x0, vectorised=False, **options)
     b = piazzi.least_squares_batched(residuals, x0, vectorised=True, **options)
     assert b.converged.all() and a.message == b.message
@@ -176,21 +224,27 @@ def test_registration_on_se3_with_a_shared_x_scale():
     torch.testing.assert_close(b.x, a.x, atol=1e-12, rtol=0)
 
 
-def test_auto_runs_the_phases_from_sixteen_problems(monkeypatch):
+@pytest.mark.parametrize("method", METHODS)
+def test_auto_runs_the_phases_from_sixteen_problems(method, monkeypatch):
     calls = []
-    original = batched._lm_in_phases
-    monkeypatch.setattr(batched, "_lm_in_phases", lambda *a, **k: calls.append(1) or original(*a, **k))
+    original = batched._in_phases
+    monkeypatch.setattr(batched, "_in_phases", lambda *a, **k: calls.append(1) or original(*a, **k))
     for batch, expected in ((15, 0), (16, 1)):
         calls.clear()
         x0, args = exponential_batch(batch)
-        piazzi.least_squares_batched(exponential, x0, args=args)
+        piazzi.least_squares_batched(exponential, x0, args=args, method=method)
         assert len(calls) == expected
 
 
 @pytest.mark.parametrize(
     ("options", "match"),
     [
-        ({"method": "dogleg"}, "method='dogleg'"),
+        ({"method": "gn"}, "method='gn': they cover 'lm' and 'dogleg'"),
+        ({"method": "trf"}, "method='trf'"),
+        ({"method": "dogleg", "dogleg_type": "subspace"}, "dogleg_type='subspace'"),
+        ({"method": "dogleg", "region": "box"}, "region='box'"),
+        ({"method": "dogleg", "bounds": (0.0, 5.0)}, "bounds"),
+        ({"method": "dogleg", "linear_solver": "cg"}, "linear solver"),
         ({"bounds": (0.0, 5.0)}, "bounds"),
         ({"callback": lambda info: None}, "callback"),
         ({"verbose": True}, "callback or verbose"),
@@ -214,12 +268,13 @@ def test_the_checks_of_a_single_run_come_first():
         piazzi.least_squares_batched(exponential, x0, args=args, vectorised="yes")
 
 
-def test_max_iter_ends_a_run_before_the_new_model_is_checked():
+@pytest.mark.parametrize("method", METHODS)
+def test_max_iter_ends_a_run_before_the_new_model_is_checked(method):
     """A step accepted on the last iteration ends the run on max_iter, as in the generator's loop, which never checks
     that point's gradient: the phases reported "gradient below gtol" (converged) there."""
     x0, args = exponential_batch(16, noise=0.01)
     for max_iter in range(1, 8):
-        options = {"max_iter": max_iter, "gtol": 1e-4, "step_tol": 1e-14}
+        options = {"max_iter": max_iter, "gtol": 1e-4, "step_tol": 1e-14, "method": method}
         a = piazzi.least_squares_batched(exponential, x0, args=args, jac=exponential_jac, vectorised=False, **options)
         b = piazzi.least_squares_batched(exponential, x0, args=args, jac=exponential_jac, vectorised=True, **options)
         same_runs(a, b)
@@ -274,3 +329,39 @@ def test_vectorised_takes_a_bool_or_auto(vectorised):
     x0, args = exponential_batch(16)
     with pytest.raises(ValueError, match="vectorised must be"):
         piazzi.least_squares_batched(exponential, x0, args=args, vectorised=vectorised)
+
+
+def test_dogleg_with_an_indefinite_curvature_raises_its_ridge_as_its_generator():
+    """A double well, 0.5 x0^2 - 0.5 x1^2 + 0.25 x1^4, with its exact (indefinite near x1 = 0) Hessian: a negative
+    diagonal entry takes the mean magnitude as its ridge unit, the ridge is raised where the solve gives no descent
+    step (up to MAX_MU, beyond which only the Cauchy step is left), and a direction of non-positive curvature takes the
+    steepest-descent step to the boundary, in the phases as in the generators."""
+
+    def system(x):
+        x0, x1 = x[:, 0], x[:, 1]
+        loss = 0.5 * x0**2 - 0.5 * x1**2 + 0.25 * x1**4
+        g = torch.stack([x0, -x1 + x1**3], dim=-1)
+        H = torch.diag_embed(torch.stack([torch.ones_like(x0), -1.0 + 3.0 * x1**2], dim=-1))
+        return loss, g, H
+
+    gen = torch.Generator().manual_seed(3)
+    x0 = torch.randn(32, 2, generator=gen, dtype=torch.float64) * torch.tensor([1.0, 0.1], dtype=torch.float64)
+    for options in ({}, {"damping": "marquardt"}, {"initial_radius": 10.0}):
+        a = piazzi.least_squares_system_batched(system, x0, method="dogleg", vectorised=False, **options)
+        b = piazzi.least_squares_system_batched(system, x0, method="dogleg", vectorised=True, **options)
+        same_runs(a, b)
+        assert b.converged.all()
+
+
+def test_dogleg_without_a_gauss_newton_step_takes_the_cauchy_step():
+    """A zero curvature: every Gauss-Newton solve is non-finite up to MAX_MU, and each step is the steepest descent to
+    the boundary, the radius growing after each accepted one."""
+
+    def system(x):
+        return x.sum(-1), torch.ones_like(x), torch.zeros(len(x), 2, 2, dtype=x.dtype)
+
+    x0 = torch.arange(32, dtype=torch.float64).reshape(16, 2)
+    a = piazzi.least_squares_system_batched(system, x0, method="dogleg", max_iter=6, vectorised=False)
+    b = piazzi.least_squares_system_batched(system, x0, method="dogleg", max_iter=6, vectorised=True)
+    same_runs(a, b)
+    assert set(b.message) == {"max_iter reached"}

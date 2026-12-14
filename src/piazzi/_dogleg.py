@@ -5,13 +5,15 @@ Modelled on Ceres Solver's ``DoglegStrategy`` (``internal/ceres/dogleg_strategy.
 is a strategy (``DoglegStrategy``) of the shared trust-region loop of :mod:`piazzi._trust_region`. The rules of the
 step, of the radius and of the verdicts are functions of numbers or tensors with one entry per problem
 (:func:`ridge_units`, :func:`cauchy_length`, :func:`dogleg_case`, :func:`boundary_stride`, :func:`radius_after_accept`,
-:func:`rejection_verdict`, ...), for batches of problems as well as one.
+:func:`rejection_verdict`, ...), shared with the vectorised phases of batched runs (:class:`DoglegPhases`), which hand a
+problem that meets a rule they do not implement to its generator, resumed from a :class:`DoglegResume`.
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -29,10 +31,13 @@ from ._results import Callback, OptimizeResult, RunReport
 from ._sparse import all_finite, matvec
 from ._stopping import below_noise, maximum, minimum, rounding_noise, step_small, unmoved
 from ._tensors import check_x0, lane, retract, transfer
-from ._trust_region import Step, Subspace, Trial, trust_region
+from ._trust_region import Resume, Step, Subspace, Trial, trust_region
+from ._trust_region_phases import TrustRegionPhases
 
 __all__ = [
     "REJECTION_VERDICTS",
+    "DoglegPhases",
+    "DoglegResume",
     "boundary_stride",
     "cauchy_length",
     "dogleg",
@@ -213,6 +218,24 @@ def rejection_verdict(
     return 4 if gn_trial and flat and gn_small else 0
 
 
+@dataclass
+class DoglegResume:
+    """The state of a dog-leg run without bounds at the start of an iteration, from which it continues.
+
+    What the vectorised phases of a batched run (:class:`DoglegPhases`) hand to the generator of a
+    problem that meets a rule they leave to it: the run continues from there, as the uninterrupted generator would have.
+
+    Attributes:
+        loop (Resume): the state of the trust-region loop.
+        radius (float): the trust radius.
+        mu (float): the ridge of the Gauss-Newton solve to start from.
+    """
+
+    loop: Resume
+    radius: float
+    mu: float
+
+
 def _bound_stride(start, direction, lower, upper):
     """The first nonnegative stride along a ray, the faces that it reaches, and their bounds."""
     stride, faces = step_to_bound(start, direction, lower, upper)
@@ -287,6 +310,7 @@ def dogleg(
     linear_solver: LinearSolver | str | None = None,
     callback: Callback | None = None,
     verbose: bool | int = False,
+    _resume: DoglegResume | None = None,
 ) -> Requests[OptimizeResult]:
     """Powell's dog-leg trust-region method on user-supplied normal equations.
 
@@ -529,6 +553,8 @@ def dogleg(
     bounded = box_region or bounds is not None
     projected = bounded and not box_region  # the ellipsoid with bounds: Ceres's projected line search
     limits = feasible_bounds((None, None) if bounds is None else bounds, x, shape) if bounded else None
+    # Private: the hand-off of a batched run's vectorised phases, which cover traditional dog-leg without bounds.
+    assert _resume is None or (not bounded and dogleg_type == "traditional")
     run = RunReport(shape, callback)
     evaluator = SystemEvaluator(
         system, value_fun, run, has_aux=has_aux, solve_device=solve_device, solve_dtype=solve_dtype, require_h="dogleg"
@@ -544,7 +570,7 @@ def dogleg(
     def solve(mc, ridge):
         return mc._solve(ridge, linear_solver, report_iterations=run.counts.count_linear)
 
-    mu_state = [MIN_MU]  # the ridge: lowered on acceptance, raised on a failed solve
+    mu_state = [MIN_MU if _resume is None else _resume.mu]  # the ridge: lowered on acceptance, raised on a failed solve
 
     class Model:
         """What one linearisation gives, reused by every trial of the iteration."""
@@ -628,7 +654,7 @@ def dogleg(
         """The dog-leg step and its trust radius, for the loop of :func:`piazzi._trust_region.trust_region`."""
 
         def __init__(self):
-            self.radius = min(initial_radius, max_radius)
+            self.radius = min(initial_radius, max_radius) if _resume is None else _resume.radius
             self.step_norm = 0.0  # the norm of the last step in scaled coordinates
             self.gn_unmoved: bool | None = None  # whether the Gauss-Newton step leaves x unmoved, once asked
             self.x = torch.empty(0)
@@ -766,5 +792,242 @@ def dogleg(
             monotone=False,
             solve_device=solve_device,
             solve_dtype=solve_dtype,
+            resume=None if _resume is None else _resume.loop,
         )
     )
+
+
+@dataclass
+class _PhaseRadius:
+    """Each problem's dog-leg state.
+
+    The trust radius, the ridge of the Gauss-Newton solve, and what the first trial from a linearisation evaluates;
+    what the current linearisation gives (the scaling, the scaled gradient and its norm, the Cauchy step length, the
+    Gauss-Newton step, scaled too, with its norm, predicted decrease and ridge); and the last trial step's scaled norm
+    and whether it was the Gauss-Newton step itself.
+    """
+
+    radius: torch.Tensor
+    mu: torch.Tensor
+    full_first: torch.Tensor
+    scale: torch.Tensor  # (B, n), on the solve side, as are gs, gn and gns
+    gs: torch.Tensor
+    g_norm: torch.Tensor
+    alpha: torch.Tensor
+    has_gn: torch.Tensor
+    gn: torch.Tensor
+    gns: torch.Tensor
+    gn_norm: torch.Tensor
+    gn_pred: torch.Tensor
+    mu_used: torch.Tensor
+    step_norm: torch.Tensor
+    took_gn: torch.Tensor
+
+
+class DoglegPhases(TrustRegionPhases):
+    """Traditional dog-leg without bounds as vectorised phases (:class:`piazzi._batch_driver.PhaseProgram`).
+
+    The strategy of :func:`piazzi.dogleg` in the loop of :class:`piazzi._trust_region_phases.TrustRegionPhases`: at
+    each new point, the scaling, the Cauchy step and the Gauss-Newton step (batched LU solves, with the ridge raised
+    where a solve gives no descent step); for each trial, the path through the Cauchy and Gauss-Newton points cut at
+    the radius (:func:`boundary_stride`), with no new solve after a rejection; the radius and ridge updates
+    (:func:`radius_after_accept`, :func:`ridge_after_accept`); value-only trials and ``first_trial``; and the stops
+    after an accepted step (the Gauss-Newton step below ``step_tol`` or ``xtol``, :func:`trial_stalled`) and after a
+    rejected one (:func:`rejection_verdict`). The rules of the step are those of a single run (:func:`ridge_units`,
+    :func:`cauchy_length`, :func:`ridge_after_failure`, :func:`dogleg_case`). A problem whose iteration needs another
+    rule is handed to its generator, resumed at the start of that iteration: a singular solve (which raises there as
+    in a single run), and a step that does not move ``x`` or repeats the last rejected point.
+
+    ``settings`` are the keyword arguments of :func:`piazzi.dogleg` with their defaults.
+    """
+
+    # The options of piazzi.dogleg that the phases implement (max_line_search_iter is unused without bounds): any other
+    # (bounds, a callback, a linear solver other than the dense one, ...) runs the generators, and so do the values
+    # that refuses() names.
+    OPTIONS = frozenset(
+        {
+            "dogleg_type",
+            "region",
+            "max_iter",
+            "step_tol",
+            "ftol",
+            "gtol",
+            "xtol",
+            "initial_radius",
+            "max_radius",
+            "min_gain",
+            "max_rejections",
+            "first_trial",
+            "max_line_search_iter",
+            "damping",
+        }
+    )
+    AT_START = ("full_first",)
+
+    @staticmethod
+    def refuses(settings: dict[str, Any]) -> str | None:
+        """Why the phases do not cover a run with these ``settings``, or None if they do."""
+        if settings.get("dogleg_type", "traditional") != "traditional":
+            return "dogleg_type='subspace'"
+        if settings.get("region", "ellipsoid") != "ellipsoid":
+            return "region='box'"
+        return None
+
+    def __init__(self, driver, x: torch.Tensor, *, settings: dict[str, Any], **kwargs):
+        super().__init__(driver, x, settings=settings, min_gain=settings["min_gain"], **kwargs)
+        self.initial_radius, self.max_radius = settings["initial_radius"], settings["max_radius"]
+        self.first_trial, self.marquardt = settings["first_trial"], settings["damping"] == "marquardt"
+        batch, g, f64 = x.shape[0], self.point.g, torch.float64
+        self.state = _PhaseRadius(
+            radius=torch.zeros(batch, dtype=f64),
+            mu=torch.full((batch,), MIN_MU, dtype=f64),
+            full_first=torch.full((batch,), self.first_trial != "value"),
+            scale=torch.ones_like(g),
+            gs=torch.zeros_like(g),
+            g_norm=torch.zeros(batch, dtype=f64),
+            alpha=torch.zeros(batch, dtype=f64),
+            has_gn=torch.zeros(batch, dtype=torch.bool),
+            gn=torch.zeros_like(g),
+            gns=torch.zeros_like(g),
+            gn_norm=torch.zeros(batch, dtype=f64),
+            gn_pred=torch.zeros(batch, dtype=f64),
+            mu_used=torch.full((batch,), math.inf, dtype=f64),
+            step_norm=torch.zeros(batch, dtype=f64),
+            took_gn=torch.zeros(batch, dtype=torch.bool),
+        )
+
+    def _initial(self, rows):
+        rows.put(self.state.radius, min(self.initial_radius, self.max_radius))
+
+    def _steps(self, rows, fresh):
+        rows = self._linearise(rows, fresh)
+        st = self.state
+        radius = rows.take(st.radius)
+        gs, gns, scale, alpha = rows.take(st.gs), rows.take(st.gns), rows.take(st.scale), rows.take(st.alpha)
+        g_norm, per_row = rows.take(st.g_norm), self._per_row
+        case = dogleg_case(rows.take(st.has_gn), rows.take(st.gn_norm), alpha, g_norm, radius)
+        a = per_row(-alpha, gs) * gs  # the Cauchy point
+        ba = gns - a
+        beta = boundary_stride(self._dot(a, ba), self._dot(ba, ba), self._dot(a, a), radius)
+        steps = {GAUSS_NEWTON: gns, CAUCHY_CUT: per_row(-(radius / g_norm), gs) * gs, CAUCHY_POINT: a}
+        ss = a + per_row(beta, gs) * ba  # SEGMENT
+        for which, step in steps.items():
+            ss = torch.where((case == which).to(gs.device)[:, None], step, ss)
+        rows.put(st.step_norm, lane(torch.linalg.vector_norm(ss, dim=-1)))
+        rows.put(st.took_gn, case == GAUSS_NEWTON)
+        return rows, ss / scale
+
+    def _linearise(self, rows, fresh):
+        """What each problem of ``fresh`` gets from its new model (``Model``).
+
+        Returns the problems of ``rows`` that go on: a singular solve is handed off, to raise in the generator as in a
+        single run.
+        """
+        if not len(fresh):
+            return rows
+        st, per_row = self.state, self._per_row
+        g, H = fresh.take(self.point.g), fresh.take(self.point.H)
+        ridge_unit, scale = ridge_units(H.diagonal(dim1=-2, dim2=-1), self.marquardt)
+        gs = g / scale
+        u = gs / scale
+        alpha = cauchy_length(self._dot(gs, gs), self._dot(u, self._product(H, u)))
+        # The Gauss-Newton step, the ridge raised where the solve gives no finite descent step, up to MAX_MU.
+        mu, gn = fresh.take(st.mu), torch.zeros_like(g)
+        has_gn = torch.zeros(len(fresh), dtype=torch.bool)
+        mu_used = torch.full((len(fresh),), math.inf, dtype=torch.float64)
+        singular, pending = torch.zeros_like(has_gn), torch.ones_like(has_gn)
+        while bool((active := pending & (mu < MAX_MU)).any()):
+            on = active.to(g.device)
+            ga = g[on]
+            d, info = torch.linalg.solve_ex(H[on] + torch.diag_embed(per_row(mu[active], g) * ridge_unit[on]), -ga)
+            bad = (info != 0).cpu()
+            ok = ~bad & torch.isfinite(d).all(-1).cpu() & (self._dot(ga, d) < 0)
+            idx = active.nonzero()[:, 0]
+            gn[idx[ok].to(g.device)] = d[ok.to(g.device)]
+            has_gn[idx[ok]], mu_used[idx[ok]] = True, mu[idx[ok]]
+            singular[idx[bad]] = True
+            failed = idx[~ok & ~bad]
+            mu[failed] = ridge_after_failure(mu[failed])
+            pending[:] = False
+            pending[failed] = True
+        gns = gn * scale
+        for name, value in (
+            ("mu", mu),
+            ("scale", scale),
+            ("gs", gs),
+            ("g_norm", lane(torch.linalg.vector_norm(gs, dim=-1))),
+            ("alpha", alpha),
+            ("has_gn", has_gn),
+            ("gn", gn),
+            ("gns", gns),
+            ("gn_norm", lane(torch.linalg.vector_norm(gns, dim=-1))),
+            ("gn_pred", self._predicted_decrease(g, H, gn)),
+            ("mu_used", mu_used),
+        ):
+            fresh.put(getattr(st, name), value)
+        self._hand_off(fresh.where(singular), step_known=False)
+        return rows.where(~self.driver.handed[rows.idx])
+
+    def _first_full(self, rows):
+        return rows.take(self.state.full_first)
+
+    def _judged(self, rows, accepted):
+        if (
+            self.first_trial == "auto"
+        ):  # bet on the full system after a first trial that was accepted, else on the value
+            first = rows.take(self.rejected.rejections) == 0
+            rows.where(first).put(self.state.full_first, accepted[first])
+
+    def _accepted(self, rows):
+        st = self.state
+        stalled = self._stalled(rows)
+        rho, step_norm = rows.take(self.trial.rho), rows.take(st.step_norm)
+        rows.put(st.radius, radius_after_accept(rows.take(st.radius), rho, step_norm, self.max_radius))
+        rows.put(st.mu, ridge_after_accept(rows.take(st.mu)))
+        # The Gauss-Newton step, when its ridge is light enough to estimate the distance to the minimiser.
+        distance, gn_small, _ = self._gauss_newton_distance(rows)
+        return torch.ones(len(rows), dtype=torch.bool), distance & gn_small, stalled
+
+    def _rejected(self, rows, fn):
+        st = self.state
+        distance, gn_small, gn_x = self._gauss_newton_distance(rows)
+        f_val = rows.take(self.point.f_val)
+        code = rejection_verdict(
+            self._stalled(rows),
+            distance & torch.isfinite(fn),
+            unmoved(self.manifold, rows.take(self.point.x), gn_x, batch=True),
+            rows.take(st.gn_pred),
+            rows.take(st.took_gn),
+            gn_small,
+            fn,
+            f_val,
+            self.loss_dtype,
+        )
+        it = rows.take(self.point.it) + 1
+        for which, message in REJECTION_VERDICTS.items():
+            self.driver.finish(rows.where(code == which), True, message, it[code == which])
+        stay = code == 0
+        st.radius[rows.where(stay).idx] *= 0.5
+        return stay
+
+    def _resume_state(self, i: int, step_known: bool) -> DoglegResume:
+        full_first = bool(self.record.at_start["full_first"][i])
+        return DoglegResume(self._loop_resume(i, full_first), float(self.state.radius[i]), float(self.state.mu[i]))
+
+    def _stalled(self, rows) -> torch.Tensor:
+        noise = rounding_noise(rows.take(self.point.f_val), self.loss_dtype)
+        return trial_stalled(
+            rows.take(self.trial.small), rows.take(self.trial.fn_tested), rows.take(self.trial.pred), noise
+        )
+
+    def _gauss_newton_distance(self, rows) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Each problem's Gauss-Newton step as an estimate of the distance to the minimiser.
+
+        Whether it is one (``distance_step``), whether it is below ``step_tol`` or ``xtol`` (``step_small``), and the
+        point that it gives.
+        """
+        st = self.state
+        distance = rows.take(st.has_gn) & (rows.take(st.mu_used) <= MAX_DISTANCE_MU)
+        x, gn = rows.take(self.point.x), rows.take(st.gn)
+        gn_x = self._retract(x, gn.to("cpu"))
+        return distance, self._step_small(x, lane(gn.abs().amax(-1)), gn_x), gn_x
