@@ -42,7 +42,7 @@ import torch
 
 from ._arguments import check_integer
 from ._requests import Requests, drive, relay
-from ._stopping import rounding_noise, unmoved, within
+from ._stopping import maximum, minimum, rounding_noise, unmoved, within
 from ._tensors import detach_tree, host_scalars
 
 if TYPE_CHECKING:
@@ -125,21 +125,27 @@ def _lower_end(f0: float, f1: float) -> int:
     return 0 if not math.isfinite(f1) or f0 <= f1 else 1
 
 
-def _armijo_ok(fn: float, bound: float) -> bool:
-    """``True`` iff ``fn`` is finite and satisfies ``fn <= bound``."""
+def armijo_ok(fn: Any, bound: Any) -> Any:
+    """Whether ``fn`` is finite and ``fn <= bound``: floats, or elementwise for tensors (one per problem)."""
+    if isinstance(fn, torch.Tensor):
+        return torch.isfinite(fn) & (fn <= bound)
     return math.isfinite(fn) and fn <= bound
 
 
-def quadratic_step(t: float, f_t: float, f0: float, slope: float, shrink: tuple[float, float] = (0.1, 0.5)) -> float:
+def quadratic_step(t: Any, f_t: Any, f0: Any, slope: Any, shrink: tuple[float, float] = (0.1, 0.5)) -> Any:
     """The step after ``t`` failed: the minimiser of the quadratic through ``(0, f0)`` with ``slope`` and ``(t, f_t)``.
 
     Kept within ``[shrink[0] t, shrink[1] t]``, and half of ``t`` (within the same range) when the quadratic has no
     minimum or ``f_t`` is NaN. :func:`armijo_search` keeps to ``[0.1 t, 0.5 t]``; the projected search of
-    :func:`piazzi.dogleg` to Ceres's ``[1e-3 t, 0.6 t]``.
+    :func:`piazzi.dogleg` to Ceres's ``[1e-3 t, 0.6 t]``. Floats, or float64 tensors with one entry per problem (the
+    vectorised phases of batched L-BFGS), with the same arithmetic.
     """
     denom = 2.0 * (f_t - f0 - slope * t)
-    t_q = -slope * t * t / denom if denom > 0 else 0.5 * t
-    return min(max(t_q, shrink[0] * t), shrink[1] * t)
+    if isinstance(denom, torch.Tensor):
+        t_q = torch.where(denom > 0, -slope * t * t / denom, 0.5 * t)
+    else:
+        t_q = -slope * t * t / denom if denom > 0 else 0.5 * t
+    return minimum(maximum(t_q, shrink[0] * t), shrink[1] * t)
 
 
 # Ceres Solver's Armijo line search (line_search_sufficient_function_decrease, max_line_search_step_contraction and
@@ -423,7 +429,7 @@ def armijo_search(
     steps = backtrack_steps(
         t,
         first_value,
-        lambda f, t_: _armijo_ok(f, reference + c1 * t_ * gtd),
+        lambda f, t_: armijo_ok(f, reference + c1 * t_ * gtd),
         lambda t_, f: quadratic_step(t_, f, f_val, gtd),
         max_backtracks,
     )
