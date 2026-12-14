@@ -627,3 +627,66 @@ def test_float32_exponential_sweep_converges(device, vectorised):
     excess = (loss64(x) - loss64(x_min)) / loss64(x_min)
     failed = ~res.converged.cpu() | (excess > 1e-5) | ((x.double() - x_min).abs().amax(-1) > 1e-4)
     assert not bool(failed.any()), [(i, res.message[i]) for i in failed.nonzero()[:, 0].tolist()]
+
+
+# The settings of the NIST benchmark's dog-leg (piazzi.benchmark._runner.nist_solvers).
+NIST_DOGLEG = {"method": "dogleg", "step_tol": 1e-8, "ftol": 1e-14, "damping": "marquardt", "max_iter": 2000}
+
+
+@pytest.mark.parametrize("name", ["Lanczos2", "MGH10"])
+def test_a_rise_that_does_not_shrink_with_the_step_ends_the_run_at_its_minimiser(name):
+    """From the second NIST start, these float64 runs reached the certified minimum (7 digits of the cost) and then
+    rejected twenty trials in a row, unconverged (macOS arm64): the loss is rounded far beyond ``8 * eps * |loss|`` (on
+    Lanczos2, steps of 1e-15 change a loss of 1.1e-11 by 1e-21, against a bound of 2e-26), so neither the
+    Gauss-Newton step's prediction nor a collapsed trust region comes below that bound. Along the Cauchy ray the rise
+    of a trial does not shrink with its step, as no smooth loss's would: the rejected trials measure the rounding, and
+    the Gauss-Newton step's predicted decrease is below it. Which verdict ends the run depends on the platform's
+    rounding (on Linux x86-64 a step below step_tol comes first), but the run must converge at the minimum."""
+    from piazzi.benchmark import get_problem
+
+    problem = get_problem(f"nist.strd.{name}")
+    res = piazzi.least_squares(problem.fun, problem.starts[1].to(torch.float64), **NIST_DOGLEG)
+    assert res.converged, res.message
+    assert abs(res.fun.item() - problem.optimal_cost) <= 1e-6 * problem.optimal_cost
+
+
+def test_the_rounding_is_measured_only_from_rises_that_no_quadratic_along_the_ray_gives():
+    """Two samples along the Cauchy ray measure the rounding only when the shorter step's rise per unit length at least
+    doubled: never for a quadratic ``a t + c t^2 / 2`` with ``a < 0``, whatever its curvature, nor for a kink (a rise
+    linear in ``t``); rises of one size at half the length do, and measure it. A trial that is not a sample leaves
+    the measure as it was, and the floats of a single run and the tensors of the phases agree."""
+    from piazzi._dogleg import NO_MEASURE, noise_after_rejection
+
+    def after(measure, t, rise, cut=True, step_max=1e-9, pred=0.0, noise=0.0):
+        """The measure after a trial of scaled length t whose loss rose by rise (from 0), in both forms, which agree."""
+        single = noise_after_rejection(measure, cut, t, step_max, 1e-8, pred, rise, 0.0, noise)
+        as_tensor = lambda v: torch.tensor([v], dtype=torch.bool if isinstance(v, bool) else torch.float64)  # noqa: E731
+        batch = noise_after_rejection(
+            tuple(map(as_tensor, measure)), as_tensor(cut), as_tensor(t), as_tensor(step_max), 1e-8, pred,
+            as_tensor(rise), 0.0, noise,
+        )  # fmt: skip
+        assert single == tuple(v.item() for v in batch)
+        return single
+
+    gen = torch.Generator().manual_seed(0)
+    confirmed = 0
+    for _ in range(2000):
+        a = -torch.rand(1, generator=gen).item() * 10.0 ** torch.randint(-12, 0, (1,), generator=gen).item()
+        c = torch.rand(1, generator=gen).item() * 10.0 ** torch.randint(-4, 8, (1,), generator=gen).item()
+        t1 = 10.0 ** -torch.randint(1, 12, (1,), generator=gen).item()
+        t2 = t1 * torch.rand(1, generator=gen).item()
+        phi1, phi2 = a * t1 + c * t1**2 / 2, a * t2 + c * t2**2 / 2
+        if phi1 > 0 and phi2 > 0:
+            confirmed += 1
+            assert after(after(NO_MEASURE, t1, phi1), t2, phi2)[0] == 0.0  # a quadratic: no measure
+        rise = 1 + torch.rand(1, generator=gen).item()
+        assert after(after(NO_MEASURE, t1, rise), t1 / 2, rise) == (rise, t1 / 2, rise)  # rounding: measured
+        assert after(after(NO_MEASURE, t1, rise), t1 / 2, rise / 2)[0] == 0.0  # a kink: not
+    assert confirmed > 100
+    # Not a sample, so no change: not a cut, a step not below step_tol, a prediction or a rise not beyond the noise, a
+    # non-finite loss. A sample longer than the last replaces it, and measures nothing.
+    measure = after(NO_MEASURE, 1e-6, 3.0)
+    for options in ({"cut": False}, {"step_max": 1e-3}, {"pred": 2.0, "noise": 1.0}, {"noise": 3.0}):
+        assert after(measure, 1e-7, 3.0, **options) == measure
+    assert after(measure, 1e-7, math.inf) == measure
+    assert after(measure, 1e-5, 3.0) == (0.0, 1e-5, 3.0)
