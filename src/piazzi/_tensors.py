@@ -57,6 +57,14 @@ def lane(t: torch.Tensor) -> torch.Tensor:
     return transfer(t, "cpu", torch.float64)
 
 
+def per_row(values: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
+    """One number per row (decided on the CPU) as a column on the device and in the dtype of ``like``.
+
+    As a single run's float times a tensor: cast to the dtype of the tensor, then multiplied.
+    """
+    return transfer(values, like.device, like.dtype)[:, None]
+
+
 def dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """``a^T b`` over the last dimension: of two vectors, or of each row of a batch.
 

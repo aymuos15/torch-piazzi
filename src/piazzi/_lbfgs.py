@@ -24,6 +24,7 @@ from ._manifolds import Manifold, XScale, coordinate_scale, rescales_vectors, sc
 from ._progress import with_progress
 from ._requests import FUN_GRAD, TRIAL, Requests, relay, solver
 from ._results import Callback, OptimizeResult, RunReport
+from ._scalar_phases import ScalarPhases
 from ._stopping import (
     RESOLUTION_ULPS,
     function_change_small,
@@ -37,7 +38,7 @@ from ._stopping import (
     unmoved,
     within,
 )
-from ._tensors import check_x0, dot, lane, matvec, retract, transfer
+from ._tensors import check_x0, dot, lane, matvec, per_row, retract, transfer
 
 LineSearch = Literal["armijo", "gll", "zh_average", "strong_wolfe", "hager_zhang"]
 
@@ -1049,7 +1050,7 @@ class _BatchedInverse:
         return torch.where(self.used(rows)[:, None], -matvec(self.H[rows.idx], g), -g)
 
 
-class QuasiNewtonPhases:
+class QuasiNewtonPhases(ScalarPhases):
     """The loop of :func:`quasi_newton` with the Armijo search as vectorised phases (a batched run's fast path).
 
     The problems at the same stage advance together on tensors with one row per problem (a
@@ -1062,26 +1063,6 @@ class QuasiNewtonPhases:
     points and gradients in the dtype of ``x0``, decisions in float64.
     """
 
-    OPTIONS: frozenset[str] = frozenset(
-        {
-            "max_iter",
-            "lr",
-            "history_size",
-            "line_search",
-            "c1",
-            "c2",
-            "hz_epsilon",
-            "gll_memory",
-            "zh_eta",
-            "max_backtracks",
-            "max_step",
-            "step_tol",
-            "ftol",
-            "gtol",
-            "xtol",
-        }
-    )
-
     @staticmethod
     def refuses(settings: dict[str, Any]) -> str | None:
         """Why the phases do not cover a run with these ``settings``, or None if they do."""
@@ -1090,22 +1071,16 @@ class QuasiNewtonPhases:
         return None
 
     def __init__(self, driver, x: torch.Tensor, *, manifold, settings: dict[str, Any]):
-        self.driver, self.manifold = driver, manifold
+        super().__init__(driver, x, manifold=manifold)
         self.max_iter, self.lr, self.c1 = settings["max_iter"], settings["lr"], settings["c1"]
         self.max_backtracks, self.max_step = settings["max_backtracks"], settings["max_step"]
         self.step_tol, self.ftol, self.gtol, self.xtol = (settings[k] for k in ("step_tol", "ftol", "gtol", "xtol"))
         batch, dtype = x.shape[0], x.dtype
-        self.n = x.shape[1] if manifold is None else manifold.tangent_size(x[0])
-        self.eps = torch.finfo(dtype).eps
-        self.everyone = driver.rows(torch.arange(batch))
         f64, long, flag = torch.float64, torch.long, torch.bool
         self.stage = torch.full((batch,), _START, dtype=long)
-        self.loss_dtype = torch.float64  # the dtype of the losses, set by the first reply
-        # The losses in float64 (which holds those of any dtype, handed back in their own): ``f`` is the loss that the
-        # result reports, ``f_val`` what the decisions read, the same but for a problem that stops on a step that does
-        # not move x.
-        self.x, self.f, self.f_val = x, torch.zeros(batch, dtype=f64), torch.zeros(batch, dtype=f64)
-        self.g = torch.zeros(batch, self.n, dtype=dtype)
+        # ``f`` is the loss that the result reports, ``f_val`` what the decisions read: the same, but for a problem
+        # that stops on a step that does not move x.
+        self.f_val = torch.zeros(batch, dtype=f64)
         self.it, self.fails, self.stalled = (torch.zeros(batch, dtype=long) for _ in range(3))
         self.x_stalled = x.clone()
         # The current line search: its direction and first step, the slope and the decrease it predicts, the max-norm
@@ -1122,15 +1097,8 @@ class QuasiNewtonPhases:
             if history_size is None
             else _BatchedPairs(batch, self.n, history_size, dtype)
         )
-        self.n_fun_grad, self.n_fun = torch.zeros(batch, dtype=long), torch.zeros(batch, dtype=long)
-        self.best_val = torch.full((batch,), math.inf, dtype=f64)
-        self.best_loss = torch.full((batch,), math.nan, dtype=f64)
-        self.best_x = x.clone()
 
     # The program, as the driver runs it.
-
-    def start(self):
-        return [(FUN_GRAD, self.everyone, self.x)]
 
     def requests(self, live):
         self._step(live.where(self.stage[live.idx] == _STEP))
@@ -1146,41 +1114,12 @@ class QuasiNewtonPhases:
     def receive_gradients(self, rows, g: torch.Tensor) -> None:
         self._accept(rows, g)
 
-    def columns(self) -> dict[str, Any]:
-        none = ~torch.isfinite(self.best_val)
-        batch = self.x.shape[0]
-        return {
-            "x": self.x.clone(),
-            "fun": self.f.to(self.loss_dtype),
-            "aux": [None] * batch,
-            "n_iter": self.driver.n_iter,
-            "n_fun_grad": self.n_fun_grad,
-            "n_fun": self.n_fun,
-            "n_system": torch.zeros(batch, dtype=torch.long),
-            "converged": self.driver.converged,
-            "message": self.driver.messages,
-            "n_linear_iter": torch.zeros(batch, dtype=torch.long),
-            "recorded_best_x": self.best_x.masked_fill(none[:, None], math.nan),
-            "recorded_best_fun": self.best_loss.masked_fill(none, math.nan).to(self.loss_dtype),
-        }
-
     # The phases.
 
     def _begin(self, rows, reply) -> None:
-        """The value and gradient at ``x0``: the run ends there on a non-finite loss, or with no free parameters."""
-        self.loss_dtype = reply.loss.dtype
-        f = lane(reply.loss)
-        rows.put(self.f, f)
+        """The value and gradient at ``x0``: its stops (:meth:`ScalarPhases._first_evaluation`), then the first step."""
+        rows, f, _ = self._first_evaluation(rows, reply)
         rows.put(self.f_val, f)
-        rows.put(self.g, reply.g)
-        self._record(rows, rows.take(self.x), f)
-        self.n_fun_grad[rows.idx] += 1
-        bad = ~torch.isfinite(f)
-        self.driver.finish(rows.where(bad), False, "objective is not finite at x0", 0)
-        rows = rows.where(~bad)
-        if self.n == 0:
-            self.driver.finish(rows, True, "no free parameters", 0)
-            return
         rows.put(self.stage, _STEP)
 
     def _step(self, rows) -> None:
@@ -1197,7 +1136,7 @@ class QuasiNewtonPhases:
         self.driver.finish(rows.where(zero), True, "gradient is zero", rows.where(zero).take(self.it))
         self.driver.finish(rows.where(small), True, "gradient below gtol", rows.where(small).take(self.it))
         keep = ~(zero | small)
-        rows, g = rows.where(keep), g[keep]
+        rows, g = rows.keep(keep, g)
         if not len(rows):
             return
         d = self.memory.direction(rows, g)
@@ -1288,10 +1227,7 @@ class QuasiNewtonPhases:
         renewed = rows.where(new)
         renewed.put(self.x_stalled, renewed.take(self.x))
         done = rows.where(ends)
-        iterations = done.take(self.it) + 1
-        for code, message in SEARCH_VERDICTS.items():
-            mask = done.take(self.stalled) == code
-            self.driver.finish(done.where(mask), True, message, iterations[mask])
+        self.driver.finish_by_code(done, done.take(self.stalled), SEARCH_VERDICTS, done.take(self.it) + 1)
         failed = ends & (stalled == 0)
         twice = failed & (fails >= 2)
         self.driver.finish(
@@ -1318,7 +1254,7 @@ class QuasiNewtonPhases:
             )
             self.driver.finish(still.where(~at_noise), False, "step does not change x", iterations[~at_noise])
             moved = ~same
-            rows, x, x_new, g_new = rows.where(moved), x[moved], x_new[moved], g_new[moved]
+            rows, x, x_new, g_new = rows.keep(moved, x, x_new, g_new)
             if not len(rows):
                 return
         used = rows.take(self.used)
@@ -1337,12 +1273,11 @@ class QuasiNewtonPhases:
         if not bool(finite.all()):
             bad = rows.where(~finite)
             self.driver.finish(bad, False, "gradient is not finite", bad.take(self.it) + 1)
-            rows, x, x_new, g_new = rows.where(finite), x[finite], x_new[finite], g_new[finite]
-            used, f_start, f = used[finite], f_start[finite], f[finite]
+            rows, x, x_new, g_new, used, f_start, f = rows.keep(finite, x, x_new, g_new, used, f_start, f)
             if not len(rows):
                 return
         t, t0, gtd = rows.take(self.t), rows.take(self.t0), rows.take(self.gtd)
-        s = _per_row(t, g_new) * rows.take(self.d)
+        s = per_row(t, g_new) * rows.take(self.d)
         y = g_new - rows.take(self.g)
         sy = lane(dot(s, y))
         has_first = rows.take(self.has_first)
@@ -1358,31 +1293,7 @@ class QuasiNewtonPhases:
         noise = rounding_noise(f_start, self.loss_dtype)
         verdict = step_verdict(step_small, rows.take(self.step0_small), near, f_start - f, noise, self.ftol, f_start, f)
         verdict = torch.where(used, verdict, 0)
-        iterations = rows.take(self.it) + 1
-        for code, message in STEP_VERDICTS.items():
-            mask = verdict == code
-            self.driver.finish(rows.where(mask), True, message, iterations[mask])
+        self.driver.finish_by_code(rows, verdict, STEP_VERDICTS, rows.take(self.it) + 1)
         going = rows.where(verdict == 0)
         self.it[going.idx] += 1
         going.put(self.stage, _STEP)
-
-    # Helpers.
-
-    def _record(self, rows, points: torch.Tensor, losses: torch.Tensor) -> None:
-        """Note evaluations: the lowest finite loss of each problem and its point, the earliest on ties."""
-        lower = torch.isfinite(losses) & (losses < rows.take(self.best_val))
-        if bool(lower.any()):
-            better = rows.where(lower)
-            better.put(self.best_val, losses[lower])
-            better.put(self.best_loss, losses[lower])
-            better.put(self.best_x, points[lower])
-
-    def _retract(self, x: torch.Tensor, t: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
-        """Each row's point ``x`` moved by ``t d`` (``t`` in float64, one per row)."""
-        step = _per_row(t, d) * d
-        return x + step if self.manifold is None else self.manifold.plus(x, step).reshape(x.shape)
-
-
-def _per_row(values: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
-    """One number per problem as a column in the dtype of ``like``: a single run's float times a tensor, cast first."""
-    return values.to(like.dtype)[:, None]

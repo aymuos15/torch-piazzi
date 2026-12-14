@@ -31,7 +31,7 @@ from ._requests import Requests, solver
 from ._results import Callback, OptimizeResult, RunReport
 from ._sparse import all_finite, matvec
 from ._stopping import below_noise, maximum, minimum, rounding_noise, step_small, unmoved
-from ._tensors import check_x0, lane, retract, transfer
+from ._tensors import check_x0, lane, per_row, retract, transfer
 from ._trust_region import Resume, Step, Subspace, Trial, trust_region
 from ._trust_region_phases import TrustRegionPhases
 
@@ -1012,7 +1012,7 @@ class DoglegPhases(TrustRegionPhases):
         st = self.state
         radius = rows.take(st.radius)
         gs, gns, scale, alpha = rows.take(st.gs), rows.take(st.gns), rows.take(st.scale), rows.take(st.alpha)
-        g_norm, per_row = rows.take(st.g_norm), self._per_row
+        g_norm = rows.take(st.g_norm)
         case = dogleg_case(rows.take(st.has_gn), rows.take(st.gn_norm), alpha, g_norm, radius)
         a = per_row(-alpha, gs) * gs  # the Cauchy point
         ba = gns - a
@@ -1033,7 +1033,7 @@ class DoglegPhases(TrustRegionPhases):
         """
         if not len(fresh):
             return rows
-        st, per_row = self.state, self._per_row
+        st = self.state
         g, H = fresh.take(self.point.g), fresh.take(self.point.H)
         ridge_unit, scale = ridge_units(H.diagonal(dim1=-2, dim2=-1), self.marquardt)
         gs = g / scale

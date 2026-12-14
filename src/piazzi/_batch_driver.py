@@ -70,6 +70,10 @@ class Rows:
         """The rows for which ``mask`` (a boolean tensor with one entry per row, on the CPU) holds."""
         return Rows(self.idx[mask], self.on_solve[mask.to(self.on_solve.device)])
 
+    def keep(self, mask: torch.Tensor, *values: torch.Tensor) -> tuple[Any, ...]:
+        """The rows for which ``mask`` holds, then the same rows of each of ``values`` (one row per row of these)."""
+        return (self.where(mask), *(v[mask] for v in values))
+
     def _index(self, t: torch.Tensor) -> torch.Tensor:
         return self.idx if t.device == self.idx.device else self.on_solve
 
@@ -239,6 +243,19 @@ class BatchDriver:
         self.done[rows.idx], self.converged[rows.idx], self.n_iter[rows.idx] = True, converged, iterations
         for i in rows.tolist():
             self.messages[i] = message
+
+    def finish_by_code(
+        self, rows: Rows, codes: torch.Tensor, messages: dict[int, str], iterations: torch.Tensor | int
+    ) -> None:
+        """Record that the problems of ``rows`` whose verdict codes are keys of ``messages`` ended, as converged.
+
+        Each ends with the message of its code (``codes`` has one per row), after its entry of ``iterations`` (or after
+        ``iterations`` if it is a number).
+        """
+        for code, message in messages.items():
+            mask = codes == code
+            count = iterations if isinstance(iterations, int) else iterations[mask]
+            self.finish(rows.where(mask), True, message, count)
 
     def adopt(self, i: int, gen: Requests[OptimizeResult]) -> None:
         """Run problem ``i`` in its generator ``gen`` from the start."""

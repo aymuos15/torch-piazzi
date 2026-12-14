@@ -18,7 +18,7 @@ import torch
 from ._damped_solve import DampedSolver, marquardt_diagonal
 from ._local_quadratic_model import LocalQuadraticModel
 from ._stopping import below_noise, maximum, minimum, rounding_noise, unmoved
-from ._tensors import LINALG_ERROR, lane
+from ._tensors import LINALG_ERROR, lane, per_row
 from ._trust_region import Resume, Step, Trial, predicted_decrease
 from ._trust_region_phases import TrustRegionPhases
 
@@ -364,7 +364,7 @@ class LevenbergMarquardtPhases(TrustRegionPhases):
         self._hand_off(rows.where(rows.take(lm.lam) > self.solve_max), step_known=False)
         rows = rows.where(rows.take(lm.lam) <= self.solve_max)
         g, H = rows.take(self.point.g), rows.take(self.point.H)
-        lam = self._per_row(rows.take(lm.lam), g)
+        lam = per_row(rows.take(lm.lam), g)
         if self.marquardt:  # MINPACK: the largest curvature seen so far
             seen, diag, _ = marquardt_diagonal(H.diagonal(dim1=-2, dim2=-1), rows.take(lm.seen))
             rows.put(lm.seen, seen)

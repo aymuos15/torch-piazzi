@@ -16,6 +16,7 @@ from ._manifolds import Manifold, XScale, scaled_manifold
 from ._progress import with_progress
 from ._requests import FUN_GRAD, Requests, relay, solver
 from ._results import Callback, OptimizeResult, RunReport
+from ._scalar_phases import ScalarPhases
 from ._stopping import (
     function_change_small,
     gradient_small,
@@ -26,7 +27,7 @@ from ._stopping import (
     start_verdict,
     within,
 )
-from ._tensors import check_x0, dot, host_scalars, lane, retract
+from ._tensors import check_x0, dot, host_scalars, lane, per_row, retract
 
 __all__ = ["ConjugateGradientPhases", "hzcg"]
 
@@ -385,7 +386,7 @@ def hzcg(
 _START, _ITERATE, _EVALUATE, _SEARCH = range(4)
 
 
-class ConjugateGradientPhases:
+class ConjugateGradientPhases(ScalarPhases):
     """The loop of :func:`hzcg` with the Hager-Zhang search as vectorised phases (a batched run's fast path).
 
     The problems at the same stage advance together on tensors with one row per problem (a
@@ -400,23 +401,6 @@ class ConjugateGradientPhases:
     the dtype of ``x0``, decisions in float64.
     """
 
-    OPTIONS: frozenset[str] = frozenset(
-        {
-            "max_iter",
-            "lr",
-            "eta",
-            "line_search",
-            "c1",
-            "c2",
-            "hz_epsilon",
-            "max_backtracks",
-            "max_step",
-            "ftol",
-            "gtol",
-            "xtol",
-        }
-    )
-
     @staticmethod
     def refuses(settings: dict[str, Any]) -> str | None:
         """Why the phases do not cover a run with these ``settings``, or None if they do."""
@@ -425,22 +409,16 @@ class ConjugateGradientPhases:
         return None
 
     def __init__(self, driver, x: torch.Tensor, *, manifold, settings: dict[str, Any]):
-        self.driver, self.manifold = driver, manifold
+        super().__init__(driver, x, manifold=manifold)
         self.max_iter, self.lr, self.eta = settings["max_iter"], settings["lr"], settings["eta"]
         self.c1, self.c2, self.hz_epsilon = settings["c1"], settings["c2"], settings["hz_epsilon"]
         self.max_ls, self.max_step = settings["max_backtracks"], settings["max_step"]
         self.ftol, self.gtol, self.xtol = settings["ftol"], settings["gtol"], settings["xtol"]
         batch, dtype = x.shape[0], x.dtype
-        self.n = x.shape[1] if manifold is None else manifold.tangent_size(x[0])
-        info = torch.finfo(dtype)
-        self.eps, self.tiny, self.resolution = info.eps, info.tiny, info.eps**0.5
-        self.everyone = driver.rows(torch.arange(batch))
+        self.tiny, self.resolution = torch.finfo(dtype).tiny, self.eps**0.5
         f64, long, flag = torch.float64, torch.long, torch.bool
         self.stage = torch.full((batch,), _START, dtype=long)
-        self.loss_dtype = torch.float64  # the dtype of the losses, set by the first reply
-        # The point, its loss (in float64, which holds those of any dtype, handed back in their own), its gradient and
-        # the gradient's max-norm, and the gradient tolerance of each problem (relative to its first gradient).
-        self.x, self.f, self.g = x, torch.zeros(batch, dtype=f64), torch.zeros(batch, self.n, dtype=dtype)
+        # The gradient's max-norm, and the gradient tolerance of each problem (relative to its first gradient).
         self.g_max, self.roundoff, self.tolerance = (torch.zeros(batch, dtype=f64) for _ in range(3))
         # The direction, whether it is a conjugate one, the next first step length, and the iteration.
         self.d = torch.zeros(batch, self.n, dtype=dtype)
@@ -468,15 +446,8 @@ class ConjugateGradientPhases:
         self.recent_x = torch.zeros(batch, CYCLE_MEMORY, x.shape[1], dtype=dtype)
         self.recent_f = torch.zeros(batch, CYCLE_MEMORY, dtype=f64)
         self.n_recent = torch.zeros(batch, dtype=long)
-        self.n_fun_grad = torch.zeros(batch, dtype=long)
-        self.best_val = torch.full((batch,), math.inf, dtype=f64)
-        self.best_loss = torch.full((batch,), math.nan, dtype=f64)
-        self.best_x = x.clone()
 
     # The program, as the driver runs it.
-
-    def start(self):
-        return [(FUN_GRAD, self.everyone, self.x)]
 
     def requests(self, live):
         while True:  # an iteration may end without an evaluation (and the next one start)
@@ -497,46 +468,18 @@ class ConjugateGradientPhases:
     def receive_gradients(self, rows, g: torch.Tensor) -> None:  # pragma: no cover - every evaluation has its gradient
         raise AssertionError("the phases of hzcg ask for no deferred gradient")
 
-    def columns(self) -> dict[str, Any]:
-        none = ~torch.isfinite(self.best_val)
-        batch = self.x.shape[0]
-        zeros = torch.zeros(batch, dtype=torch.long)
-        return {
-            "x": self.x.clone(),
-            "fun": self.f.to(self.loss_dtype),
-            "aux": [None] * batch,
-            "n_iter": self.driver.n_iter,
-            "n_fun_grad": self.n_fun_grad,
-            "n_fun": zeros,
-            "n_system": zeros.clone(),
-            "converged": self.driver.converged,
-            "message": self.driver.messages,
-            "n_linear_iter": zeros.clone(),
-            "recorded_best_x": self.best_x.masked_fill(none[:, None], math.nan),
-            "recorded_best_fun": self.best_loss.masked_fill(none, math.nan).to(self.loss_dtype),
-        }
-
     # The phases.
 
     def _begin(self, rows, reply) -> None:
         """The value and gradient at ``x0``: the stops there, then the first direction (steepest descent)."""
         self.loss_dtype = reply.loss.dtype
-        f, g = lane(reply.loss), reply.g
-        rows.put(self.f, f)
-        rows.put(self.g, g)
-        x = rows.take(self.x)
-        self._record(rows, x, f)
-        self.n_fun_grad[rows.idx] += 1
-        self._cache(rows, x, f, g, reset=True)
-        bad = ~torch.isfinite(f)
-        self.driver.finish(rows.where(bad), False, "objective is not finite at x0", 0)
-        rows, g = rows.where(~bad), g[~bad]
-        if self.n == 0:
-            self.driver.finish(rows, True, "no free parameters", 0)
+        rows, f, g = self._first_evaluation(rows, reply)
+        if not len(rows):
             return
+        self._cache(rows, rows.take(self.x), f, g, reset=True)
         bad = ~torch.isfinite(g).all(-1)
         self.driver.finish(rows.where(bad), False, "gradient is not finite at x0", 0)
-        rows, g = rows.where(~bad), g[~bad]
+        rows, g = rows.keep(~bad, g)
         g_max = lane(g.abs().amax(-1))
         roundoff = self.eps * g_max
         tolerance = GRADIENT_PROGRESS_EPS * roundoff if self.gtol is None else torch.full_like(g_max, self.gtol)
@@ -544,10 +487,8 @@ class ConjugateGradientPhases:
         rows.put(self.roundoff, roundoff)
         rows.put(self.tolerance, tolerance)
         code = stationary_verdict(g_max, tolerance, self.gtol is not None, torch.zeros_like(g_max, dtype=torch.bool))
-        for value, message in STATIONARY.items():
-            self.driver.finish(rows.where(code == value), True, message, 0)
-        going = code == 0
-        rows, g = rows.where(going), g[going]
+        self.driver.finish_by_code(rows, code, STATIONARY, 0)
+        rows, g = rows.keep(code == 0, g)
         rows.put(self.d, -g)
         rows.put(self.length, initial_length(self.lr, lane(g.abs().sum(-1)), self.tiny))
         rows.put(self.stage, _ITERATE)
@@ -563,7 +504,7 @@ class ConjugateGradientPhases:
         slope, d_max = lane(dot(g, d)), lane(d.abs().amax(-1))
         bad = ~torch.isfinite(slope) | (slope >= 0)
         self.driver.finish(rows.where(bad), False, "no finite descent direction", rows.where(bad).take(self.it) + 1)
-        rows, slope, d_max = rows.where(~bad), slope[~bad], d_max[~bad]
+        rows, slope, d_max = rows.keep(~bad, slope, d_max)
         cap = over(self.max_step, d_max)
         length = minimum(rows.take(self.length), cap)
         rows.put(self.slope, slope)
@@ -674,8 +615,7 @@ class ConjugateGradientPhases:
                 self.manifold, steepest.take(self.last), steepest.take(self.x), self.resolution, batch=True
             )
             code = torch.where(steepest.take(self.uncapped), stationary_verdict(g_max, tolerance, False, near), 0)
-        for value, message in STATIONARY.items():
-            self.driver.finish(steepest.where(code == value), True, message, iterations[code == value])
+        self.driver.finish_by_code(steepest, code, STATIONARY, iterations)
         self.driver.finish(steepest.where(code == 0), False, "line search failed", iterations[code == 0])
         retry = rows.where(conjugate)
         g = retry.take(self.g)
@@ -700,11 +640,10 @@ class ConjugateGradientPhases:
         iterations = rows.take(self.it) + 1
         near = uncapped & within(self.manifold, x_start, x_new, self.resolution, batch=True)
         code = stationary_verdict(g_new_max, rows.take(self.tolerance), self.gtol is not None, near)
-        for value, message in STATIONARY.items():
-            self.driver.finish(rows.where(code == value), True, message, iterations[code == value])
-        keep = code == 0
-        rows, x_start, f_start, g_old, d_old = rows.where(keep), x_start[keep], f_start[keep], g_old[keep], d_old[keep]
-        x_new, f_new, g_new, t, uncapped, iterations = (v[keep] for v in (x_new, f_new, g_new, t, uncapped, iterations))
+        self.driver.finish_by_code(rows, code, STATIONARY, iterations)
+        rows, x_start, f_start, g_old, d_old, x_new, f_new, g_new, t, uncapped, iterations = rows.keep(
+            code == 0, x_start, f_start, g_old, d_old, x_new, f_new, g_new, t, uncapped, iterations
+        )
         if not len(rows):
             return
         cycle = self._cycle(rows, x_start, f_start, x_new)
@@ -716,7 +655,7 @@ class ConjugateGradientPhases:
         self.driver.finish(rows.where(small_step), True, "step below xtol", iterations[small_step])
         stop |= small_step
         going = ~stop
-        rows, g_old, g_new, d_old, t = rows.where(going), g_old[going], g_new[going], d_old[going], t[going]
+        rows, g_old, g_new, d_old, t = rows.keep(going, g_old, g_new, d_old, t)
         if not len(rows):
             return
         d, conjugate = self._direction(g_old, g_new, d_old)
@@ -761,7 +700,7 @@ class ConjugateGradientPhases:
         norm = torch.linalg.vector_norm
         terms = (dot(d, y), norm(d, dim=-1), norm(y, dim=-1), norm(g, dim=-1), dot(y, g_new), dot(y, y), dot(d, g_new))
         beta = hz_beta(*lane(torch.stack(terms, -1)).unbind(-1), eta=self.eta, eps=self.eps)
-        candidate = -g_new + beta.to(d.dtype)[:, None] * d
+        candidate = -g_new + per_row(beta, d) * d
         slope, g_new_norm, candidate_norm = lane(
             torch.stack((dot(g_new, candidate), norm(g_new, dim=-1), norm(candidate, dim=-1)), -1)
         ).unbind(-1)
@@ -807,17 +746,3 @@ class ConjugateGradientPhases:
         count = rows.take(self.n_points)
         self.points[rows.idx, count] = slot
         rows.put(self.n_points, count + 1)
-
-    def _record(self, rows, points: torch.Tensor, losses: torch.Tensor) -> None:
-        """Note evaluations: the lowest finite loss of each problem and its point, the earliest on ties."""
-        lower = torch.isfinite(losses) & (losses < rows.take(self.best_val))
-        if bool(lower.any()):
-            better = rows.where(lower)
-            better.put(self.best_val, losses[lower])
-            better.put(self.best_loss, losses[lower])
-            better.put(self.best_x, points[lower])
-
-    def _retract(self, x: torch.Tensor, t: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
-        """Each row's point ``x`` moved by ``t d`` (``t`` in float64, one per row): a single run's ``t * d``."""
-        step = t.to(d.dtype)[:, None] * d
-        return x + step if self.manifold is None else self.manifold.plus(x, step).reshape(x.shape)

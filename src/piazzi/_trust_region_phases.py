@@ -510,14 +510,6 @@ class TrustRegionPhases:
         return points + d_x if self.manifold is None else self.manifold.plus(points, d_x).reshape(points.shape)
 
     @staticmethod
-    def _per_row(values: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
-        """One number per problem (on the CPU), as a column on the device and in the dtype of ``like``.
-
-        As a single run's float times a tensor: cast to the dtype of the tensor, then multiplied.
-        """
-        return transfer(values, like.device, like.dtype)[:, None]
-
-    @staticmethod
     def _dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         """``a^T b`` for each row, in float64 on the CPU (``torch.dot(a, b).item()`` of a single run)."""
         return lane((a * b).sum(-1))
