@@ -383,3 +383,42 @@ def test_dogleg_hands_a_singular_solve_to_its_generator(hand_offs):
         piazzi.least_squares_system_batched(system, x0, vectorised=True, **options)
     assert str(phases.value) == str(alone.value)
     assert hand_offs["n"] >= 1
+
+
+# Fits whose loss is rounded beyond 8 eps |loss| (float64, 1% noise), with the NIST benchmark's dog-leg settings: some
+# end on the rounding that their rejected trials measure (dl.noise_after_rejection).
+MEASURED = {"method": "dogleg", "step_tol": 1e-8, "ftol": 1e-14, "damping": "marquardt"}
+MEASURED_MESSAGE = "predicted decrease below measured rounding noise"
+
+
+def test_dogleg_measures_the_rounding_of_the_loss_in_the_phases():
+    """The rounding that rejected trials along the Cauchy ray measure is a rule of the phases too: the problems that end
+    on it batched take their generators' paths."""
+    x0, args = exponential_batch(256, dtype=torch.float64, noise=0.01)
+    a = piazzi.least_squares_batched(exponential, x0, args=args, jac=exponential_jac, vectorised=False, **MEASURED)
+    b = piazzi.least_squares_batched(exponential, x0, args=args, jac=exponential_jac, vectorised=True, **MEASURED)
+    same_runs(a, b)
+    assert MEASURED_MESSAGE in b.message
+
+
+def test_a_problem_handed_off_carries_what_its_rejected_trials_measured(monkeypatch):
+    """A problem handed to its generator after a sample along the Cauchy ray resumes with that sample and the rounding
+    measured so far (DoglegResume.noise): without them its generator needs two new samples, and takes another path. The
+    phases hand off every problem with a sample here, before its next step."""
+    carried = []
+    original = dl.DoglegPhases._steps
+
+    def steps(self, rows, fresh):
+        sampled = rows.take(self.state.noise[1]) > 0
+        handed = rows.where(sampled)
+        carried.extend(self._resume_state(i, False).noise for i in handed.tolist())
+        self._hand_off(handed, step_known=False)
+        return original(self, rows.where(~sampled), fresh)
+
+    monkeypatch.setattr(dl.DoglegPhases, "_steps", steps)
+    x0, args = exponential_batch(256, dtype=torch.float64, noise=0.01)
+    a = piazzi.least_squares_batched(exponential, x0, args=args, jac=exponential_jac, vectorised=False, **MEASURED)
+    b = piazzi.least_squares_batched(exponential, x0, args=args, jac=exponential_jac, vectorised=True, **MEASURED)
+    same_runs(a, b)
+    assert carried and all(noise[1] > 0 for noise in carried)
+    assert MEASURED_MESSAGE in b.message
