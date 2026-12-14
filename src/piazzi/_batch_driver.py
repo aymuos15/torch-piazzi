@@ -3,8 +3,8 @@
 A batched run (:mod:`piazzi._batched`, :mod:`piazzi._batched_minimize`) drives one generator of requests per problem
 (:mod:`piazzi._requests`), whose Python rules cost a fixed amount per problem and iteration, whatever the evaluation
 costs. A *phase program* instead advances the problems that are at the same stage of a solver together, in tensor
-operations with one entry per problem, with the rules of a single run
-(:class:`piazzi._levenberg_marquardt.LevenbergMarquardtPhases` for Levenberg-Marquardt). What a program does not
+operations with one entry per problem, with the rules of a single run (the trust-region loop's
+:class:`piazzi._trust_region_phases.TrustRegionPhases`, for Levenberg-Marquardt and dog-leg). What a program does not
 implement it hands to the problem's generator, resumed where the problem was: the generator answers for that problem
 from there to its end.
 

@@ -233,7 +233,7 @@ def test_levenberg_marquardt_resumed_at_its_start_is_the_uninterrupted_run(dampi
     model = LocalQuadraticModel(loss, start.g, H)
     lam = 1e-3 * (H.diagonal().max().item() if damping == "identity" else 1.0)
     state = LevenbergMarquardtResume(
-        Resume(x0.clone(), loss, None, model, 0, 0, None),
+        Resume(x0.clone(), loss, None, model, 0, 0, None, True, 1, 0, (x0.clone(), loss)),
         lam=lam,
         nu=2.0,
         curvature_seen=None,
@@ -241,9 +241,6 @@ def test_levenberg_marquardt_resumed_at_its_start_is_the_uninterrupted_run(dampi
         first_x=None,
         step=None,
         point=None,
-        n_system=1,
-        n_fun=0,
-        recorded_best=(x0.clone(), loss),
     )
     resumed = run(requests_of(piazzi.gauss_newton)(system, x0, damping=damping, _resume=state))
     assert torch.equal(resumed.x, alone.x) and resumed.message == alone.message

@@ -17,21 +17,10 @@ import torch
 
 from ._damped_solve import DampedSolver, marquardt_diagonal
 from ._local_quadratic_model import LocalQuadraticModel
-from ._requests import SYSTEM, VALUE
-from ._stopping import (
-    accept_trial,
-    below_noise,
-    function_change_small,
-    gain_ratio,
-    maximum,
-    minimum,
-    relative_step_small,
-    rounding_noise,
-    trial_small,
-    unmoved,
-)
-from ._tensors import LINALG_ERROR, lane, transfer
+from ._stopping import below_noise, maximum, minimum, rounding_noise, unmoved
+from ._tensors import LINALG_ERROR, lane
 from ._trust_region import Resume, Step, Trial, predicted_decrease
+from ._trust_region_phases import TrustRegionPhases
 
 __all__ = [
     "LevenbergMarquardt",
@@ -80,8 +69,6 @@ class LevenbergMarquardtResume:
         first_x (Tensor, optional): that trial's point.
         step (Tensor, optional): the step of the next trial, already solved for (capped), in place of the solve.
         point (Tensor, optional): with ``step``, the trial point that it gives (flat): the point that was evaluated.
-        n_system (int): the evaluations of the system so far. n_fun (int): the value-only ones.
-        recorded_best (tuple, optional): the lowest finite loss evaluated so far and its point, ``(x, loss)``.
     """
 
     loop: Resume
@@ -92,9 +79,6 @@ class LevenbergMarquardtResume:
     first_x: torch.Tensor | None
     step: torch.Tensor | None
     point: torch.Tensor | None
-    n_system: int
-    n_fun: int
-    recorded_best: tuple[torch.Tensor, torch.Tensor] | None
 
 
 class LevenbergMarquardt:
@@ -293,113 +277,35 @@ class LevenbergMarquardt:
         return counts, None
 
 
-# The stage of a problem in the vectorised phases: its step to compute, its trial waiting for its evaluation, an
-# accepted value-only trial waiting for its system, or its start waiting for its first evaluation.
-_STEP, _TRIAL, _CONFIRM, _START = range(4)
-
-
-@dataclass
-class _PhasePoint:
-    """Each problem's current point (flat, the dtype of ``x0``), its loss and model, and its iteration."""
-
-    x: torch.Tensor
-    f: torch.Tensor  # (B,), the dtype of the system's losses
-    f_val: torch.Tensor  # the same in float64, on the CPU: what the decisions read
-    g: torch.Tensor  # (B, n), on the solve side
-    H: torch.Tensor  # (B, n, n), on the solve side
-    fresh: torch.Tensor  # a model not yet checked
-    it: torch.Tensor
-
-
 @dataclass
 class _PhaseDamping:
     """Each problem's Levenberg-Marquardt state.
 
-    The damping, its growth factor, Marquardt's memory of the curvature, the rejections in a row, the last rejected
-    trial, and the first trial from the current point.
+    The damping, its growth factor, Marquardt's memory of the curvature, the damping vector of the current trial, and
+    the first trial from the current point.
     """
 
     lam: torch.Tensor
     nu: torch.Tensor
     seen: torch.Tensor  # (B, n), on the solve side; -inf until the first step
-    rejections: torch.Tensor
-    has_rejected: torch.Tensor
-    rejected_x: torch.Tensor
-    rejected_d: torch.Tensor
-    rejected_f: torch.Tensor  # in float64
-    rejected_by_system: torch.Tensor  # whether that loss came from the system (else from value_fun)
+    damp: torch.Tensor  # (B, n), on the solve side
     has_first: torch.Tensor
     pred_first: torch.Tensor
     first_x: torch.Tensor
 
 
-@dataclass
-class _PhaseTrial:
-    """Each problem's current trial.
-
-    Its point, step and damping, the decrease predicted and the size of its step, whether it evaluates the system, and
-    the gain ratio and loss that its acceptance saw.
-    """
-
-    x: torch.Tensor
-    d: torch.Tensor
-    damp: torch.Tensor
-    pred: torch.Tensor
-    step_max: torch.Tensor
-    system: torch.Tensor
-    rho: torch.Tensor
-    fn_tested: torch.Tensor
-
-
-@dataclass
-class _PhaseKept:
-    """The replies of each problem's current iteration, which a handed-off problem's generator asks for again.
-
-    Its trial's, and the system's at an accepted value-only trial; losses in float64.
-    """
-
-    trial_loss: torch.Tensor
-    trial_g: torch.Tensor
-    trial_H: torch.Tensor
-    confirm_loss: torch.Tensor
-    confirm_g: torch.Tensor
-    confirm_H: torch.Tensor
-
-
-@dataclass
-class _PhaseRecord:
-    """Each problem's counts and lowest loss evaluated (with its point, and whether the system gave it).
-
-    ``at_start`` holds their values at the start of the current iteration, from which a handed-off generator counts
-    again.
-    """
-
-    n_system: torch.Tensor
-    n_fun: torch.Tensor
-    best_val: torch.Tensor
-    best_loss: torch.Tensor
-    best_by_system: torch.Tensor
-    best_x: torch.Tensor
-    at_start: dict[str, torch.Tensor]
-
-
-class LevenbergMarquardtPhases:
+class LevenbergMarquardtPhases(TrustRegionPhases):
     """Levenberg-Marquardt without bounds as vectorised phases (:class:`piazzi._batch_driver.PhaseProgram`).
 
-    The problems that are at the same stage advance together, on tensors with one row per problem, with the rules of
-    :func:`piazzi._trust_region.trust_region` and :class:`LevenbergMarquardt` for the common path: the damped step (one
-    batched LU), the acceptance test (``accept_trial``, ``gain_ratio``, ``trial_small``), Nielsen's damping updates
-    (:func:`damping_after_accept`, :func:`damping_after_reject`), the convergence test of a lightly damped short step,
-    and the stops on a non-finite start or model, a zero gradient, ``gtol``, ``ftol``, ``max_iter`` and
-    ``max_rejections``. A problem whose iteration needs a rule that is not implemented here is handed to its generator,
-    resumed at the start of that iteration (:meth:`_hand_off`): a damping beyond the largest number of the solve dtype,
-    a failed or non-finite solve (raising the damping and its floor), a step that does not move ``x`` or repeats the
-    last rejected point, a short step that is not lightly damped, and the evidence at a minimiser after a rejection
-    (the Gauss-Newton check, the noise-floor verdicts, the Gauss-Newton trial).
+    The strategy of :class:`LevenbergMarquardt` in the loop of :class:`piazzi._trust_region_phases.TrustRegionPhases`,
+    for the common path: the damped step (one batched LU), Nielsen's damping updates (:func:`damping_after_accept`,
+    :func:`damping_after_reject`) and the convergence test of a lightly damped short step. A problem whose iteration
+    needs another rule is handed to its generator, resumed at the start of that iteration: a damping beyond the
+    largest number of the solve dtype, a failed or non-finite solve (raising the damping and its floor), a step that
+    does not move ``x`` or repeats the last rejected point, a short step that is not lightly damped, and the evidence
+    at a minimiser after a rejection (the Gauss-Newton check, the noise-floor verdicts, the Gauss-Newton trial).
 
-    The state is on the CPU (points in the dtype of ``x0``, decisions in float64) and on the solve side (``g``, ``H``,
-    the steps and dampings, in ``solve_dtype``). ``settings`` are the keyword arguments of :func:`piazzi.gauss_newton`
-    with their defaults.
+    ``settings`` are the keyword arguments of :func:`piazzi.gauss_newton` with their defaults.
     """
 
     # The options of piazzi.gauss_newton that the phases implement (with lm, the line-search ones are unused): any other
@@ -426,190 +332,42 @@ class LevenbergMarquardtPhases:
         }
     )
 
-    def __init__(
-        self,
-        driver,
-        x: torch.Tensor,
-        *,
-        manifold,
-        has_value_fun: bool,
-        solve_device: str | torch.device,
-        solve_dtype: torch.dtype,
-        settings: dict[str, Any],
-    ):
-        self.driver, self.manifold, self.has_value_fun = driver, manifold, has_value_fun
-        self.max_iter, self.max_step, self.step_tol = settings["max_iter"], settings["max_step"], settings["step_tol"]
-        self.ftol, self.gtol, self.xtol, self.tau = (
-            settings["ftol"],
-            settings["gtol"],
-            settings["xtol"],
-            settings["tau"],
+    def __init__(self, driver, x: torch.Tensor, *, solve_device, solve_dtype, settings: dict[str, Any], **kwargs):
+        super().__init__(
+            driver, x, solve_device=solve_device, solve_dtype=solve_dtype, settings=settings, min_gain=0.0, **kwargs
         )
-        self.max_rejections, self.marquardt = settings["max_rejections"], settings["damping"] == "marquardt"
+        self.max_step, self.tau = settings["max_step"], settings["tau"]
+        self.marquardt = settings["damping"] == "marquardt"
         self.solve_max = torch.finfo(solve_dtype).max
         self.ridge_cap = self.solve_max / 8.0
-        batch = x.shape[0]
-        self.n = x.shape[1] if manifold is None else manifold.tangent_size(x[0])
-        self.everyone = driver.rows(torch.arange(batch))
-        f64 = torch.float64
-        self.stage = torch.full((batch,), _START, dtype=torch.long)
-        # The dtypes of the system's losses (set by the first reply) and of value_fun's, which may differ: the losses of
-        # either kind are kept in float64 (which holds both) and handed back in their own dtype.
-        self.loss_dtype = self.value_dtype = torch.float64
-        g = torch.zeros(batch, self.n, dtype=solve_dtype, device=solve_device)
-        H = torch.zeros(batch, self.n, self.n, dtype=solve_dtype, device=solve_device)
-        self.point = _PhasePoint(
-            x=x,
-            f=torch.empty(0),
-            f_val=torch.zeros(batch, dtype=f64),
-            g=g,
-            H=H,
-            fresh=torch.ones(batch, dtype=torch.bool),
-            it=torch.zeros(batch, dtype=torch.long),
-        )
-        self.lm = _PhaseDamping(
-            lam=torch.zeros(batch, dtype=f64),
-            nu=torch.full((batch,), 2.0, dtype=f64),
-            seen=torch.full((batch, self.n), -math.inf, dtype=solve_dtype, device=solve_device),
-            rejections=torch.zeros(batch, dtype=torch.long),
-            has_rejected=torch.zeros(batch, dtype=torch.bool),
-            rejected_x=x.clone(),
-            rejected_d=torch.zeros_like(g),
-            rejected_f=torch.zeros(batch, dtype=f64),
-            rejected_by_system=torch.zeros(batch, dtype=torch.bool),
+        batch, g = x.shape[0], self.point.g
+        self.state = _PhaseDamping(
+            lam=torch.zeros(batch, dtype=torch.float64),
+            nu=torch.full((batch,), 2.0, dtype=torch.float64),
+            seen=torch.full_like(g, -math.inf),
+            damp=torch.zeros_like(g),
             has_first=torch.zeros(batch, dtype=torch.bool),
-            pred_first=torch.full((batch,), math.inf, dtype=f64),
+            pred_first=torch.full((batch,), math.inf, dtype=torch.float64),
             first_x=x.clone(),
         )
-        self.trial = _PhaseTrial(
-            x=x.clone(),
-            d=torch.zeros_like(g),
-            damp=torch.zeros_like(g),
-            pred=torch.zeros(batch, dtype=f64),
-            step_max=torch.zeros(batch, dtype=f64),
-            system=torch.zeros(batch, dtype=torch.bool),
-            rho=torch.zeros(batch, dtype=f64),
-            fn_tested=torch.zeros(batch, dtype=f64),
-        )
-        self.kept = _PhaseKept(
-            trial_loss=torch.zeros(batch, dtype=f64),
-            trial_g=torch.zeros_like(g),
-            trial_H=torch.zeros_like(H),
-            confirm_loss=torch.zeros(batch, dtype=f64),
-            confirm_g=torch.zeros_like(g),
-            confirm_H=torch.zeros_like(H),
-        )
-        self.record = _PhaseRecord(
-            n_system=torch.zeros(batch, dtype=torch.long),
-            n_fun=torch.zeros(batch, dtype=torch.long),
-            best_val=torch.full((batch,), math.inf, dtype=f64),
-            best_loss=torch.full((batch,), math.nan, dtype=f64),
-            best_by_system=torch.zeros(batch, dtype=torch.bool),
-            best_x=x.clone(),
-            at_start={},
-        )
 
-    # The program, as the driver runs it.
-
-    def start(self):
-        return [(SYSTEM, self.everyone, self.point.x)]
-
-    def requests(self, live):
-        self._step(live.where(self.stage[live.idx] == _STEP))
-        stage = self.stage[live.idx]
-        trial, confirm = stage == _TRIAL, stage == _CONFIRM
-        system_trial = self.trial.system[live.idx]
-        systems, values = live.where((trial & system_trial) | confirm), live.where(trial & ~system_trial)
-        out = []
-        if len(systems):
-            out.append((SYSTEM, systems, systems.take(self.trial.x)))
-        if len(values):
-            out.append((VALUE, values, values.take(self.trial.x)))
-        return out
-
-    def receive(self, rows, reply):
-        if not self.point.f.numel():  # the first reply, of the system at x0: the dtype of its losses
-            self.loss_dtype, self.point.f = reply.loss.dtype, torch.zeros(self.point.x.shape[0], dtype=reply.loss.dtype)
-        if reply.kind == VALUE:
-            self.value_dtype = reply.loss.dtype
-        stage = self.stage[rows.idx]
-        starting = stage == _START
-        points = torch.where(starting[:, None], rows.take(self.point.x), rows.take(self.trial.x))
-        self._record(rows, points, reply.loss, reply.kind == SYSTEM)
-        (self.record.n_system if reply.kind == SYSTEM else self.record.n_fun)[rows.idx] += 1
-        if bool(starting.any()):
-            self._begin(rows.where(starting), reply.where(starting))
-        trial = stage == _TRIAL
-        if bool(trial.any()):
-            t, tr = rows.where(trial), reply.where(trial)
-            self._keep(t, tr, "trial")
-            self._judge(t, tr)
-        confirm = stage == _CONFIRM
-        if bool(confirm.any()):
-            c, cr = rows.where(confirm), reply.where(confirm)
-            self._keep(c, cr, "confirm")
-            self._accept(c, c.take(self.trial.fn_tested), lane(cr.loss), cr)
-
-    def columns(self):
-        none = ~torch.isfinite(self.record.best_val)
-        driver, batch = self.driver, self.point.x.shape[0]
-        return {
-            "x": self.point.x.clone(),
-            "fun": self.point.f.clone(),
-            "aux": [None] * batch,
-            "n_iter": driver.n_iter,
-            "n_fun_grad": torch.zeros(batch, dtype=torch.long),
-            "n_fun": self.record.n_fun,
-            "n_system": self.record.n_system,
-            "converged": driver.converged,
-            "message": driver.messages,
-            "n_linear_iter": torch.zeros(batch, dtype=torch.long),
-            "recorded_best_x": self.record.best_x.masked_fill(none[:, None], math.nan),
-            "recorded_best_fun": self.record.best_loss.masked_fill(none, math.nan).to(self.loss_dtype),
-        }
-
-    # The phases.
-
-    def _begin(self, rows, reply):
-        """The start: the loss and model at ``x0``, the stops at the start, and the initial damping."""
-        rows.put(self.point.f, reply.loss)
-        rows.put(self.point.f_val, lane(reply.loss))
-        rows.put(self.point.g, reply.g)
-        rows.put(self.point.H, reply.H)
-        not_finite = ~torch.isfinite(rows.take(self.point.f_val))
-        self.driver.finish(rows.where(not_finite), False, "objective is not finite at x0", 0)
-        if self.n == 0:
-            self.driver.finish(rows.where(~not_finite), True, "no free parameters", 0)
-            return
+    def _initial(self, rows):
         # tau times what lam multiplies: max(diag H) for identity damping, 1 for Marquardt's.
         unit = 1.0 if self.marquardt else lane(rows.take(self.point.H).diagonal(dim1=-2, dim2=-1).amax(-1))
-        rows.put(self.lm.lam, self.tau * unit)
-        rows.put(self.stage, _STEP)
+        rows.put(self.state.lam, self.tau * unit)
 
-    def _step(self, rows):
-        """Check the new models, then solve each problem's damped step and make its trial point (``compute_step``).
-
-        As in the generator's loop, ``max_iter`` ends a run before the model of its last point is checked.
-        """
-        out = rows.where(rows.take(self.point.it) >= self.max_iter)
-        self.driver.finish(out, False, "max_iter reached", self.max_iter)
-        rows = self._check_new_models(rows.where(rows.take(self.point.it) < self.max_iter))
-        # The counts and the lowest loss at the start of the iteration, for a hand-off in it (from here on).
-        for name in ("n_system", "n_fun", "best_val", "best_loss", "best_by_system", "best_x"):
-            self.record.at_start.setdefault(name, getattr(self.record, name).clone())[rows.idx] = rows.take(
-                getattr(self.record, name)
-            )
+    def _steps(self, rows, fresh):
+        """The damped step of each problem (``compute_step``), with the damping capped by ``max_step``."""
+        lm = self.state
         # A damping beyond the solve dtype, which the generator rescales (lam * max(D) stays finite) and a cast here
         # would turn into inf: its rule.
-        self._hand_off(rows.where(rows.take(self.lm.lam) > self.solve_max), with_step=False)
-        rows = rows.where(rows.take(self.lm.lam) <= self.solve_max)
-        if not len(rows):
-            return
+        self._hand_off(rows.where(rows.take(lm.lam) > self.solve_max), step_known=False)
+        rows = rows.where(rows.take(lm.lam) <= self.solve_max)
         g, H = rows.take(self.point.g), rows.take(self.point.H)
-        lam = transfer(rows.take(self.lm.lam), g.device, g.dtype)[:, None]
+        lam = self._per_row(rows.take(lm.lam), g)
         if self.marquardt:  # MINPACK: the largest curvature seen so far
-            seen, diag, _ = marquardt_diagonal(H.diagonal(dim1=-2, dim2=-1), rows.take(self.lm.seen))
-            rows.put(self.lm.seen, seen)
+            seen, diag, _ = marquardt_diagonal(H.diagonal(dim1=-2, dim2=-1), rows.take(lm.seen))
+            rows.put(lm.seen, seen)
             damp = lam * diag
         else:
             damp = lam.expand_as(g)
@@ -617,234 +375,67 @@ class LevenbergMarquardtPhases:
         d_max = d.abs().amax(-1)
         d = d * torch.clamp(self.max_step / torch.clamp(d_max, min=1e-12), max=1.0)[:, None]
         solved = ((info == 0) & torch.isfinite(d_max)).cpu()
-        rows.put(self.trial.d, d)
-        rows.put(self.trial.damp, damp)
-        rows.put(self.trial.pred, lane(-((g * d).sum(-1) + 0.5 * (d * (H @ d[..., None])[..., 0]).sum(-1))))
-        rows.put(self.trial.step_max, lane(d.abs().amax(-1)))
-        x, x_new = rows.take(self.point.x), self._retract(rows.take(self.point.x), d.to("cpu"))
-        rows.put(self.trial.x, x_new)
-        moved = (x_new != x).any(-1)
-        repeated = moved & rows.take(self.lm.has_rejected) & (x_new == rows.take(self.lm.rejected_x)).all(-1)
-        self._hand_off(rows.where(~solved), with_step=False)  # the generator raises the damping and its floor
-        self._hand_off(rows.where(solved & (~moved | repeated)), with_step=True)
-        rows = rows.where(solved & moved & ~repeated)
-        rows.put(self.trial.system, (rows.take(self.lm.rejections) == 0) | (not self.has_value_fun))
-        rows.put(self.stage, _TRIAL)
+        rows.put(lm.damp, damp)
+        self._hand_off(rows.where(~solved), step_known=False)  # the generator raises the damping and its floor
+        return rows.where(solved), d[solved.to(d.device)]
 
-    def _check_new_models(self, rows):
-        """The checks at a new point: a finite model, a zero gradient, ``gtol``. Returns the problems that go on."""
-        fresh = rows.where(rows.take(self.point.fresh))
-        if len(fresh):
-            g, H = fresh.take(self.point.g), fresh.take(self.point.H)
-            finite = (torch.isfinite(g).all(-1) & torch.isfinite(H).flatten(1).all(-1)).cpu()
-            it = fresh.take(self.point.it)
-            self.driver.finish(fresh.where(~finite), False, "gradient or curvature is not finite", it[~finite])
-            g_max = lane(g.abs().amax(-1))
-            zero = finite & (g_max == 0)
-            self.driver.finish(fresh.where(zero), True, "gradient is zero", it[zero])
-            if self.gtol > 0:
-                small = finite & (g_max != 0) & (g_max <= self.gtol)
-                self.driver.finish(fresh.where(small), True, "gradient below gtol", it[small])
-            fresh.put(self.point.fresh, False)
-        return rows.where(~self.driver.done[rows.idx])
-
-    def _judge(self, rows, reply):
-        """The acceptance test of each trial, on its loss (``trust_region``'s, with ``min_gain = 0``)."""
-        fn, f_val, pred = lane(reply.loss), rows.take(self.point.f_val), rows.take(self.trial.pred)
-        noise = rounding_noise(f_val, self.loss_dtype)
-        rho = gain_ratio(f_val - fn, pred)
-        small = trial_small(rows.take(self.trial.step_max), fn, f_val, noise, self.step_tol)
-        ok = accept_trial(torch.ones_like(small), fn, f_val, pred, rho, small, 0.0)
-        rows.put(self.trial.rho, rho)
-        rows.put(self.trial.fn_tested, fn)
-        system_trial = rows.take(self.trial.system)
-        if reply.g is not None:
-            take = ok & system_trial
-            self._accept(rows.where(take), fn[take], fn[take], reply.where(take))
-        rows.where(ok & ~system_trial).put(self.stage, _CONFIRM)  # an accepted value-only trial: its system next
-        self._reject(rows.where(~ok), fn[~ok], reply.where(~ok))
-
-    def _accept(self, rows, fn, f_next, reply):
-        """Move each problem to its accepted trial (``step_accepted``).
-
-        ``fn`` is the loss that the acceptance saw, ``f_next`` the system's.
-        """
-        lightly = (
-            (rows.take(self.trial.damp) <= 1e-3 * rows.take(self.point.H).diagonal(dim1=-2, dim2=-1).abs())
-            .all(-1)
-            .cpu()
-        )
-        short = self._short(rows)
+    def _accepted(self, rows):
+        lm = self.state
+        lightly = (rows.take(lm.damp) <= 1e-3 * rows.take(self.point.H).diagonal(dim1=-2, dim2=-1).abs()).all(-1).cpu()
+        x_new = rows.take(self.trial.x)
+        short = self._step_small(rows.take(self.point.x), rows.take(self.trial.step_max), x_new)
         gn_check = short & ~lightly  # the Gauss-Newton step must judge the distance: the generator's rule
-        self._hand_off(rows.where(gn_check), with_step=True)
-        keep = ~gn_check
-        rows, fn, f_next, reply, short = rows.where(keep), fn[keep], f_next[keep], reply.where(keep), short[keep]
-        if not len(rows):
-            return
-        stops = (
-            short & ((rows.take(self.point.g) * rows.take(self.trial.d)).sum(-1) < 0).cpu()
-        )  # a lightly damped descent step
-        rows.put(
-            self.lm.lam, damping_after_accept(rows.take(self.lm.lam), rows.take(self.trial.rho), 0.0)
-        )  # no floor here
-        rows.put(self.lm.nu, 2.0)
-        ftol_hit = function_change_small(self.ftol, rows.take(self.point.f_val), fn)
-        rows.put(self.point.x, rows.take(self.trial.x))
-        rows.put(self.point.f, reply.loss)
-        rows.put(self.point.f_val, f_next)
-        rows.put(self.point.g, reply.g)
-        rows.put(self.point.H, reply.H)
-        for flags, value in ((self.lm.rejections, 0), (self.lm.has_rejected, False), (self.lm.has_first, False)):
-            rows.put(flags, value)
-        rows.put(self.point.fresh, True)
-        self.point.it[rows.idx] += 1
-        it = rows.take(self.point.it)
-        self.driver.finish(rows.where(stops), True, "step below step_tol", it[stops])
-        self.driver.finish(rows.where(~stops & ftol_hit), True, "function change below ftol", it[~stops & ftol_hit])
-        rows.put(self.stage, _STEP)
+        self._hand_off(rows.where(gn_check), step_known=True)
+        stay = ~gn_check
+        rows, short = rows.where(stay), short[stay]
+        # A lightly damped descent step that is short ends the run.
+        stops = short & ((rows.take(self.point.g) * rows.take(self.trial.d)).sum(-1) < 0).cpu()
+        lam = damping_after_accept(rows.take(lm.lam), rows.take(self.trial.rho), 0.0)  # no floor here
+        rows.put(lm.lam, lam)
+        rows.put(lm.nu, 2.0)
+        rows.put(lm.has_first, False)
+        return stay, stops, torch.zeros_like(stops)
 
-    def _reject(self, rows, fn, reply):
-        """Raise the damping after each rejected trial (``step_rejected``), or hand off on evidence at a minimiser."""
-        if not len(rows):
-            return
-        first = rows.take(self.lm.rejections) == 0
-        pred_first = torch.where(first, rows.take(self.trial.pred), rows.take(self.lm.pred_first))
-        first_x = torch.where(first[:, None], rows.take(self.trial.x), rows.take(self.lm.first_x))
-        has_first = first | rows.take(self.lm.has_first)
+    def _rejected(self, rows, fn):
+        lm = self.state
+        first = rows.take(self.rejected.rejections) == 0
+        pred_first = torch.where(first, rows.take(self.trial.pred), rows.take(lm.pred_first))
+        first_x = torch.where(first[:, None], rows.take(self.trial.x), rows.take(lm.first_x))
+        has_first = first | rows.take(lm.has_first)
         f_val, finite = rows.take(self.point.f_val), torch.isfinite(fn)
         noise = rounding_noise(f_val, self.loss_dtype)
         # The evidence at a minimiser, which the generator weighs with solves of its own.
         evidence = has_first & finite & unmoved(self.manifold, rows.take(self.point.x), first_x, batch=True)
         evidence |= below_noise(pred_first, fn, f_val, self.loss_dtype)
-        evidence |= (
-            finite & (rows.take(self.trial.pred).abs() <= noise) & (fn <= f_val + noise)
-        )  # the Gauss-Newton trial
-        self._hand_off(rows.where(evidence), with_step=True)
+        # The Gauss-Newton trial.
+        evidence |= finite & (rows.take(self.trial.pred).abs() <= noise) & (fn <= f_val + noise)
+        self._hand_off(rows.where(evidence), step_known=True)
         stay = ~evidence
-        rows, reply = rows.where(stay), reply.where(stay)
+        rows = rows.where(stay)
         if not len(rows):
-            return
-        rows.put(self.lm.has_first, has_first[stay])
-        rows.put(self.lm.pred_first, pred_first[stay])
-        rows.put(self.lm.first_x, first_x[stay])
+            return stay
+        rows.put(lm.has_first, has_first[stay])
+        rows.put(lm.pred_first, pred_first[stay])
+        rows.put(lm.first_x, first_x[stay])
         if self.marquardt:
             diag_max = lane(rows.take(self.point.H).diagonal(dim1=-2, dim2=-1).amax(-1))
-            cap = damping_cap(self.ridge_cap, diag_max, lane(rows.take(self.lm.seen).amax(-1)))
+            cap = damping_cap(self.ridge_cap, diag_max, lane(rows.take(lm.seen).amax(-1)))
         else:
             cap = torch.full((len(rows),), self.ridge_cap / 1.0, dtype=torch.float64)
-        lam = rows.take(self.lm.lam)
-        rows.put(self.lm.lam, damping_after_reject(lam, lam * rows.take(self.lm.nu), cap))
-        self.lm.nu[rows.idx] *= 2.0
-        rows.put(self.lm.rejected_x, rows.take(self.trial.x))
-        rows.put(self.lm.rejected_f, lane(reply.loss))
-        rows.put(self.lm.rejected_by_system, reply.kind == SYSTEM)
-        rows.put(self.lm.rejected_d, rows.take(self.trial.d))
-        rows.put(self.lm.has_rejected, True)
-        self.lm.rejections[rows.idx] += 1
-        self.point.it[rows.idx] += 1
-        out = rows.where(rows.take(self.lm.rejections) >= self.max_rejections)
-        self.driver.finish(out, False, "too many rejected steps in a row", out.take(self.point.it))
-        rows.put(self.stage, _STEP)
+        lam = rows.take(lm.lam)
+        rows.put(lm.lam, damping_after_reject(lam, lam * rows.take(lm.nu), cap))
+        lm.nu[rows.idx] *= 2.0
+        return stay
 
-    # The hand-off to the generators.
-
-    def _hand_off(self, rows, *, with_step: bool) -> None:
-        """Hand each problem of ``rows`` to its generator, resumed at the start of its current iteration.
-
-        With ``with_step``, the generator takes the step and trial point solved; the evaluations of that iteration
-        answer its requests for them again.
-        """
-        for i in rows.tolist():
-            state = self._resume_state(i, with_step)
-            point, kept = self.trial.x[i].clone(), []
-            if self.stage[i] in (_TRIAL, _CONFIRM):
-                if bool(self.trial.system[i]):
-                    kept.append(
-                        (
-                            SYSTEM,
-                            point,
-                            (
-                                self._loss(self.kept.trial_loss, i, True),
-                                self.kept.trial_g[i].clone(),
-                                self.kept.trial_H[i].clone(),
-                            ),
-                        )
-                    )
-                else:
-                    kept.append((VALUE, point, self._loss(self.kept.trial_loss, i, False)))
-                if self.stage[i] == _CONFIRM:
-                    confirm = (
-                        self._loss(self.kept.confirm_loss, i, True),
-                        self.kept.confirm_g[i].clone(),
-                        self.kept.confirm_H[i].clone(),
-                    )
-                    kept.append((SYSTEM, point, confirm))
-            self.driver.hand_off(i, state, kept)
-
-    def _resume_state(self, i: int, with_step: bool) -> LevenbergMarquardtResume:
-        """Problem ``i``'s state at the start of its current iteration, as its generator resumes from it."""
-        rejected_f = self._loss(self.lm.rejected_f, i, bool(self.lm.rejected_by_system[i]))
-        rejected = (self.lm.rejected_x[i].clone(), rejected_f, self.lm.rejected_d[i].clone())
-        model = LocalQuadraticModel(self.point.f[i].clone(), self.point.g[i].clone(), self.point.H[i].clone())
-        loop = Resume(
-            self.point.x[i].clone(),
-            self.point.f[i].clone(),
-            None,
-            model,
-            int(self.point.it[i]),
-            int(self.lm.rejections[i]),
-            rejected if bool(self.lm.has_rejected[i]) else None,
-        )
-        start, has_first = self.record.at_start, bool(self.lm.has_first[i])
-        best = math.isfinite(start["best_val"][i])
+    def _resume_state(self, i: int, step_known: bool) -> LevenbergMarquardtResume:
+        lm, has_first = self.state, bool(self.state.has_first[i])
         return LevenbergMarquardtResume(
-            loop,
-            lam=float(self.lm.lam[i]),
-            nu=float(self.lm.nu[i]),
-            curvature_seen=self.lm.seen[i].clone() if self.marquardt else None,
-            pred_first=float(self.lm.pred_first[i]) if has_first else math.inf,
-            first_x=self.lm.first_x[i].clone() if has_first else None,
-            step=self.trial.d[i].clone() if with_step else None,
-            point=self.trial.x[i].clone() if with_step else None,
-            n_system=int(start["n_system"][i]),
-            n_fun=int(start["n_fun"][i]),
-            recorded_best=(
-                start["best_x"][i].clone(),
-                self._loss(start["best_loss"], i, bool(start["best_by_system"][i])),
-            )
-            if best
-            else None,
+            self._loop_resume(i),
+            lam=float(lm.lam[i]),
+            nu=float(lm.nu[i]),
+            curvature_seen=lm.seen[i].clone() if self.marquardt else None,
+            pred_first=float(lm.pred_first[i]) if has_first else math.inf,
+            first_x=lm.first_x[i].clone() if has_first else None,
+            step=self.trial.d[i].clone() if step_known else None,
+            point=self.trial.x[i].clone() if step_known else None,
         )
-
-    # Helpers.
-
-    def _loss(self, losses: torch.Tensor, i: int, by_system: bool) -> torch.Tensor:
-        """Problem ``i``'s loss in ``losses`` (kept in float64), in the dtype of the function that gave it."""
-        return losses[i].to(self.loss_dtype if by_system else self.value_dtype)
-
-    def _keep(self, rows, reply, which: str) -> None:
-        """Keep the replies of this iteration's evaluations, for a hand-off later in it."""
-        rows.put(getattr(self.kept, f"{which}_loss"), lane(reply.loss))
-        if reply.g is not None:
-            rows.put(getattr(self.kept, f"{which}_g"), reply.g)
-            rows.put(getattr(self.kept, f"{which}_H"), reply.H)
-
-    def _record(self, rows, points, losses, by_system: bool) -> None:
-        """Note each evaluation's loss: the lowest finite one per problem and its point, the earliest on ties."""
-        values = lane(losses)
-        better = torch.isfinite(values) & (values < rows.take(self.record.best_val))
-        if bool(better.any()):
-            b = rows.where(better)
-            b.put(self.record.best_val, values[better])
-            b.put(self.record.best_loss, values[better])
-            b.put(self.record.best_by_system, by_system)
-            b.put(self.record.best_x, points[better])
-
-    def _retract(self, points: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
-        d_x = transfer(d, points.device, points.dtype)
-        return points + d_x if self.manifold is None else self.manifold.plus(points, d_x).reshape(points.shape)
-
-    def _short(self, rows) -> torch.Tensor:
-        """``step_small`` of each trial's step from its point (the trial point is the retracted step)."""
-        small = rows.take(self.trial.step_max) < self.step_tol
-        return small | relative_step_small(self.xtol, rows.take(self.point.x), rows.take(self.trial.x), batch=True)
