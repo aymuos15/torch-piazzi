@@ -1,12 +1,10 @@
 """The vectorised phases of batched L-BFGS and BFGS, against the problems' generators.
 
 With ``vectorised=True`` the problems advance together in tensor operations (``piazzi._lbfgs.QuasiNewtonPhases``, run by
-``piazzi._batch_driver``). Their dot products are sums over the rows of a batch, which can round differently from the
-``torch.dot`` of single runs, so a problem's path may differ from its generator's in the last bits
-(:func:`test_phases_against_single_runs_to_a_tolerance`). With the generators' dot products replaced by the phases'
-(the ``row_sums`` fixture, on for every other test), each problem must take its generator's path in a batched run
-without the phases (``vectorised=False``) bit for bit, with the same evaluations and the same message: on the small
-problems here, a sum over a row rounds the same for one vector as in a batch.
+``piazzi._batch_driver``). Each problem must take its generator's path in a batched run without the phases
+(``vectorised=False``) bit for bit, with the same evaluations and the same message: the phases share the rules and the
+dot products (``piazzi._tensors.dot``, a sum over the last dimension, which on the small problems here rounds the same
+for one vector as for a row of a batch).
 """
 
 import math
@@ -19,14 +17,6 @@ import piazzi
 import piazzi._lbfgs as qn
 
 D = torch.float64
-SINGLE_RUN = {"dot": qn.dot, "matvec": qn.matvec}
-
-
-@pytest.fixture(autouse=True)
-def row_sums(monkeypatch):
-    """The generators' dot products as the phases' (single runs with them follow the phases bit for bit)."""
-    monkeypatch.setattr(qn, "dot", qn.rows_dot)
-    monkeypatch.setattr(qn, "matvec", qn.rows_matvec)
 
 
 # The settings each comparison runs: the defaults, a short history, xtol in place of step_tol, ftol, gtol, small steps
@@ -260,19 +250,3 @@ def test_a_single_runs_checks_come_first():
     x0, args = batch(16)
     with pytest.raises(ValueError, match="history_size must be at least 1"):
         piazzi.minimize_batched(rosenbrock, x0, args=args, vectorised=True, options={"history_size": 0})
-
-
-@pytest.mark.parametrize("dtype", [D, torch.float32])
-@pytest.mark.parametrize("method", ["lbfgs", "bfgs"])
-def test_phases_against_single_runs_to_a_tolerance(method, dtype, monkeypatch):
-    """With the dot products of single runs (``torch.dot``), the paths may differ in the last bits and then diverge
-    near a tolerance; each problem still ends converged at the same minimiser, to a tolerance."""
-    for name, function in SINGLE_RUN.items():
-        monkeypatch.setattr(qn, name, function)
-    x0, args = batch(dtype=dtype)
-    options = {"max_iter": 300}
-    a = piazzi.minimize_batched(rosenbrock, x0, method, args=args, vectorised=False, options=options)
-    b = piazzi.minimize_batched(rosenbrock, x0, method, args=args, vectorised=True, options=options)
-    assert a.converged.all() and b.converged.all()
-    tolerance = 1e-5 if dtype == D else 2e-2
-    torch.testing.assert_close(b.x, a.x, atol=tolerance, rtol=0)

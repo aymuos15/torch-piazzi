@@ -381,9 +381,9 @@ def test_float32_registration_sweep_converges():
     one pivot, from which each single run's differs by an ulp, and rounds its reductions in its own way), at the
     same rate. The seed-targeted tests above keep the single-problem
     path. A converged run must also be at the minimiser. The sweep runs each problem in its generator
-    (``vectorised=False``): the vectorised phases round their dot products and SE(3) retractions in their own way,
-    and in that rounding seed 397 (three orders) and 795 ("elementwise") still end "line search failed twice in a row"
-    at the minimiser, after a step from a curvature history inflated by rounding noise."""
+    (``vectorised=False``): the vectorised phases retract on SE(3) with one batched ``plus``, which rounds in its own
+    way, and in that rounding seed 397 (three orders) and 795 ("elementwise") still end "line search failed twice in a
+    row" at the minimiser, after a step from a curvature history inflated by rounding noise (#198)."""
     context = multiprocessing.get_context("spawn")  # fork is unsafe once torch has started its threads
     with concurrent.futures.ProcessPoolExecutor(len(TRANSFORMS), mp_context=context) as pool:
         failures = [f for found in pool.map(sweep_failures, TRANSFORMS) for f in found]

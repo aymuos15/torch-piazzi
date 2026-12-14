@@ -36,7 +36,7 @@ from ._stopping import (
     unmoved,
     within,
 )
-from ._tensors import check_x0, lane, retract, transfer
+from ._tensors import check_x0, dot, lane, matvec, retract, transfer
 
 LineSearch = Literal["armijo", "gll", "zh_average", "strong_wolfe", "hager_zhang"]
 
@@ -166,32 +166,6 @@ def step_verdict(
     if step_small and (step0_small or near or decrease <= noise):
         return 1
     return 2 if by_ftol else 0
-
-
-def dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """``a^T b`` in a single run: ``torch.dot``."""
-    return torch.dot(a, b)
-
-
-def matvec(H: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    """``H v`` in a single run: ``H @ v``."""
-    return H @ v
-
-
-def rows_dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """``a^T b`` for each row of a batch, in the vectorised phases: a product and a sum over the last dimension.
-
-    It can round differently from :func:`dot` (``torch.dot`` and its BLAS kernel), so a problem in the phases may
-    differ from its single run in the last bits. On small vectors it rounds the same for one vector as for a row of a
-    batch: with :func:`dot` and :func:`matvec` replaced by :func:`rows_dot` and :func:`rows_matvec`, single runs and the
-    problems' generators follow the phases bit for bit, which the tests use.
-    """
-    return (a * b).sum(-1)
-
-
-def rows_matvec(H: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    """``H v`` for each row of a batch, with the rounding of :func:`rows_dot`."""
-    return (H * v[..., None, :]).sum(-1)
 
 
 class LimitedMemory:
@@ -1026,8 +1000,8 @@ class _BatchedPairs:
         idx = rows.idx
         self.S[idx] = torch.cat([self.S[idx, 1:], s[:, None]], 1)
         self.Y[idx] = torch.cat([self.Y[idx, 1:], y[:, None]], 1)
-        self.rho[idx] = torch.cat([self.rho[idx, 1:], (1.0 / rows_dot(y, s))[:, None]], 1)
-        self.scale[idx] = rows_dot(s, y) / rows_dot(y, y)
+        self.rho[idx] = torch.cat([self.rho[idx, 1:], (1.0 / dot(y, s))[:, None]], 1)
+        self.scale[idx] = dot(s, y) / dot(y, y)
         self.count[idx] = (self.count[idx] + 1).clamp(max=self.size)
 
     def direction(self, rows, g: torch.Tensor) -> torch.Tensor:
@@ -1039,13 +1013,13 @@ class _BatchedPairs:
         alphas: dict[int, torch.Tensor] = {}
         for j in reversed(range(first, self.size)):
             valid = (count >= self.size - j)[:, None]
-            a = rho[:, j] * rows_dot(S[:, j], qv)
+            a = rho[:, j] * dot(S[:, j], qv)
             qv = torch.where(valid, qv - a[:, None] * Y[:, j], qv)
             alphas[j] = a
         qv = torch.where((count > 0)[:, None], qv * self.scale[idx][:, None], qv)
         for j in range(first, self.size):
             valid = (count >= self.size - j)[:, None]
-            b = rho[:, j] * rows_dot(Y[:, j], qv)
+            b = rho[:, j] * dot(Y[:, j], qv)
             qv = torch.where(valid, qv + S[:, j] * (alphas[j] - b)[:, None], qv)
         return qv
 
@@ -1065,21 +1039,21 @@ class _BatchedInverse:
 
     def update(self, rows, s: torch.Tensor, y: torch.Tensor) -> None:
         idx, n = rows.idx, s.shape[-1]
-        sy = rows_dot(s, y)
-        start = torch.eye(n, dtype=s.dtype)[None] * (sy / rows_dot(y, y))[:, None, None]
+        sy = dot(s, y)
+        start = torch.eye(n, dtype=s.dtype)[None] * (sy / dot(y, y))[:, None, None]
         H = torch.where(self.has[idx][:, None, None], self.H[idx], start)
         rho = 1.0 / sy
-        hy = rows_matvec(H, y)
+        hy = matvec(H, y)
         outer_shy = s[:, :, None] * hy[:, None, :] + hy[:, :, None] * s[:, None, :]
         self.H[idx] = (
             H
             - rho[:, None, None] * outer_shy
-            + (rho * rho * rows_dot(y, hy) + rho)[:, None, None] * (s[:, :, None] * s[:, None, :])
+            + (rho * rho * dot(y, hy) + rho)[:, None, None] * (s[:, :, None] * s[:, None, :])
         )
         self.has[idx] = True
 
     def direction(self, rows, g: torch.Tensor) -> torch.Tensor:
-        return torch.where(self.used(rows)[:, None], -rows_matvec(self.H[rows.idx], g), -g)
+        return torch.where(self.used(rows)[:, None], -matvec(self.H[rows.idx], g), -g)
 
 
 class QuasiNewtonPhases:
@@ -1234,13 +1208,13 @@ class QuasiNewtonPhases:
         if not len(rows):
             return
         d = self.memory.direction(rows, g)
-        gtd = lane(rows_dot(g, d))
+        gtd = lane(dot(g, d))
         norms = lane(torch.linalg.vector_norm(g, dim=-1) * torch.linalg.vector_norm(d, dim=-1))
         bad = not_descent(gtd, norms, self.eps)
         if bool(bad.any()):  # not a descent direction: restart from steepest descent
             self.memory.clear(rows.where(bad))
             d = torch.where(bad[:, None], -g, d)
-            gtd = torch.where(bad, lane(rows_dot(g, d)), gtd)
+            gtd = torch.where(bad, lane(dot(g, d)), gtd)
         used = self.memory.used(rows)
         d_max = lane(d.abs().amax(-1))
         t = first_step(self.lr, used, lane(g.abs().sum(-1)), d_max, self.max_step)
@@ -1377,7 +1351,7 @@ class QuasiNewtonPhases:
         t, t0, gtd = rows.take(self.t), rows.take(self.t0), rows.take(self.gtd)
         s = _per_row(t, g_new) * rows.take(self.d)
         y = g_new - rows.take(self.g)
-        sy = lane(rows_dot(s, y))
+        sy = lane(dot(s, y))
         has_first = rows.take(self.has_first)
         noisy = has_first & noisy_curvature(t, t0, sy, gtd, self.c1)
         norms = lane(torch.linalg.vector_norm(s, dim=-1) * torch.linalg.vector_norm(y, dim=-1))

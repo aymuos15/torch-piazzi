@@ -43,7 +43,7 @@ import torch
 from ._arguments import check_integer
 from ._requests import Requests, drive, relay
 from ._stopping import maximum, minimum, rounding_noise, unmoved, within
-from ._tensors import detach_tree, host_scalars
+from ._tensors import detach_tree, dot, host_scalars
 
 if TYPE_CHECKING:
     from ._bounds import Box
@@ -517,7 +517,7 @@ def wolfe_steps(
     x_new = retract(manifold, x, t * d)
     f_new, aux_new, g_new = yield x_new
     g_new_v: torch.Tensor = g_new
-    f_new_v, gtd_new = host_scalars(f_new, torch.dot(g_new_v, d))
+    f_new_v, gtd_new = host_scalars(f_new, dot(g_new_v, d))
     x_first = x_new if math.isfinite(f_new_v) else None
     first_unmoved = used_memory and x_first is not None and unmoved(manifold, x, x_first)
 
@@ -564,7 +564,7 @@ def wolfe_steps(
         x_new = retract(manifold, x, t * d)
         f_new, aux_new, g_new = yield x_new
         g_new_v = g_new
-        f_new_v, gtd_new = host_scalars(f_new, torch.dot(g_new_v, d))
+        f_new_v, gtd_new = host_scalars(f_new, dot(g_new_v, d))
         ls_iter += 1
 
     if ls_iter == max_ls and not done and not bracket:
@@ -633,7 +633,7 @@ def wolfe_steps(
         x_new = retract(manifold, x, t * d)
         f_new, aux_new, g_new = yield x_new
         g_new_v = g_new
-        f_new_v, gtd_new = host_scalars(f_new, torch.dot(g_new_v, d))
+        f_new_v, gtd_new = host_scalars(f_new, dot(g_new_v, d))
         ls_iter += 1
 
         if not math.isfinite(f_new_v) or f_new_v > f_val + c1 * t * gtd or f_new_v >= bracket_f[low_pos]:
@@ -761,7 +761,7 @@ def hager_zhang_steps(
         x_t = retract(manifold, x, t * d)
         f_t, aux_t, g_t = yield x_t
         alphas.append(t)
-        f_value, slope = host_scalars(f_t, torch.dot(g_t, d))
+        f_value, slope = host_scalars(f_t, dot(g_t, d))
         values.append(f_value)
         slopes.append(slope)
         pts_x.append(x_t)

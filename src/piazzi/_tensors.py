@@ -57,6 +57,30 @@ def lane(t: torch.Tensor) -> torch.Tensor:
     return transfer(t, "cpu", torch.float64)
 
 
+def dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``a^T b`` over the last dimension: of two vectors, or of each row of a batch.
+
+    A product and a sum rather than ``torch.dot``, which takes vectors only and whose kernel no batched operator
+    reproduces (not even ``torch.vmap(torch.dot)``): the generic minimisers use this one form in single runs and in
+    their vectorised phases, so a problem rounds the same in both (on vectors of up to some tens of thousands of
+    entries, beyond which the sum of one vector is split over threads). The Cauchy point and subspace step of
+    L-BFGS-B (``_lbfgsb.py``, which the phases do not run) keep ``torch.dot``.
+    """
+    return (a * b).sum(-1)
+
+
+def matvec(H: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """``H v``, of one matrix ``(n, n)`` and vector ``(n,)``, or of a batch ``(k, n, n)`` and ``(k, n)``.
+
+    A batched matrix product, with a batch of one for a single matrix: the batched kernel rounds each product the same
+    whatever the batch size (a plain ``H @ v`` does not), so single runs and the vectorised phases agree, and unlike a
+    product and a sum it needs no temporary of the size of ``H`` and runs at the speed of ``H @ v``.
+    """
+    if H.dim() == 2:
+        return torch.matmul(H[None], v[None, :, None])[0, :, 0]
+    return torch.matmul(H, v[..., None])[..., 0]
+
+
 def host_scalars(*values: torch.Tensor) -> list[float]:
     """Read scalar diagnostics with a single synchronisation on an accelerator."""
     return [v.item() for v in values] if values[0].device.type == "cpu" else stacked_scalars(values)

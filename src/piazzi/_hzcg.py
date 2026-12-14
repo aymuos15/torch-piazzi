@@ -17,7 +17,7 @@ from ._progress import with_progress
 from ._requests import Requests, relay, solver
 from ._results import Callback, OptimizeResult, RunReport
 from ._stopping import function_change_small, gradient_small, relative_step_small, start_verdict, within
-from ._tensors import check_x0, host_scalars, retract
+from ._tensors import check_x0, dot, host_scalars, retract
 
 __all__ = ["hzcg"]
 
@@ -38,13 +38,13 @@ def _direction(g: torch.Tensor, g_new: torch.Tensor, d: torch.Tensor, eta: float
     """
     y = g_new - g
     dy, d_norm, y_norm, g_norm, yg, yy, dg = host_scalars(
-        torch.dot(d, y),
+        dot(d, y),
         torch.linalg.vector_norm(d),
         torch.linalg.vector_norm(y),
         torch.linalg.vector_norm(g),
-        torch.dot(y, g_new),
-        torch.dot(y, y),
-        torch.dot(d, g_new),
+        dot(y, g_new),
+        dot(y, y),
+        dot(d, g_new),
     )
     eps = torch.finfo(g.dtype).eps
     if not math.isfinite(dy) or dy <= eps * d_norm * y_norm:
@@ -58,7 +58,7 @@ def _direction(g: torch.Tensor, g_new: torch.Tensor, d: torch.Tensor, eta: float
         return -g_new, False
     candidate = -g_new + beta * d
     slope, g_new_norm, candidate_norm = host_scalars(
-        torch.dot(g_new, candidate), torch.linalg.vector_norm(g_new), torch.linalg.vector_norm(candidate)
+        dot(g_new, candidate), torch.linalg.vector_norm(g_new), torch.linalg.vector_norm(candidate)
     )
     scale = g_new_norm * candidate_norm
     if not math.isfinite(slope) or slope >= -eps * scale:
@@ -275,7 +275,7 @@ def hzcg(
     d, conjugate, length = -g, False, initial_length()
     for it in range(max_iter):
         f_start, x_start = f, x
-        slope, d_max = host_scalars(torch.dot(g, d), d.abs().max())
+        slope, d_max = host_scalars(dot(g, d), d.abs().max())
         if not math.isfinite(slope) or slope >= 0:
             stop = notify(it, f_start, False)
             return result(it + 1, False, "stopped by callback" if stop else "no finite descent direction")
