@@ -124,9 +124,9 @@ class Trial:
 class Resume:
     """The state of a run of :func:`trust_region` at the start of an iteration, from which it continues.
 
-    What a batched run's vectorised phases (:class:`piazzi._levenberg_marquardt.LevenbergMarquardtPhases`) hand to the
+    What a batched run's vectorised phases (:class:`piazzi._trust_region_phases.TrustRegionPhases`) hand to the
     generator of a problem that leaves them: the loop then runs that iteration and the rest as if it had run from the
-    start.
+    start, with the counts and the lowest loss recorded so far.
 
     Attributes:
         x (Tensor): the current point, flat.
@@ -137,6 +137,9 @@ class Resume:
         rejections (int): the rejections in a row so far.
         rejected (tuple, optional): the last rejected trial since the last accepted one: its point (before the line
             search), its loss and its direction.
+        full_first (bool): whether the next first trial from a linearisation evaluates the full system.
+        n_system (int): the evaluations of the system so far. n_fun (int): the value-only ones.
+        recorded_best (tuple, optional): the lowest finite loss evaluated so far and its point, ``(x, loss)``.
     """
 
     x: torch.Tensor
@@ -146,6 +149,10 @@ class Resume:
     iteration: int
     rejections: int
     rejected: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+    full_first: bool
+    n_system: int
+    n_fun: int
+    recorded_best: tuple[torch.Tensor, torch.Tensor] | None
 
 
 class TrustRegionStrategy(Protocol):
@@ -233,7 +240,8 @@ def trust_region(
     projected search still runs from it unless the direction repeats too.
 
     With ``resume``, the run continues from that state (the strategy holds its own, set up by its solver): the start
-    is neither evaluated nor checked again, and ``strategy.start`` is not called.
+    is neither evaluated nor checked again, ``strategy.start`` is not called, and the counts and the lowest loss
+    recorded are those of the state.
 
     A generator of evaluation requests (:mod:`piazzi._requests`), which returns the result.
     """
@@ -243,6 +251,10 @@ def trust_region(
         f, aux, mc = yield from eval_sys(x)
     else:
         x, f, aux, mc = resume.x, resume.f, resume.aux, resume.model
+        run.counts.n_system, run.counts.n_fun = resume.n_system, resume.n_fun
+        if resume.recorded_best is not None:
+            best_x, best_loss = resume.recorded_best
+            run.recorded_best = best_x.reshape(run.shape).clone(), best_loss.clone(), best_loss.item()
 
     def result(n_iter: int, converged: bool, message: str) -> OptimizeResult:
         return run.result(x, f, aux, n_iter, converged, message)
@@ -262,7 +274,7 @@ def trust_region(
     new_model = True
     box: Box | None = None  # with bounds, the bounds as the current model sees them
     # Whether the first trial from a linearisation evaluates the full system: a bet that it is accepted.
-    full_first = first_trial != "value"
+    full_first = first_trial != "value" if resume is None else resume.full_first
     aux_new = aux
     f_val = f.item()  # the loss of the current point, read once: kept until the point changes
     for it in range(first_iteration, max_iter):

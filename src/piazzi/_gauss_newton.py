@@ -392,13 +392,8 @@ def gauss_newton(
     x, shape = check_x0(x0, manifold)
     limits = feasible_bounds(bounds, x, shape) if bounded else None
     run = RunReport(shape, callback)
-    if _resume is not None:
-        # Private: the hand-off of a batched run's vectorised phases, which cover Levenberg-Marquardt without bounds.
-        assert method == "lm" and not bounded and not inexact_linear
-        run.counts.n_system, run.counts.n_fun = _resume.n_system, _resume.n_fun
-        if _resume.recorded_best is not None:
-            best_x, best_loss = _resume.recorded_best
-            run.recorded_best = best_x.reshape(shape).clone(), best_loss.clone(), best_loss.item()
+    # Private: the hand-off of a batched run's vectorised phases, which cover Levenberg-Marquardt without bounds.
+    assert _resume is None or (method == "lm" and not bounded and not inexact_linear)
     evaluator = SystemEvaluator(
         system,
         value_fun,
