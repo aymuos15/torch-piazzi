@@ -6,21 +6,26 @@ with its own line search, curvature history, stopping rules, counts and message.
 one call of the user's batched function on just those rows. The gradient of a call comes from one reverse-mode pass on
 the sum of its losses, which relies on the rows being independent. A call of Armijo trials keeps its graph, and the rows
 that accept their trial get their gradients from one backward through it before the next call (deferred gradients).
+With ``vectorised``, ``lbfgs`` and ``bfgs`` with the Armijo search run instead in the vectorised phases of
+:class:`piazzi._lbfgs.QuasiNewtonPhases`, on the same driver.
 """
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
 
 from ._batch import _slice_tree
-from ._batch_driver import Deferred
+from ._batch_driver import BatchDriver, Deferred, ScalarReply
 from ._batched import (
+    PHASES_MIN_BATCH,
     BatchedOptimizeResult,
     _bounds_of_problems,
     _check_losses,
+    _from_columns,
     _not_called,
     _ProblemScales,
     _scales_of_problems,
@@ -30,9 +35,9 @@ from ._batched import (
 )
 from ._evaluation import tangent_leaf
 from ._hzcg import hzcg
-from ._lbfgs import bfgs, lbfgs
-from ._manifolds import Manifold, XScale
-from ._requests import FUN_GRAD, TRIAL, VALUE
+from ._lbfgs import QuasiNewtonPhases, bfgs, lbfgs
+from ._manifolds import Manifold, XScale, scaled_manifold
+from ._requests import FUN_GRAD, TRIAL, VALUE, requests_of
 from ._results import Callback
 from ._tensors import detach_tree, split_aux, transfer
 
@@ -73,25 +78,25 @@ class _ScalarAnswer:
         self.scales = scales
         self.state_device = state_device
 
-    def _gradients(self, grad: torch.Tensor, scale: torch.Tensor | None) -> list[torch.Tensor]:
+    def _gradients(self, grad: torch.Tensor, scale: torch.Tensor | None) -> torch.Tensor:
         g = grad.detach().reshape(grad.shape[0], -1)
         if scale is not None:
             g = g * transfer(scale, g.device, g.dtype)  # a scalar, (n,) shared, or (k, n) for the call's problems
-        return list(g.to(self.state_device, copy=True).unbind())
+        return g.to(self.state_device, copy=True)
 
-    def _aux_rows(self, aux: Any, k: int) -> list[Any]:
+    def _aux_rows(self, aux: Any, k: int) -> list[Any] | None:
         if not self.has_aux:
-            return [None] * k
+            return None
         aux = detach_tree(aux)
         return [_slice_tree(aux, i, k) for i in range(k)]
 
-    def __call__(self, kind: str, x: torch.Tensor, chunk_args: tuple) -> tuple[list[Any], Deferred | None]:
+    def __call__(self, kind: str, x: torch.Tensor, chunk_args: tuple) -> tuple[ScalarReply, Deferred | None]:
         k = x.shape[0]
         user_args, scale = (chunk_args, None) if self.scales is None else self.scales.split(chunk_args)
         if kind == VALUE:
             assert self.value_fun is not None  # a value request is only made with a value_fun
             with torch.no_grad():
-                return list(_value_losses(self.value_fun(x, *user_args), k, self.state_device).unbind()), None
+                return ScalarReply(VALUE, _value_losses(self.value_fun(x, *user_args), k, self.state_device)), None
         assert kind in (FUN_GRAD, TRIAL), kind
         with torch.enable_grad():
             var, point = tangent_leaf(x, self.manifold, self.shape, k)
@@ -100,14 +105,13 @@ class _ScalarAnswer:
             grad = torch.autograd.grad(loss.sum(), var)[0] if kind == FUN_GRAD else None
         # Copied: the losses stay in their dtype, on the side of the problems' states, and a function may reuse its
         # output buffer.
-        losses = list(loss.detach().to(self.state_device, copy=True).unbind())
+        losses = loss.detach().to(self.state_device, copy=True)
         auxes = self._aux_rows(aux, k)
         if grad is not None:
-            return list(zip(losses, auxes, self._gradients(grad, scale), strict=True)), None
+            return ScalarReply(FUN_GRAD, losses, self._gradients(grad, scale), auxes), None
         call = object()  # marks the trials of this call: their gradients come from its graph, before the next call
-        replies = [(losses[j], auxes[j], (call, j)) for j in range(k)]
 
-        def deferred(handles: list[Any]) -> list[torch.Tensor]:
+        def deferred(handles: list[Any]) -> torch.Tensor:
             if any(handle[0] is not call for handle in handles):
                 raise RuntimeError("a gradient request must come right after its trial, in the same call")
             positions = [handle[1] for handle in handles]
@@ -117,7 +121,7 @@ class _ScalarAnswer:
             row_scale = scale[positions] if per_problem and scale is not None else scale
             return self._gradients(grad[positions], row_scale)
 
-        return replies, deferred
+        return ScalarReply(TRIAL, losses, None, auxes, call), deferred
 
 
 def minimize_batched(
@@ -134,6 +138,7 @@ def minimize_batched(
     verbose: bool | int = False,
     max_batch: int | None = None,
     state_device: str | torch.device = "cpu",
+    vectorised: bool | str = "auto",
     options: dict[str, Any] | None = None,
 ) -> BatchedOptimizeResult:
     """Minimise many independent scalar functions in batched calls, each with its own solver state.
@@ -200,6 +205,15 @@ def minimize_batched(
         state_device (str or torch.device, optional): where each problem's solver state is kept, apart from the device
             of ``x0`` where ``fun`` runs. It must support the dtype of ``x0`` (MPS has no float64).
             Default: ``"cpu"``
+        vectorised (bool or str, optional): whether ``method="lbfgs"`` or ``"bfgs"`` with the Armijo search (the
+            default) runs in vectorised phases: the problems at the same stage advance together in tensor operations
+            (the directions from each problem's own curvature pairs or inverse Hessian, the trial steps, the Armijo
+            tests and backtracking, the curvature updates and the stopping tests), with the rules of a single run and
+            the same evaluations. This removes most of the per-problem Python work, which matters when the evaluations
+            are cheap. The phases cover runs without ``bounds``, ``callback``, ``verbose``, ``has_aux`` or
+            ``value_fun``, with a shared ``manifold`` and ``x_scale`` and the state on the CPU; ``True`` refuses any
+            other run, ``"auto"`` uses the phases for such a run of at least 16 problems, and ``False`` never does.
+            Default: ``"auto"``
         options (dict, optional): the keyword arguments of the method's solver (``max_iter``, ``line_search``,
             ``history_size``, ``gtol``, ...), applied to every problem. ``value_fun``, if given, is batched like
             ``fun``: ``value_fun(x, *args) -> loss`` of shape ``(k,)``. Default: ``None``
@@ -252,6 +266,13 @@ def minimize_batched(
             row["bounds"] = problem_bounds[i]
         return row
 
+    if not (isinstance(vectorised, bool) or vectorised == "auto"):  # not 1 or 0, which equal True and False
+        raise ValueError(f"vectorised must be True, False or 'auto', not {vectorised!r}")
+    settings = _settings(method, options)
+    reason = _not_in_phases(method, bounds, callback, has_aux, value_fun, scales, state_device, settings)
+    if vectorised is True and reason is not None:
+        raise ValueError(f"vectorised=True: the vectorised phases do not cover this run ({reason})")
+    in_phases = reason is None and (vectorised is True or (vectorised == "auto" and batch >= PHASES_MIN_BATCH))
     answer = _ScalarAnswer(
         fun,
         value_fun,
@@ -261,6 +282,9 @@ def minimize_batched(
         scales=scales,
         state_device=state_device,
     )
+    if in_phases:
+        row_scale = None if scales is None else scales.rows[0]
+        return _in_phases(method, x0, answer, manifold, row_scale, args, max_batch, options, settings)
     return _solve_batch(
         _SOLVERS[method],
         x0,
@@ -274,3 +298,69 @@ def minimize_batched(
         manifold=manifold,
         **options,
     )
+
+
+def _settings(method: str, options: dict[str, Any]) -> dict[str, Any]:
+    """The keyword arguments of ``method``'s solver: its defaults, overridden by ``options``."""
+    signature = inspect.signature(requests_of(_SOLVERS[method])).parameters
+    defaults = {name: p.default for name, p in signature.items() if p.default is not p.empty}
+    if method == "bfgs":
+        defaults["history_size"] = None  # the dense inverse Hessian of quasi_newton
+    return {**defaults, **options}
+
+
+def _not_in_phases(
+    method: str,
+    bounds: Any,
+    callback: Callback | None,
+    has_aux: bool,
+    value_fun: Callable | None,
+    scales: _ProblemScales | None,
+    state_device: torch.device,
+    settings: dict[str, Any],
+) -> str | None:
+    """Why the vectorised phases do not cover a batched minimisation, or None if they do."""
+    if method not in ("lbfgs", "bfgs"):
+        return f"method={method!r}: they cover 'lbfgs' and 'bfgs'"
+    if bounds is not None:
+        return "bounds"
+    if callback is not None:
+        return "a callback or verbose"
+    if has_aux:
+        return "has_aux=True"
+    if value_fun is not None:
+        return "a value_fun"
+    if scales is not None and scales.per_problem:
+        return "an x_scale per problem"
+    if state_device.type != "cpu":
+        return f"state_device={state_device.type!r}: the state must be on the CPU"
+    return QuasiNewtonPhases.refuses(settings)
+
+
+def _in_phases(
+    method: str,
+    x0: torch.Tensor,
+    answer: _ScalarAnswer,
+    manifold: Manifold | None,
+    x_scale: Any,
+    args: tuple,
+    max_batch: int | None,
+    options: dict[str, Any],
+    settings: dict[str, Any],
+) -> BatchedOptimizeResult:
+    """Run ``method`` on every problem of ``x0`` in the vectorised phases of :class:`QuasiNewtonPhases`."""
+    batch, shape, device = x0.shape[0], x0.shape[1:], x0.device
+    host = x0.detach().to("cpu")
+    primer = requests_of(_SOLVERS[method])(_not_called, host[0], manifold=manifold, x_scale=x_scale, **options)
+    next(primer)  # the checks of a single run, with its messages, come before its first request
+    primer.close()
+    driver = BatchDriver(batch, answer, args=args, shape=shape, device=device, max_batch=max_batch)
+    x = host.reshape(batch, -1).clone()
+    if manifold is not None:  # as check_x0: onto the manifold
+        x = torch.stack([manifold.project(row).reshape(-1) for row in x])
+    program = QuasiNewtonPhases(driver, x, manifold=scaled_manifold(manifold, x_scale), settings=settings)
+    columns, handed = driver.run(program)
+    assert columns is not None and not handed  # every rule is in the phases: no problem leaves them
+    columns["x"] = columns["x"].reshape(batch, *shape)
+    columns["recorded_best_x"] = columns["recorded_best_x"].reshape(batch, *shape)
+    return _from_columns(columns, handed, device)
