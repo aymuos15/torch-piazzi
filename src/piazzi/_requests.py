@@ -9,7 +9,7 @@ driver only calls functions:
 
 - :func:`run`, the single-problem driver, calls the user's own function at each request, as the solver used to do
   itself: the same calls in the same order, so that a single problem's results do not change.
-- :func:`piazzi._batched.run_batched` drives one generator per problem and answers the pending requests of a round
+- :class:`piazzi._batch_driver.BatchDriver` drives one generator per problem and answers the pending requests of a round
   that have the same kind with one call of the user's batched function.
 
 A solver is written once, as a generator function decorated with :func:`solver`, which makes the public function that
@@ -145,15 +145,19 @@ def solver(requests: Callable[P, Requests[R]]) -> Callable[P, R]:
     The generator function is written once, with the solver's signature, defaults and docstring; the solver keeps them
     (``functools.wraps``, and a signature whose return annotation is the result's), and :func:`requests_of` gives the
     generator function back, so that a batched run creates one generator per problem with the solver's arguments.
+    A keyword-only parameter whose name starts with ``_`` is private to the batched runs and left out of the signature.
     """
 
     @functools.wraps(requests)
     def solve(*args: P.args, **kwargs: P.kwargs) -> R:
         return run(requests(*args, **kwargs))
 
-    annotation = inspect.signature(requests).return_annotation
+    signature = inspect.signature(requests)
+    annotation = signature.return_annotation
     result = annotation.removeprefix("Requests[").removesuffix("]") if isinstance(annotation, str) else annotation
-    setattr(solve, "__signature__", inspect.signature(requests).replace(return_annotation=result))  # noqa: B010
+    # A parameter whose name starts with "_" is private to piazzi's batched runs (a hand-off's state): not shown.
+    public = [p for p in signature.parameters.values() if not p.name.startswith("_")]
+    setattr(solve, "__signature__", signature.replace(parameters=public, return_annotation=result))  # noqa: B010
     return solve
 
 

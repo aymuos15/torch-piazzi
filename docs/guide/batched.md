@@ -57,6 +57,12 @@ Each problem's solver state is kept on `state_device`, the CPU by default, in th
 
 The per-problem decisions read each problem's small tensors one at a time, which on an accelerator waits for the device at every read. `state_device` keeps the state elsewhere than the device of `x0`, where the user's function runs, as `solve_device` does for the normal equations; it must support the dtype of `x0` (MPS has no float64). On the exponential fits below on MPS in float32, keeping the state on MPS rather than the CPU made `lm` 7.6 to 10 times slower (512 and 2,048 problems) and `trf` 6.1 to 7.6 times slower, so the CPU is the default; a device whose small reads cost less, or problems with a larger state, may balance differently.
 
+### Vectorised phases of Levenberg-Marquardt
+
+For `method="lm"`, the per-problem Python work can go too. With `vectorised=True`, or by default (`"auto"`) from 16 problems, the problems that are at the same stage advance together in tensor operations on one entry per problem: the damped solves in one batched LU, the trial points, the acceptance test, the damping update and the stopping tests. These are the rules of a single run, written once for numbers and for tensors, not a second Levenberg-Marquardt. The phases leave the rare rules to the generators: a failed solve, a Marquardt damping beyond the largest number of the solve dtype (which the generator rescales), a step that does not move `x` or repeats the last rejected point, the evidence at a minimiser that needs a Gauss-Newton step, and the noise-floor verdicts. A problem that meets one of them is handed to its generator, which resumes at the start of that iteration with the step and the evaluations that the phases made, so nothing is evaluated twice, and runs the problem to its end. On the tests' batches of 64 fits, in float32 and float64, every problem takes its generator's path bit for bit, hand-offs included.
+
+The phases cover `lm` without bounds, `callback`, `verbose` or `has_aux`, with a manifold and an `x_scale` shared by all problems, the default dense linear solver and the state on the CPU. Any other run uses the generators, and `vectorised=True` then raises a {class}`ValueError` that says why. `vectorised=False` always uses the generators. Below about 16 problems, the fixed cost of a round's tensor operations outweighs the per-problem work that they save.
+
 Batched products and reductions can round differently from one problem at a time, and the result of a batched kernel can depend on how many rows share the call. A problem solved in a batch can then differ from its single-problem run in the last bits, and its path can diverge near a tolerance (an extra iteration, a different verdict). Compare batched results with single-problem ones to a tolerance, and rate-based tests by their failure rates, not by seeds.
 
 ## Timings
@@ -85,6 +91,20 @@ The float32 rigid registrations of the slow test `test_float32_registration_swee
 | `lm` | MPS | 45.4 to 49.0 | 1.37 to 1.47 | 30.8 to 34.5 | none, either way |
 | `trf` | CPU | 27.2 to 28.7 | 2.87 to 3.08 | 9.2 to 9.7 | none, either way |
 | `trf` | MPS | 73.8 to 75.9 | 2.84 to 2.96 | 25.3 to 26.4 | none, either way |
+
+The `lm` rows of these two tables are the generators (`vectorised=False`, the only mode when they were measured). The vectorised phases on the same exponential fits, against the generators and the vectorised Levenberg-Marquardt of PR 181 (which has none of the rare rules), with an analytic Jacobian unless stated, medians of five runs after a warm-up:
+
+| Device, dtype | Problems | Generators (ms) | Phases (ms) | Speed-up | PR 181 (ms) |
+|---|---:|---:|---:|---:|---:|
+| CPU, float64 | 1 | 0.8 | 2.8 | 0.3 | 2.5 |
+| CPU, float64 | 16 | 5.4 | 2.9 | 1.9 | |
+| CPU, float64 | 512 | 226 | 8.8 | 25.6 | 7.7 |
+| CPU, float64 | 2,048 | 905 | 17.4 | 52.1 | 14.8 |
+| CPU, float64, autodiff | 2,048 | 944 | 20.7 | 45.6 | |
+| MPS, float32 | 512 | 312 | 107 | 2.9 | 192 |
+| MPS, float32 | 2,048 | 1,079 | 269 | 4.0 | 209 |
+
+On the float32 registrations, the phases take 0.41 to 0.51 s per 1,000 problems on the CPU and on MPS, against 1.27 to 1.39 s for the generators (2.6 to 3.1 times faster, with no problem off its minimiser either way): there the autodiff evaluations on SE(3) are most of the time.
 
 ### Scalar objectives
 

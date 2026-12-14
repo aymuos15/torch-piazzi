@@ -675,3 +675,38 @@ def test_minimize_batched_with_a_non_finite_start(device, dtype, state):
     assert res.converged.tolist() == [True, False]
     assert res.recorded_best_x.device.type == device and res.recorded_best_x[1].isnan().all()
     assert res.row(0).recorded_best_x is not None and res.row(1).recorded_best_x is None
+
+
+@device_dtype
+@placement
+@pytest.mark.parametrize("damping", ["identity", "marquardt"])
+def test_least_squares_batched_in_vectorised_phases(device, dtype, placement, damping):
+    """The vectorised phases of lm: the calls run on the device of x0, the state on the CPU, the solves on the solve
+    side, and the results come back to the device of x0, with a shared float64 scale and a problem that starts at NaN
+    (its NaN filler), and the noise-floor ends of float32 handed to the generators."""
+    t = torch.linspace(0, 4, 40, dtype=dtype, device=device)
+    expected = tensor([[2.5, 1.3], [1.2, 0.7], [3.0, 2.2]] * 6, device, dtype)
+    y = expected[:, :1] * torch.exp(-expected[:, 1:] * t)
+    seen = []
+
+    def residuals(p, y):
+        seen.append(p.device.type)
+        return p[:, :1] * torch.exp(-p[:, 1:] * t) - y
+
+    x0 = tensor([[1.0, 1.0]] * 18 + [[float("nan"), 1.0]], device, dtype)
+    y = torch.cat([y, y[:1]])
+    scale = torch.tensor([1.0, 0.5], dtype=torch.float64)
+    res = piazzi.least_squares_batched(
+        residuals,
+        x0,
+        args=(y,),
+        x_scale=scale,
+        damping=damping,
+        vectorised=True,
+        **solve_options(placement, device, dtype),
+    )
+    assert res.converged[:18].all(), res.message
+    assert not res.converged[18] and res.recorded_best_x[18].isnan().all()
+    assert set(seen) == {device}
+    assert res.x.device.type == device and res.x.dtype == dtype and res.fun.device.type == device
+    torch.testing.assert_close(res.x[:18].cpu(), expected.cpu(), atol=atol(dtype), rtol=0)

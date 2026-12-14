@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 import torch
 
@@ -23,10 +23,18 @@ from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold
 from ._requests import Requests
 from ._results import OptimizeResult, RunReport
-from ._stopping import function_change_small, gradient_verdict, rounding_noise, start_verdict
+from ._stopping import (
+    accept_trial,
+    function_change_small,
+    gain_ratio,
+    gradient_verdict,
+    rounding_noise,
+    start_verdict,
+    trial_small,
+)
 from ._tensors import retract, transfer
 
-__all__ = ["Step", "Subspace", "Trial", "TrustRegionStrategy", "predicted_decrease", "trust_region"]
+__all__ = ["Resume", "Step", "Subspace", "Trial", "TrustRegionStrategy", "predicted_decrease", "trust_region"]
 
 
 def predicted_decrease(mc: LocalQuadraticModel, s: torch.Tensor) -> float:
@@ -112,6 +120,34 @@ class Trial:
     rho_path: float
 
 
+@dataclass
+class Resume:
+    """The state of a run of :func:`trust_region` at the start of an iteration, from which it continues.
+
+    What a batched run's vectorised phases (:class:`piazzi._levenberg_marquardt.LevenbergMarquardtPhases`) hand to the
+    generator of a problem that leaves them: the loop then runs that iteration and the rest as if it had run from the
+    start.
+
+    Attributes:
+        x (Tensor): the current point, flat.
+        f (Tensor): its loss.
+        aux (Any): its auxiliary output.
+        model (LocalQuadraticModel): its model, on the solve side.
+        iteration (int): the iteration to run next.
+        rejections (int): the rejections in a row so far.
+        rejected (tuple, optional): the last rejected trial since the last accepted one: its point (before the line
+            search), its loss and its direction.
+    """
+
+    x: torch.Tensor
+    f: torch.Tensor
+    aux: Any
+    model: LocalQuadraticModel
+    iteration: int
+    rejections: int
+    rejected: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+
+
 class TrustRegionStrategy(Protocol):
     """How a trust-region method computes its step and adapts its radius or damping (Ceres's ``TrustRegionStrategy``).
 
@@ -182,6 +218,7 @@ def trust_region(
     monotone: bool,
     solve_device: str | torch.device,
     solve_dtype: torch.dtype,
+    resume: Resume | None = None,
 ) -> Requests[OptimizeResult]:
     """Run a trust-region method from ``x`` (already checked against ``limits``) with ``strategy``.
 
@@ -195,11 +232,17 @@ def trust_region(
     backtracking). A trial point equal to the last rejected one reuses its loss and is never accepted itself; the
     projected search still runs from it unless the direction repeats too.
 
+    With ``resume``, the run continues from that state (the strategy holds its own, set up by its solver): the start
+    is neither evaluated nor checked again, and ``strategy.start`` is not called.
+
     A generator of evaluation requests (:mod:`piazzi._requests`), which returns the result.
     """
     eval_sys, eval_trial = evaluator.request_system, evaluator.request_trial
     bounded = limits is not None
-    f, aux, mc = yield from eval_sys(x)
+    if resume is None:
+        f, aux, mc = yield from eval_sys(x)
+    else:
+        x, f, aux, mc = resume.x, resume.f, resume.aux, resume.model
 
     def result(n_iter: int, converged: bool, message: str) -> OptimizeResult:
         return run.result(x, f, aux, n_iter, converged, message)
@@ -207,18 +250,22 @@ def trust_region(
     def notify(it: int, f_start: torch.Tensor, accepted: bool) -> bool:
         return run.notify(it, x, f, f_start, aux, accepted)
 
-    if (verdict := start_verdict(f, mc.g.numel(), limits)) is not None:
-        return result(0, *verdict)
-    strategy.start(mc)
-    new_model, rejections = True, 0
+    first_iteration, rejections = 0, 0
+    # The last rejected trial: its point (before the line search), its loss there, and its direction.
+    rejected: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    if resume is None:
+        if (verdict := start_verdict(f, mc.g.numel(), limits)) is not None:
+            return result(0, *verdict)
+        strategy.start(mc)
+    else:
+        first_iteration, rejections, rejected = resume.iteration, resume.rejections, resume.rejected
+    new_model = True
     box: Box | None = None  # with bounds, the bounds as the current model sees them
     # Whether the first trial from a linearisation evaluates the full system: a bet that it is accepted.
     full_first = first_trial != "value"
     aux_new = aux
-    # The last rejected trial: its point (before the line search), its loss there, and its direction.
-    rejected: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
     f_val = f.item()  # the loss of the current point, read once: kept until the point changes
-    for it in range(max_iter):
+    for it in range(first_iteration, max_iter):
         f_start = f
         if new_model:
             # Checks H (the evaluator formed it, and mc keeps it), not J: J^T J can overflow where J is finite.
@@ -314,14 +361,14 @@ def trust_region(
         # prediction) would evaluate the system there a second time, its model having been let go. Only a new point
         # that the search finds from it can be.
         known = repeated and torch.equal(x_new, x_first)
-        rho = (f_val - fn) / max(pred, 1e-20)
-        rho_path = (f_val - fn) / max(pred_path, 1e-20) if projected else rho
+        rho = gain_ratio(f_val - fn, pred)
+        rho_path = gain_ratio(f_val - fn, pred_path) if projected else rho
         noise = rounding_noise(f_val, f.dtype)
-        small = s.abs().max().item() < step_tol and fn <= f_val + noise
+        small = trial_small(s.abs().max().item(), fn, f_val, noise, step_tol)
         # At a minimiser the model predicts no decrease (pred = 0), so the gain ratio is 0 and would reject the zero
         # step forever: accept it when the value did not go up. Likewise a step below step_tol whose decrease is lost
         # to rounding. A non-finite trial value is never accepted: -inf would give rho = +inf.
-        accept = moved and not known and math.isfinite(fn) and (rho > min_gain or (pred <= 0 and fn <= f_val) or small)
+        accept = accept_trial(moved and not known, fn, f_val, pred, rho, small, min_gain)
         if accept and bounded:
             # A strict decrease of the trial's loss (after a search, Ceres's sufficient decrease too): no acceptance
             # on the noise floor with bounds.

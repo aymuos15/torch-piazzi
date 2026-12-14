@@ -1,13 +1,21 @@
-"""The tests behind the solvers' stopping rules: tolerances, rounding noise and the resolution of ``x``."""
+"""The tests behind the solvers' stopping rules: tolerances, rounding noise and the resolution of ``x``.
+
+The rules that a single run and the vectorised phases of a batched run
+(:class:`piazzi._levenberg_marquardt.LevenbergMarquardtPhases`) share take either Python floats, for one problem, or
+tensors of shape ``(B,)``, one entry per problem, and give a float or bool for floats and a tensor for tensors. For
+floats they run the same operations, in the same order, as the code they were taken from, so that a single run stays bit
+for bit as it was; they are written once so that a fix applies to both.
+"""
 
 from __future__ import annotations
 
 import math
 import sys
+from typing import Any
 
 import torch
 
-from ._tensors import retract, transfer
+from ._tensors import lane, retract, transfer
 
 # How many units in the last place an entry of x may change by and still count as unmoved.
 # Tuned on a float32 benchmark (Rosenbrock from random starts, SE(3) registration with data
@@ -18,24 +26,74 @@ from ._tensors import retract, transfer
 RESOLUTION_ULPS = 64
 
 
-def entry_scales(manifold, x: torch.Tensor) -> torch.Tensor:
+def maximum(a: Any, b: Any) -> Any:
+    """``max(a, b)`` for floats (``a`` unless ``b > a``), elementwise for tensors (either may be a float)."""
+    if not isinstance(a, torch.Tensor) and not isinstance(b, torch.Tensor):
+        return max(a, b)
+    return torch.where(b > a, b, a)
+
+
+def minimum(a: Any, b: Any) -> Any:
+    """``min(a, b)`` for floats (``a`` unless ``b < a``), elementwise for tensors (either may be a float)."""
+    if not isinstance(a, torch.Tensor) and not isinstance(b, torch.Tensor):
+        return min(a, b)
+    return torch.where(b < a, b, a)
+
+
+def gain_ratio(actual: Any, pred: Any) -> Any:
+    """The decrease ``actual`` against the decrease ``pred`` that a model predicted, ``pred`` floored at ``1e-20``."""
+    return actual / maximum(pred, 1e-20)
+
+
+def accept_trial(moved: Any, fn: Any, f_val: Any, pred: Any, rho: Any, small: Any, min_gain: float) -> Any:
+    """Whether a trust-region trial is accepted on its loss ``fn`` against the current ``f_val``.
+
+    It must have moved and have a finite loss, and either a gain ratio ``rho`` above ``min_gain``, or a model that
+    predicts no decrease (``pred <= 0``) and a loss that did not rise, or a step below ``step_tol`` (``small``, see
+    :func:`trial_small`): at a minimiser the model predicts no decrease and the gain ratio would reject the zero step
+    forever. A non-finite trial value is never accepted (``-inf`` would give ``rho = +inf``).
+    """
+    if isinstance(fn, torch.Tensor):
+        return moved & torch.isfinite(fn) & ((rho > min_gain) | ((pred <= 0) & (fn <= f_val)) | small)
+    return moved and math.isfinite(fn) and (rho > min_gain or (pred <= 0 and fn <= f_val) or small)
+
+
+def trial_small(step_max: Any, fn: Any, f_val: Any, noise: Any, step_tol: float) -> Any:
+    """Whether a step of max-norm ``step_max`` is below ``step_tol`` and its loss rose by no more than ``noise``."""
+    if isinstance(fn, torch.Tensor):
+        return (step_max < step_tol) & (fn <= f_val + noise)
+    return step_max < step_tol and fn <= f_val + noise
+
+
+def entry_scales(manifold, x: torch.Tensor, *, batch: bool = False) -> torch.Tensor:
     """The scale of each entry of ``x``, floored at ``sqrt(eps)`` times the largest one.
 
     The scale is ``|x|``, or the manifold's :meth:`~piazzi.Manifold.entry_scale`. The floor
     gives entries at or near 0 (a parameter whose value is 0, a translation at the origin) a
     usable scale, and is small enough that a small parameter next to a large one still moves
     visibly.
+
+    ``x`` is one point, or with ``batch`` one per row (``(B, N)``, each floored at its own largest scale). The floor of
+    a batch is computed in float64, as the single point's (from its largest scale as a Python float), then cast.
     """
     scale = x.abs() if manifold is None else manifold.entry_scale(x)
-    return scale.clamp(min=torch.finfo(x.dtype).eps ** 0.5 * scale.max().item())
+    root_eps = torch.finfo(x.dtype).eps ** 0.5
+    if not batch:
+        return scale.clamp(min=root_eps * scale.max().item())
+    floor = transfer(lane(scale.amax(-1, keepdim=True)) * root_eps, scale.device, scale.dtype)
+    return torch.maximum(scale, floor)
 
 
-def within(manifold, x: torch.Tensor, x_new: torch.Tensor, relative: float) -> bool:
-    """Whether every entry of ``x_new`` is within ``relative`` times its scale of ``x``."""
-    return bool(((x_new - x).abs() <= relative * entry_scales(manifold, x)).all())
+def within(manifold, x: torch.Tensor, x_new: torch.Tensor, relative: float, *, batch: bool = False) -> Any:
+    """Whether every entry of ``x_new`` is within ``relative`` times its scale of ``x``.
+
+    A bool for one point; with ``batch`` (one point per row), a boolean tensor with one entry per row.
+    """
+    close = (x_new - x).abs() <= relative * entry_scales(manifold, x, batch=batch)
+    return close.all(-1) if batch else bool(close.all())
 
 
-def unmoved(manifold, x: torch.Tensor, x_new: torch.Tensor) -> bool:
+def unmoved(manifold, x: torch.Tensor, x_new: torch.Tensor, *, batch: bool = False) -> Any:
     """Whether ``x_new`` is within the resolution of ``x``.
 
     That is, every entry is within ``RESOLUTION_ULPS`` units in the last place of its scale
@@ -44,17 +102,22 @@ def unmoved(manifold, x: torch.Tensor, x_new: torch.Tensor) -> bool:
     minimiser to working precision and any change in the loss along the step is rounding
     noise. Comparing points entry by entry (rather than the step with ``max|x|``) keeps small
     parameters next to large ones from counting as converged early, and works on manifolds,
-    where the step lives in tangent coordinates.
+    where the step lives in tangent coordinates. With ``batch``, one point per row and one answer per row.
     """
-    return within(manifold, x, x_new, RESOLUTION_ULPS * torch.finfo(x.dtype).eps)
+    return within(manifold, x, x_new, RESOLUTION_ULPS * torch.finfo(x.dtype).eps, batch=batch)
 
 
-def function_change_small(ftol: float, f_old: float, f_new: float) -> bool:
+def function_change_small(ftol: float, f_old: Any, f_new: Any) -> Any:
     """Whether ``|f_old - f_new| <= ftol * max(|f_old|, |f_new|, tiny)``; never for ``ftol = 0``."""
+    if isinstance(f_new, torch.Tensor):
+        if not ftol > 0:
+            return torch.zeros_like(f_new, dtype=torch.bool)
+        scale = maximum(maximum(f_old.abs(), f_new.abs()), sys.float_info.min)
+        return (f_old - f_new).abs() <= ftol * scale
     return ftol > 0 and abs(f_old - f_new) <= ftol * max(abs(f_old), abs(f_new), sys.float_info.min)
 
 
-def rounding_noise(value: float, dtype: torch.dtype) -> float:
+def rounding_noise(value: Any, dtype: torch.dtype) -> Any:
     """The rounding noise of a loss ``value`` computed in ``dtype``: ``8 * eps * abs(value)``.
 
     Two evaluations of the same loss on different code paths, or at points that rounding cannot tell apart, may differ
@@ -63,13 +126,15 @@ def rounding_noise(value: float, dtype: torch.dtype) -> float:
     return 8 * torch.finfo(dtype).eps * abs(value)
 
 
-def below_noise(pred: float, f_new: float, f_val: float, dtype: torch.dtype) -> bool:
+def below_noise(pred: Any, f_new: Any, f_val: Any, dtype: torch.dtype) -> Any:
     """Whether a model predicts less than the rounding noise of ``f_val`` and the loss did not measurably rise.
 
     ``pred`` is the predicted decrease, ``f_new`` the loss at the trial point and ``f_val`` the current one. A failed
     trial for which this holds says that the current point is a minimiser to working precision.
     """
     noise = rounding_noise(f_val, dtype)
+    if isinstance(f_new, torch.Tensor):
+        return (pred <= noise) & torch.isfinite(f_new) & (f_new <= f_val + noise)
     return pred <= noise and math.isfinite(f_new) and f_new <= f_val + noise
 
 
@@ -78,13 +143,19 @@ def gradient_small(gtol: float, g_max: float) -> bool:
     return gtol > 0 and g_max <= gtol
 
 
-def relative_step_small(xtol: float, x: torch.Tensor, x_new: torch.Tensor) -> bool:
+def relative_step_small(xtol: float, x: torch.Tensor, x_new: torch.Tensor, *, batch: bool = False) -> Any:
     """Whether ``|x_new - x| <= xtol * (xtol + |x|)`` in the 2-norm; never for ``xtol = 0``.
 
     As in Ceres Solver, the norms are those of the stored point: for a point on a manifold the
     change of its entries (the matrix of a pose, say), not of the tangent step, whose units
-    (radians next to lengths) have no common scale to compare with ``|x|``.
+    (radians next to lengths) have no common scale to compare with ``|x|``. With ``batch`` (one flat point per row),
+    one answer per row, with the norms compared in float64 as a single point's.
     """
+    if batch:
+        if not xtol > 0:
+            return torch.zeros(x.shape[0], dtype=torch.bool)
+        change, size = lane(torch.linalg.vector_norm(x_new - x, dim=-1)), lane(torch.linalg.vector_norm(x, dim=-1))
+        return change <= xtol * (xtol + size)
     if not xtol > 0:
         return False
     return torch.linalg.vector_norm(x_new - x).item() <= xtol * (xtol + torch.linalg.vector_norm(x).item())

@@ -1,7 +1,8 @@
 """Gauss-Newton and Levenberg-Marquardt on user-supplied normal equations.
 
-Levenberg-Marquardt is a strategy (``LevenbergMarquardt``: the damped step and Nielsen's damping update) of the shared
-trust-region loop of :mod:`piazzi._trust_region`; Gauss-Newton, a line-search method, has its own loop here.
+:func:`gauss_newton` checks its arguments and sets up the run. Levenberg-Marquardt is a strategy of the shared
+trust-region loop of :mod:`piazzi._trust_region`, in :mod:`piazzi._levenberg_marquardt`; Gauss-Newton, a line-search
+method, has its own loop here. Both solve through :class:`piazzi._damped_solve.DampedSolver`.
 """
 
 from __future__ import annotations
@@ -13,8 +14,10 @@ from typing import Literal
 import torch
 
 from ._arguments import check_choice, check_integer, check_tolerances
-from ._bounds import Box, check_bounds_manifold, feasible_bounds, pinned_model
+from ._bounds import Box, check_bounds_manifold, feasible_bounds
+from ._damped_solve import DampedSolver
 from ._evaluation import SystemEvaluator
+from ._levenberg_marquardt import LevenbergMarquardt, LevenbergMarquardtResume
 from ._line_search import (
     NONMONOTONE_SEARCHES,
     NonmonotoneTracker,
@@ -22,7 +25,6 @@ from ._line_search import (
     check_nonmonotone,
 )
 from ._linear_solvers import LinearSolver, resolve_linear_solver
-from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold
 from ._progress import with_progress
 from ._requests import Requests, relay, solver
@@ -33,18 +35,12 @@ from ._stopping import (
     gradient_verdict,
     rounding_noise,
     start_verdict,
-    step_small,
     unmoved,
 )
 from ._tensors import LINALG_ERROR, check_x0, retract, transfer
-from ._trust_region import Step, predicted_decrease, trust_region
+from ._trust_region import trust_region
 
 __all__ = ["gauss_newton", "levenberg_marquardt"]
-
-# Allow coarse early steps without requiring a nearly exact linear solve far from a minimiser.
-MAX_FORCING_TOLERANCE = 0.1
-# A step with a larger relative normal-equation residual is not a reliable distance estimate.
-DISTANCE_RESIDUAL_TOLERANCE = 1e-3
 
 
 @solver
@@ -79,6 +75,7 @@ def gauss_newton(
     inexact_linear: bool = False,
     callback: Callback | None = None,
     verbose: bool | int = False,
+    _resume: LevenbergMarquardtResume | None = None,
 ) -> Requests[OptimizeResult]:
     """Gauss-Newton or Levenberg-Marquardt on user-supplied normal equations.
 
@@ -395,6 +392,13 @@ def gauss_newton(
     x, shape = check_x0(x0, manifold)
     limits = feasible_bounds(bounds, x, shape) if bounded else None
     run = RunReport(shape, callback)
+    if _resume is not None:
+        # Private: the hand-off of a batched run's vectorised phases, which cover Levenberg-Marquardt without bounds.
+        assert method == "lm" and not bounded and not inexact_linear
+        run.counts.n_system, run.counts.n_fun = _resume.n_system, _resume.n_fun
+        if _resume.recorded_best is not None:
+            best_x, best_loss = _resume.recorded_best
+            run.recorded_best = best_x.reshape(shape).clone(), best_loss.clone(), best_loss.item()
     evaluator = SystemEvaluator(
         system,
         value_fun,
@@ -405,344 +409,25 @@ def gauss_newton(
         normal=not needs_jacobian,  # a solver that works on J (QR, LSMR) keeps it; the others let it go
     )
     eval_sys, eval_trial = evaluator.request_system, evaluator.request_trial
-
-    def short(step_vec, x_at):
-        """Whether a step is below ``step_tol`` (max-norm) or ``xtol`` (relative, 2-norm) from ``x_at``."""
-        return step_small(step_vec, x_at, manifold, step_tol, xtol)
-
-    def at_noise_floor(f_new, f_val, step):
-        # A step below step_tol whose value went up by no more than rounding noise: we are at a
-        # minimiser to working precision, so the step counts as accepted (and converged).
-        return step < step_tol and f_new <= f_val + rounding_noise(f_val, f.dtype)
-
-    def armijo_ok(fn, f_val, t, gtd, d):
-        # A non-finite trial value (NaN, or -inf, which would pass `<=`) is never accepted. The
-        # noise-floor acceptance looks at the full step d, not t * d: backtracking shortens the
-        # step without the minimiser being closer, so a flat backtracked trial is no evidence
-        # of a minimiser (accepting it made the run repeat the same search until max_iter).
-        # A non-monotone search compares with its reference loss instead of the current one, but never with less:
-        # a step accepted on the noise floor may rise above the Zhang-Hager average, which would then lie below
-        # the current loss and make the test stricter than monotone Armijo (Zhang and Hager's C_k >= f_k).
-        ref = f_val if tracker is None else max(tracker.reference, f_val)
-        return math.isfinite(fn) and (fn <= ref + c1 * t * gtd or at_noise_floor(fn, f_val, d.abs().max().item()))
-
-    curvature_seen: list[torch.Tensor | None] = [None]  # largest diag(H) seen so far (marquardt)
-
-    # The scale of H for identity damping (tau * max diag(H), the ridge of Gauss-Newton). A matrix-free model without
-    # a diagonal gets an estimate of the largest eigenvalue from a few products, made once, at the first model.
-    estimates: dict[str, float] = {}
-
-    def curvature_scale(mc, kind):
-        """``max(diag(H))`` or ``mean(diag(H))``, estimated once from products for a model without the diagonal."""
-        if mc.has_diag:
-            return (mc.diag().max() if kind == "max" else mc.diag().mean()).item()
-        if kind not in estimates:
-            estimates[kind] = mc._norm_estimate() if kind == "max" else mc._mean_diag_estimate()
-        return estimates[kind]
-
-    def damping_vector(mc, lam, current=False):
-        if damping == "identity":
-            return torch.full_like(mc.g, lam)
-        diag = mc.diag()
-        if method == "lm" and not current:
-            # MINPACK's scaling: the largest curvature seen so far, so that a coordinate whose curvature
-            # collapses (an exponential saturating, say) is not damped less and less. The ridge of
-            # Gauss-Newton keeps the current curvature: the line search has no damping to adapt. So do
-            # the lightly ridged steps that judge the distance to the minimiser (current=True): a ridge
-            # scaled by a curvature that has since collapsed would shorten them and look like convergence.
-            seen = curvature_seen[0]
-            diag = diag if seen is None or seen.shape != diag.shape else torch.maximum(seen, diag)
-            curvature_seen[0] = diag
-        max_diag = diag.max()
-        scale = max_diag.item()
-        diag = diag.clamp(min=1e-12 * scale)
-        if lam > solve_info.max:
-            # The cap bounds lam * max(D). With small D, casting lam alone to the solve dtype can overflow.
-            return diag if scale == 0 else (diag / max_diag) * (lam * scale)
-        return lam * diag
-
-    def curvature_seen_max():
-        seen = curvature_seen[0]
-        return 0.0 if seen is None else seen.max().item()
-
-    # The Gauss-Newton step estimates the distance to the minimiser only when its ridge is light:
-    # the distance checks use their own (at most the default) ridge, and the Gauss-Newton
-    # method's shortcuts below are skipped when a large gn_ridge damps its step.
-    check_ridge = min(gn_ridge, 1e-6)
-    gn_step_is_distance = gn_ridge <= 1e-3 and not inexact_linear
-
-    def descent_or_none(gc, d):
-        """``d`` if it is a descent direction, else None: no estimate of the distance."""
-        return d if torch.dot(gc, d).item() < 0 else None
-
-    def gauss_newton_step(mc):
-        """The lightly ridged Gauss-Newton descent step, or None if unavailable."""
-        if inexact_linear:
-            # Even a light ridge can hide a large error in a weakly constrained direction, so the undamped step is
-            # tried first, and trusted only with a small normal-equation residual. Where it has none (a singular
-            # or very ill-conditioned H), the lightly ridged step below, solved at the configured tolerance as
-            # without inexact_linear, is the estimate.
-            try:
-                d = descent_or_none(mc.g, solve(mc, 0.0, cap_step=False))
-            except LINALG_ERROR:
-                d = None
-            if d is not None:
-                residual = torch.linalg.vector_norm(mc.matvec(d) + mc.g)
-                if residual <= DISTANCE_RESIDUAL_TOLERANCE * torch.linalg.vector_norm(mc.g):
-                    return d
-        ridge = check_ridge * (curvature_scale(mc, "mean") if damping == "identity" else 1.0)
-        try:
-            d = solve(mc, ridge, current=True)
-        except LINALG_ERROR:
-            return None
-        return descent_or_none(mc.g, d)
-
-    def gauss_newton_unmoved(mc, x):
-        """Whether the Gauss-Newton step from ``x`` (with bounds, cut to the box) leaves it unmoved."""
-        d = gauss_newton_step(mc)
-        if d is None:
-            return False
-        if box_state is None:
-            return unmoved(manifold, x, retract(manifold, x, transfer(d, x.device, x.dtype)))
-        return unmoved(manifold, x, box_state.trial(1.0, transfer(feasible(d), x.device, x.dtype))[0])
-
-    def solve(mc, lam, current=False, tolerance=None, *, cap_step=True):
-        return solve_damped(mc, damping_vector(mc, lam, current), tolerance, cap_step=cap_step)
-
-    def solve_damped(mc, damp, tolerance=None, *, cap_step=True):
-        d = mc._solve(damp, linear_solver, report_iterations=run.counts.count_linear, tolerance=tolerance)
-        return d * min(1.0, max_step / max(d.abs().max().item(), 1e-12)) if cap_step else d
-
-    # With bounds: the bounds as the current model sees them, the coordinates that are free (None: all of them), and
-    # the model that the solves use, ms, with the others pinned (mc itself when none is).
-    box_state: Box | None = None
-    free: torch.Tensor | None = None
-
-    def feasible(step):
-        """``step`` cut to the box, coordinate by coordinate: the feasible part of a distance estimate."""
-        return step if box_state is None else box_state.cut(step)
-
-    def pinned_solve(do_solve):
-        """``do_solve(ms)`` on the pinned model, again if the step points out of a bound that a coordinate is on.
-
-        Such a coordinate is pinned too: it is clipped at every step of the search, and the rest of the step, solved
-        with it free, no longer fits (MGH 7 with bounds took 273 evaluations instead of 108 without this, and
-        dogleg's MGH 18 over 500 iterations of tiny steps): one more solve, no evaluation. The pinning holds for the
-        rest of the linearisation.
-        """
-        nonlocal free, ms
-        d = do_solve(ms)
-        if free is not None:
-            d = torch.where(free, d, torch.zeros_like(d))  # exactly zero, as an iterative solver may leave rounding
-        if box_state is not None:
-            blocked = box_state.blocked(d)
-            if bool(blocked.any()):
-                free = ~blocked if free is None else free & ~blocked
-                ms = pinned_model(mc, free)
-                d = torch.where(free, do_solve(ms), torch.zeros_like(d))
-        return d
-
-    tracker: NonmonotoneTracker | None = None
-
-    def result(n_iter, converged, message):
-        bx, bf, baux = (x, f, aux) if tracker is None else tracker.point
-        # As in piazzi.lbfgs: a stopping rule met at an iterate other than the point returned (whose loss is
-        # lower by more than rounding noise, and which the run left without stopping) says nothing about it.
-        if converged and tracker is not None and not torch.equal(bx, x):
-            converged = False
-            message = f"{message} at the last iterate, which is not the best accepted point"
-        return run.result(bx, bf, baux, n_iter, converged, message)
-
-    def notify(it, f_start, accepted):
-        best_fun = None if tracker is None else tracker.point[1].clone()
-        return run.notify(it, x, f, f_start, aux, accepted, best_fun)
-
-    solve_info = torch.finfo(solve_dtype)
-    initial_gradient = None
-    tolerance = None  # of an inexact linear solve, from the gradient at each new point
-
-    def curvature_unit(mc):
-        """What ``lam`` multiplies: ``max(diag H)`` for identity damping, 1 for Marquardt damping (``D = diag H``)."""
-        return curvature_scale(mc, "max") if damping == "identity" else 1.0
-
-    ridge_cap = solve_info.max / 8.0  # the largest ridge that H + ridge * D can hold
-
-    # The smallest damping that worked after a failed solve, relative to curvature_unit: a failure shows that
-    # the damping is lost in the rounding of the solve, so accepted steps stop lowering it below this level.
-    # Without a failure there is no floor: a fixed one (eps * curvature) over-damps the small-curvature coordinates
-    # of badly scaled problems.
-    floor_ratio = 0.0
-
-    def lam_floor(mc):
-        return floor_ratio * curvature_unit(mc) if floor_ratio > 0 else 0.0  # no floor: no read of the curvature
-
-    def raised_damping(mc, lam, nu, *, solve_failed=False):
-        # Bound lam * max(D) so repeated rejections cannot overflow the solve dtype; never lower
-        # an initial ridge already above the cap. A zero initial ridge can grow after a failed solve,
-        # which jumps at least to the rounding level of the solve: less changes nothing in H + lam D.
-        d_max = 1.0 if damping == "identity" else max(mc.diag().max().item(), curvature_seen_max(), 1e-300)
-        increased = lam * nu
-        if solve_failed:
-            increased = max(increased, solve_info.eps * curvature_unit(mc), solve_info.tiny)
-        return max(lam, min(increased, ridge_cap / d_max))
-
-    class LevenbergMarquardt:
-        """The damped step and Nielsen's damping update, for :func:`piazzi._trust_region.trust_region`."""
-
-        def __init__(self):
-            self.lam, self.nu = 0.0, 2.0
-            self.x = torch.empty(0)
-            self.mc: LocalQuadraticModel | None = None
-            self.d = self.damp = torch.empty(0)  # the last step and the damping vector that it was solved with
-            # Whether this trial, and the next, is the lightly damped Gauss-Newton step, and whether it has been tried
-            # from the current point (see step_rejected).
-            self.gn_trial = self.try_gn = self.gn_tried = False
-            self.gn_lam = 0.0  # the damping of the last Gauss-Newton trial
-            self.forget_first()
-
-        def forget_first(self):
-            # Evidence from the first trial at the current point. A failed first solve leaves it unset, so a later,
-            # more heavily damped trial cannot establish convergence from its small prediction. The first trial's
-            # point is kept, and whether it left x unmoved is found out on the first rejection that asks.
-            self.pred_first: float = math.inf
-            self.first_x: torch.Tensor | None = None
-            self.first_unmoved: bool | None = None
-            self.gn_checked: bool | None = None
-            self.gn_pred: float | None = None
-
-        def start(self, mc):
-            self.lam = tau * curvature_unit(mc)
-
-        def linearise(self, x, model, box, box_free, g_max):
-            # The state that the solve helpers above read: the model, the bounds and the pinned coordinates.
-            nonlocal mc, box_state, free, ms, initial_gradient, tolerance
-            mc, box_state, free = model, box, box_free
-            ms = model if free is None else pinned_model(model, free)  # the model that the solves use
-            if inexact_linear:
-                if initial_gradient is None:
-                    initial_gradient = g_max
-                tolerance = MAX_FORCING_TOLERANCE * math.sqrt(min(g_max / initial_gradient, 1.0))
-            self.x, self.mc = x, model
-
-        def compute_step(self, first):
-            mc = self.mc
-            assert mc is not None  # set by linearise
-            self.gn_trial, self.try_gn = self.try_gn, False
-            try:
-                # The damping of the full model: the pinned diagonal is no curvature to remember. The Gauss-Newton
-                # trial has the light ridge of the distance checks, relative to the current curvature.
-                if self.gn_trial:
-                    self.gn_tried = True
-                    self.gn_lam = check_ridge * (curvature_scale(mc, "mean") if damping == "identity" else 1.0)
-                    damp = damping_vector(mc, self.gn_lam, current=True)
-                else:
-                    damp = damping_vector(mc, self.lam)
-                d = pinned_solve(lambda m, damp=damp, tol=tolerance: solve_damped(m, damp, tol))
-            except LINALG_ERROR:
-                return None
-            self.d, self.damp = d, damp
-            return Step(d)
-
-        def step_invalid(self, give_up):
-            nonlocal floor_ratio
-            mc = self.mc
-            assert mc is not None  # set by linearise
-            next_lam = raised_damping(mc, self.lam, self.nu, solve_failed=True)
-            if give_up or next_lam == self.lam:
-                return "damped linear solve failed"
-            floor_ratio = max(floor_ratio, next_lam / max(curvature_unit(mc), solve_info.tiny))
-            self.lam, self.nu = next_lam, self.nu * 2.0
-            return None
-
-        def step_accepted(self, trial):
-            mc, x, d, mc_new = self.mc, self.x, self.d, trial.model
-            assert mc is not None and mc_new is not None  # set by linearise, and evaluated by the loop
-            # The damping follows the decrease against the prediction for the unprojected step, as in Ceres, with the
-            # loss of the accepted point as the system gives it.
-            rho = (trial.f_val - trial.fn) / max(trial.pred_path, 1e-20) if bounded else trial.rho
-            lam = max(min(self.lam, lam_floor(mc_new)), self.lam * max(1.0 / 3.0, 1.0 - (2.0 * rho - 1.0) ** 3))
-            if self.gn_trial:
-                # The damping had grown out of the scale of the step, and the lightly damped step was good: back to
-                # that light damping, from which the gain ratio takes it up again where the model is not.
-                lam = max(lam_floor(mc_new), self.gn_lam)
-            self.lam, self.nu, self.gn_tried = lam, 2.0, False
-            self.forget_first()
-            converged = False
-            if short(feasible(d), x):
-                # The damped step is short, which may only mean that lam is large: the undamped
-                # Gauss-Newton step from the same point (one extra solve, no evaluation, unless
-                # the damping is light) is what estimates the distance to the minimiser. Without
-                # a Gauss-Newton descent step there is no such estimate, and no convergence.
-                # With light damping (at most 1e-3 of the curvature on every coordinate), the damped step
-                # is already the Gauss-Newton step to within 0.1 %: no separate Gauss-Newton solve needed.
-                # Without the diagonal of H there is no per-coordinate curvature to compare with: never lightly damped.
-                lightly_damped = (
-                    not inexact_linear and mc.has_diag and bool((self.damp <= 1e-3 * mc.diag().abs()).all())
-                )
-                d_gn = descent_or_none(mc.g, d) if lightly_damped else gauss_newton_step(ms)
-                converged = d_gn is not None and short(feasible(d_gn), x)
-            return converged, None
-
-        def step_rejected(self, trial):
-            mc, x, fn, f_val, dtype = self.mc, self.x, trial.fn, trial.f_val, trial.dtype
-            assert mc is not None  # set by linearise
-            if trial.first:
-                # The prediction of the first trial from this point: rejections raise lam and shrink later
-                # predictions, which must not pass for convergence far from a minimiser. The first trial is damped,
-                # so its size alone does not estimate the distance to the minimiser: when it leaves x unmoved, the
-                # Gauss-Newton step is checked as well, once.
-                self.forget_first()
-                self.pred_first, self.first_x = trial.pred_first, trial.x_first
-            # A repeated trial point costs a solve but no evaluation, and does not count as a rejection while the
-            # damping can still grow: from a damping far below the rounding of H + lam D (an accepted step lowers lam
-            # by up to 3) the run spent max_rejections on the same point and ended "too many rejected steps in a
-            # row". Jumping to the rounding level instead would skip dampings that the old scan tried, on which the
-            # path of a far start can depend abruptly (MGH10 with tau=1e-20 in notebooks/nist_strd.ipynb).
-            lam_before = self.lam
-            self.lam = raised_damping(mc, self.lam, self.nu)
-            self.nu *= 2.0
-            # A repeated point that the line search ran from counts: the search costs evaluations, and without the
-            # count a corner that clips every step to the same point would search at every iteration until lam
-            # reached its cap.
-            counts = not (trial.repeated and not trial.searched and self.lam > lam_before)
-            if self.first_x is not None and math.isfinite(fn):
-                if self.first_unmoved is None:  # x is unchanged since the first trial
-                    self.first_unmoved = unmoved(manifold, x, self.first_x)
-                if self.first_unmoved:
-                    if self.gn_checked is None:
-                        self.gn_checked = gauss_newton_unmoved(ms, x)
-                    if self.gn_checked:
-                        return counts, (True, "step below the resolution of x")
-            # With bounds, the magnitudes: a projected step can be predicted to go up, which is no small decrease.
-            if below_noise(abs(self.pred_first) if bounded else self.pred_first, fn, f_val, dtype):
-                # The damped first trial's prediction may be small only because lam is large:
-                # the undamped Gauss-Newton step's prediction must be below the noise too.
-                if self.gn_pred is None:  # without a Gauss-Newton descent step, no evidence (inf)
-                    d_gn = gauss_newton_step(ms)
-                    self.gn_pred = math.inf if d_gn is None else predicted_decrease(mc, feasible(d_gn))
-                if below_noise(abs(self.gn_pred) if bounded else self.gn_pred, fn, f_val, dtype):
-                    return counts, (True, "predicted decrease below rounding noise")
-            # A trial that the model puts below the rounding noise, and whose loss did not measurably change, is too
-            # short to measure anything: raising the damping again only shortens the next one, and the run would
-            # spend its rejections there, at a minimiser or not. Try the lightly damped Gauss-Newton step instead,
-            # once from this point (one more solve and one value evaluation).
-            noise = rounding_noise(f_val, dtype)
-            if self.gn_trial:
-                # The lightly damped Gauss-Newton step, a descent step, failed too, and its loss is within the rounding
-                # noise of the current one: neither the damped steps (too short to measure) nor the step of the model
-                # itself change the loss measurably. A step that changes it measurably, up or down, is no such
-                # evidence (from a far start it overshoots), nor is an uphill one.
-                moved_by_noise = trial.moved and math.isfinite(fn) and abs(fn - f_val) <= noise
-                if moved_by_noise and torch.dot(mc.g, trial.s).item() < 0:
-                    return counts, (True, "Gauss-Newton step below rounding noise")
-            elif not self.gn_tried and math.isfinite(fn) and abs(trial.pred) <= noise and fn <= f_val + noise:
-                self.try_gn = True
-            return counts, None
+    solves = DampedSolver(
+        damping=damping,
+        remember_curvature=method == "lm",
+        manifold=manifold,
+        max_step=max_step,
+        step_tol=step_tol,
+        xtol=xtol,
+        gn_ridge=gn_ridge,
+        linear_solver=linear_solver,
+        inexact_linear=inexact_linear,
+        counts=run.counts,
+        solve_dtype=solve_dtype,
+        curvature_seen=None if _resume is None else _resume.curvature_seen,
+    )
 
     if method == "lm":
         return (
             yield from trust_region(
-                LevenbergMarquardt(),
+                LevenbergMarquardt(solves, tau=tau, bounded=bounded, resume=_resume),
                 run,
                 evaluator,
                 x,
@@ -760,13 +445,47 @@ def gauss_newton(
                 monotone=inexact_linear,
                 solve_device=solve_device,
                 solve_dtype=solve_dtype,
+                resume=None if _resume is None else _resume.loop,
             )
         )
+
+    # Gauss-Newton: a line search along the lightly ridged Gauss-Newton step (or the gradient, where it fails).
+    def at_noise_floor(f_new, f_val, step):
+        # A step below step_tol whose value went up by no more than rounding noise: we are at a
+        # minimiser to working precision, so the step counts as accepted (and converged).
+        return step < step_tol and f_new <= f_val + rounding_noise(f_val, f.dtype)
+
+    def armijo_ok(fn, f_val, t, gtd, d):
+        # A non-finite trial value (NaN, or -inf, which would pass `<=`) is never accepted. The
+        # noise-floor acceptance looks at the full step d, not t * d: backtracking shortens the
+        # step without the minimiser being closer, so a flat backtracked trial is no evidence
+        # of a minimiser (accepting it made the run repeat the same search until max_iter).
+        # A non-monotone search compares with its reference loss instead of the current one, but never with less:
+        # a step accepted on the noise floor may rise above the Zhang-Hager average, which would then lie below
+        # the current loss and make the test stricter than monotone Armijo (Zhang and Hager's C_k >= f_k).
+        ref = f_val if tracker is None else max(tracker.reference, f_val)
+        return math.isfinite(fn) and (fn <= ref + c1 * t * gtd or at_noise_floor(fn, f_val, d.abs().max().item()))
+
+    tracker: NonmonotoneTracker | None = None
+
+    def result(n_iter, converged, message):
+        bx, bf, baux = (x, f, aux) if tracker is None else tracker.point
+        # As in piazzi.lbfgs: a stopping rule met at an iterate other than the point returned (whose loss is
+        # lower by more than rounding noise, and which the run left without stopping) says nothing about it.
+        if converged and tracker is not None and not torch.equal(bx, x):
+            converged = False
+            message = f"{message} at the last iterate, which is not the best accepted point"
+        return run.result(bx, bf, baux, n_iter, converged, message)
+
+    def notify(it, f_start, accepted):
+        best_fun = None if tracker is None else tracker.point[1].clone()
+        return run.notify(it, x, f, f_start, aux, accepted, best_fun)
+
+    box_state: Box | None = None
 
     f, aux, mc = yield from eval_sys(x)
     if (verdict := start_verdict(f, mc.g.numel(), limits)) is not None:
         return result(0, *verdict)
-    ms = mc  # the model that the solves use: mc with the active coordinates pinned, with bounds
     tracker = NonmonotoneTracker.create(line_search, gll_memory, zh_eta, x, f, aux)
     gc = mc.g
     short_fallbacks = 0  # gradient steps below step_tol in a row (see below)
@@ -779,7 +498,7 @@ def gauss_newton(
             checked = mc
             if not mc._is_finite():
                 return result(it, False, "gradient or curvature is not finite")
-            ms, free = mc, None
+            free = None
             if limits is None:
                 g_max = gc.abs().max().item()
             else:
@@ -787,24 +506,20 @@ def gauss_newton(
                 # bound with the gradient pointing out of the box, are pinned (with x_scale, in the scaled coordinates).
                 box_state = Box(x, limits, gc, manifold, solve_device, solve_dtype)
                 g_max, free = box_state.g_max, box_state.free
-                if free is not None:
-                    ms = pinned_model(mc, free)
+            solves.linearise(mc, box_state, free, g_max)  # the pinned model, and an inexact solve's tolerance
             if (message := gradient_verdict(g_max, gtol, bounded)) is not None:
                 return result(it, True, message)
-            if inexact_linear:
-                if initial_gradient is None:
-                    initial_gradient = g_max
-                tolerance = MAX_FORCING_TOLERANCE * math.sqrt(min(g_max / initial_gradient, 1.0))
-        ridge = gn_ridge * (curvature_scale(mc, "mean") if damping == "identity" else 1.0)
+        ridge = gn_ridge * (solves.curvature_scale(mc, "mean") if damping == "identity" else 1.0)
         try:
-            gn_step = pinned_solve(lambda m, r=ridge, tol=tolerance: solve(m, r, tolerance=tol))
+            tol = solves.tolerance
+            gn_step = solves.pinned_solve(lambda m, r=ridge, tol=tol: solves.solve(m, r, tolerance=tol))
         except LINALG_ERROR:
             gn_step = None
         if gn_step is not None and (gtd := torch.dot(gc, gn_step).item()) < 0:
             d, newton = gn_step, True
         else:
             newton = False
-            gp = ms.g  # with bounds, zero along the pinned coordinates
+            gp = solves.pinned.g  # with bounds, zero along the pinned coordinates
             d = -gp * min(1.0, max_step / gp.abs().max().item())
             gtd = torch.dot(gc, d).item()
         t = 1.0
@@ -815,9 +530,9 @@ def gauss_newton(
             x_new, full, _ = box_state.trial(1.0, dx)  # full: the projected full step, which the noise floor judges
         else:
             x_new, full = retract(manifold, x, dx), d
-        distance = newton and gn_step_is_distance  # d estimates the distance to the minimiser
+        distance = newton and solves.gn_step_is_distance  # d estimates the distance to the minimiser
         if torch.equal(x_new, x):  # the step does not change x at all: nothing to evaluate
-            stationary = distance or (inexact_linear and newton and gauss_newton_unmoved(mc, x))
+            stationary = distance or (inexact_linear and newton and solves.gauss_newton_unmoved(mc, x))
             notify(it, f_start, False)
             if stationary:
                 return result(it + 1, True, "step below the resolution of x")
@@ -864,11 +579,11 @@ def gauss_newton(
             # Only a Gauss-Newton step says, by a predicted decrease below the noise, that the minimiser is
             # reached: the gradient step of the fallback does not (a small gradient is not a small distance).
             # With bounds, of the feasible step: the step's own prediction may be out of the box's reach.
-            at_noise = newton and below_noise(abs(torch.dot(gc, feasible(d)).item()), fn, f_val, f.dtype)
+            at_noise = newton and below_noise(abs(torch.dot(gc, solves.feasible(d)).item()), fn, f_val, f.dtype)
             if at_noise and inexact_linear:
-                strict_step = gauss_newton_step(ms)
+                strict_step = solves.gauss_newton_step(solves.pinned)
                 at_noise = strict_step is not None and below_noise(
-                    abs(torch.dot(gc, feasible(strict_step)).item()), fn, f_val, f.dtype
+                    abs(torch.dot(gc, solves.feasible(strict_step)).item()), fn, f_val, f.dtype
                 )
             notify(it, f_start, False)
             if at_noise:
@@ -885,17 +600,17 @@ def gauss_newton(
         # The full step, not the backtracked t * d: backtracking shortens the step without the
         # minimiser being any closer, so only the full step estimates the distance to it. A
         # large gn_ridge damps the step itself: then the lightly ridged one is judged instead.
-        step_vec = feasible(d)
-        if short(step_vec, x) and newton and not gn_step_is_distance:
-            strict_step = gauss_newton_step(ms)
-            step_vec = None if strict_step is None else feasible(strict_step)
+        step_vec = solves.feasible(d)
+        if solves.short(step_vec, x) and newton and not solves.gn_step_is_distance:
+            strict_step = solves.gauss_newton_step(solves.pinned)
+            step_vec = None if strict_step is None else solves.feasible(strict_step)
         # A gradient step (the fallback of an indefinite H or a failed solve) is no estimate of the distance
         # to the minimiser, only of the size of the gradient: it never ends the run as converged. The run goes
         # on (the next solve may succeed) and ends on a zero gradient, `gtol`, `ftol` or `max_iter`.
-        small_step = newton and step_vec is not None and short(step_vec, x)
+        small_step = newton and step_vec is not None and solves.short(step_vec, x)
         # The change of the loss over a gradient step is as little an estimate of the distance as its length.
         ftol_hit = newton and function_change_small(ftol, f_val, fn)
-        fallback_short = not newton and short(d, x)
+        fallback_short = not newton and solves.short(d, x)
         x, f, aux, f_val = x_new, f_new, aux_new, fn
         if tracker is not None:
             tracker.accept(x, f, aux)

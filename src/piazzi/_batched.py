@@ -2,17 +2,20 @@
 
 Each problem runs its own copy of a solver written as a generator of evaluation requests (:mod:`piazzi._requests`):
 :func:`piazzi.gauss_newton` (``method="lm"`` or ``"gn"``), :func:`piazzi.dogleg` or :func:`piazzi.trf`, the same code as
-a single problem runs, with its own damping or radius, acceptance, line search, stopping rules, counts and message.
-:func:`run_batched` collects the pending request of every unfinished problem, groups them by kind, and answers each
-group with one call of the user's batched function on just those rows. Each problem's state lives on the state device
-(the CPU by default), in the dtype of ``x0``; the points of a call move to the device of ``x0`` together, and the
-losses, gradients and curvatures of a call come back together (``g`` and ``H`` to the solve device in the solve dtype),
-so that the solver's per-problem decisions never wait on the device row by row.
+a single problem runs, with its own damping or radius, acceptance, line search, stopping rules, counts and message. The
+driver, :class:`piazzi._batch_driver.BatchDriver`, collects the pending request of every unfinished problem, groups them
+by kind, and answers each group with one call of the user's batched function on just those rows; for ``lm`` it can also
+run the vectorised phases (:class:`piazzi._levenberg_marquardt.LevenbergMarquardtPhases`). Each problem's state lives on
+the state device (the CPU by default), in the dtype of ``x0``; the points of a call move to the device of ``x0``
+together, and the losses, gradients and curvatures of a call come back together (``g`` and ``H`` to the solve device in
+the solve dtype), so that the solver's per-problem decisions never wait on the device row by row.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import inspect
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -20,22 +23,26 @@ from typing import Any
 import torch
 import torch.utils._pytree as pytree
 
-from ._batch import _slice_tree
+from ._batch_driver import Answer, BatchDriver, Reply
 from ._dogleg import dogleg
 from ._gauss_newton import gauss_newton
 from ._least_squares import AuxTensors, _check_x_scale, jacobian_in_dtype_of
+from ._levenberg_marquardt import LevenbergMarquardtPhases
 from ._linear_solvers import resolve_linear_solver
 from ._losses import Loss, check_loss, robust_cost_rows, robust_terms
 from ._manifolds import Euclidean, Manifold, Scaled, XScale
 from ._progress import start_batched_run, with_progress
-from ._requests import GRADIENT, SYSTEM, Requests, requests_of
+from ._requests import SYSTEM, VALUE, requests_of
 from ._results import Callback, IterationInfo, OptimizeResult, _evaluation_cost
 from ._tensors import detach_tree, quiet_jvp_warnings, split_aux, transfer
 from ._trf import trf
 
-__all__ = ["BatchedOptimizeResult", "least_squares_batched", "least_squares_system_batched", "run_batched"]
+__all__ = ["BatchedOptimizeResult", "least_squares_batched", "least_squares_system_batched"]
 
 BATCHED_METHODS = ("lm", "gn", "dogleg", "trf")
+# The smallest batch that vectorised="auto" runs in vectorised phases: below it, the fixed cost of the tensor operations
+# of a round outweighs the per-problem work that they save (see the batched-runs guide).
+PHASES_MIN_BATCH = 16
 
 
 @dataclass
@@ -175,18 +182,6 @@ def _check_args(args: Sequence, batch: int) -> tuple:
     return tuple(args)
 
 
-def _rows_of(args: tuple, rows: list[int]) -> tuple:
-    """The rows ``rows`` of every tensor in ``args``, in that order."""
-    index: dict[torch.device, torch.Tensor] = {}
-
-    def take(leaf: torch.Tensor) -> torch.Tensor:
-        if leaf.device not in index:
-            index[leaf.device] = torch.tensor(rows, dtype=torch.long, device=leaf.device)
-        return leaf.index_select(0, index[leaf.device])
-
-    return pytree.tree_map(take, args)
-
-
 def _per_problem(value: Any, batch: int, item_ndim: int, name: str) -> list[Any] | None:
     """The rows of a setting given one per problem, or None for a setting shared by all problems.
 
@@ -238,80 +233,6 @@ def _bounds_of_problems(bounds, batch: int, shape: torch.Size, state_device: tor
     return list(zip(rows(lb, "lb"), rows(ub, "ub"), strict=True))
 
 
-Deferred = Callable[[list[Any]], list[Any]]
-"""The gradients of some rows of a call of trials, from one backward through its graph: their handles -> replies."""
-
-Answer = Callable[[str, torch.Tensor, tuple], tuple[list[Any], Deferred | None]]
-"""How a batched run answers a group of requests of one kind: ``answer(kind, x, args) -> (replies, deferred)``.
-
-``x`` holds the points of the call, of shape ``(k, *shape)`` on the device of ``x0``, and ``args`` the rows of ``args``
-for them; ``replies`` has one raw output per row, in order. ``deferred`` is ``None``, or, for a call of
-:data:`~piazzi._requests.TRIAL` requests, the function that answers the :data:`~piazzi._requests.GRADIENT` requests of
-some of the call's rows with one backward through the call's graph, given the handles (``Evaluation.pending``) that
-the trials' replies carried: it refuses a handle from another call.
-"""
-
-
-def run_batched(
-    rows: list[Requests[OptimizeResult]],
-    answer: Answer,
-    *,
-    args: tuple,
-    shape: torch.Size,
-    device: torch.device,
-    max_batch: int | None,
-) -> list[OptimizeResult]:
-    """Drive one solver generator per problem, answering each round's requests with one batched call per kind.
-
-    Each round, every unfinished problem has exactly one pending request. The requests are grouped by kind, each group
-    answered by ``answer`` on its rows (split into calls of at most ``max_batch`` rows), and every reply is sent to its
-    problem, which then makes its next request or returns its result. A problem that has finished is never evaluated
-    again.
-
-    A call of trials (deferred gradients) has a second phase: once its replies are sent, the rows of the call that ask
-    for their trial's gradient (each as its very next request) get it from one backward through the call's graph, which
-    is then let go, before the next call. A row that rejected its trial has made another request, which waits for the
-    next round.
-    """
-    results: list[OptimizeResult | None] = [None] * len(rows)
-    pending: dict[int, Any] = {}
-
-    def send(members: list[int], replies: list[Any]) -> None:
-        for i, reply in zip(members, replies, strict=True):
-            try:
-                pending[i] = rows[i].send(reply)
-            except StopIteration as stop:
-                results[i] = stop.value
-                del pending[i]
-
-    for i, gen in enumerate(rows):
-        try:
-            pending[i] = next(gen)
-        except StopIteration as stop:
-            results[i] = stop.value
-    while pending:
-        groups: dict[str, list[int]] = {}
-        for i, request in pending.items():
-            groups.setdefault(request.kind, []).append(i)
-        if GRADIENT in groups:
-            raise RuntimeError("a gradient request must come right after its trial")  # pragma: no cover
-        for kind, members in groups.items():
-            step = len(members) if max_batch is None else max_batch
-            for start in range(0, len(members), step):
-                chunk = members[start : start + step]
-                x = torch.stack([pending[i].x for i in chunk]).reshape(len(chunk), *shape).to(device)
-                replies, deferred = answer(kind, x, _rows_of(args, chunk))
-                send(chunk, replies)
-                if deferred is None:
-                    continue
-                asking = [i for i in chunk if i in pending and pending[i].kind == GRADIENT]
-                if asking:
-                    send(asking, deferred([pending[i].pending for i in asking]))
-                del deferred  # the call's graph goes with it
-    assert all(r is not None for r in results)
-    return [r for r in results if r is not None]
-
-
 def _start_batch(
     x0: Any,
     args: Sequence,
@@ -356,12 +277,12 @@ def _solve_batch(
     batch, shape, device = x0.shape[0], x0.shape[1:], x0.device
     host = x0.detach().to(state_device)
     requests = requests_of(solver)
-    rows = [
-        requests(_not_called, host[i], callback=_row_callback(callback, i, device), **options, **row_options(i))
-        for i in range(batch)
-    ]
-    results = run_batched(rows, answer, args=args, shape=shape, device=device, max_batch=max_batch)
-    return _stack(results, device, state_device, shape, x0.dtype)
+    driver = BatchDriver(batch, answer, args=args, shape=shape, device=device, max_batch=max_batch)
+    for i in range(batch):
+        row = requests(_not_called, host[i], callback=_row_callback(callback, i, device), **options, **row_options(i))
+        driver.adopt(i, row)
+    _, results = driver.run()
+    return _stack([results[i] for i in range(batch)], device, state_device, shape, x0.dtype)
 
 
 def _least_squares_answer(
@@ -372,20 +293,23 @@ def _least_squares_answer(
     The losses of the replies are on ``state_device``, with the problems' states.
     """
 
-    def answer(kind: str, x: torch.Tensor, chunk_args: tuple) -> tuple[list[Any], None]:
+    def answer(kind: str, x: torch.Tensor, chunk_args: tuple) -> tuple[Reply, None]:
         k = x.shape[0]
         with torch.no_grad():
             if kind == SYSTEM:
                 out = system(x, *chunk_args)
-                return _system_replies(out, k, has_aux, state_device, solve_device, solve_dtype), None
+                loss, g, H = _system_batch(out, k, has_aux, state_device, solve_device, solve_dtype)
+                return Reply(SYSTEM, loss, g, H, out[3] if has_aux else None, has_aux), None
             assert value_fun is not None  # a value request is only made with a value_fun
-            return _value_replies(value_fun(x, *chunk_args), k, state_device), None
+            return Reply(VALUE, _value_losses(value_fun(x, *chunk_args), k, state_device)), None
 
     return answer
 
 
-def _system_replies(out: Any, k: int, has_aux: bool, state_device, solve_device, solve_dtype) -> list[tuple]:
-    """Split a batched system's ``(loss, g, H[, aux])`` into one tuple per row, ``g`` and ``H`` on the solve side."""
+def _system_batch(
+    out: Any, k: int, has_aux: bool, state_device, solve_device, solve_dtype
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """A batched system's ``(loss, g, H)``, checked: ``loss`` on ``state_device``, ``g`` and ``H`` on the solve side."""
     if not isinstance(out, (tuple, list)) or len(out) != (4 if has_aux else 3):
         raise ValueError(
             "a batched system must return (loss, g, H)" + (", aux)" if has_aux else "") + " with a leading batch "
@@ -404,13 +328,10 @@ def _system_replies(out: Any, k: int, has_aux: bool, state_device, solve_device,
     # All are
     # copies here: a system may write into the same output buffers at every call, and the replies of a call wait
     # for the other calls of the round (max_batch splits a group) before the problems take them.
-    losses = loss.detach().to(state_device, copy=True).unbind()
-    gs = _owned(transfer(g.detach(), solve_device, solve_dtype), g).unbind()
-    Hs = _owned(transfer(H.detach(), solve_device, solve_dtype), H).unbind()
-    if not has_aux:
-        return list(zip(losses, gs, Hs, strict=True))
-    aux = out[3]
-    return [(losses[i], gs[i], Hs[i], _slice_tree(aux, i, k)) for i in range(k)]
+    losses = loss.detach().to(state_device, copy=True)
+    gs = _owned(transfer(g.detach(), solve_device, solve_dtype), g)
+    Hs = _owned(transfer(H.detach(), solve_device, solve_dtype), H)
+    return losses, gs, Hs
 
 
 def _owned(moved: torch.Tensor, original: torch.Tensor) -> torch.Tensor:
@@ -426,10 +347,10 @@ def _check_losses(loss: Any, k: int, what: str) -> torch.Tensor:
     return loss
 
 
-def _value_replies(out: Any, k: int, state_device: torch.device) -> list[torch.Tensor]:
-    """Split the losses of a batched ``value_fun`` into one 0-d tensor per row, on ``state_device``."""
+def _value_losses(out: Any, k: int, state_device: torch.device) -> torch.Tensor:
+    """The losses of a batched ``value_fun``, of shape ``(k,)``, checked, on ``state_device``."""
     loss = _check_losses(out[0] if isinstance(out, tuple) else out, k, "a batched value_fun")
-    return list(loss.detach().to(state_device, copy=True).unbind())  # copied: value_fun may reuse its output buffer
+    return loss.detach().to(state_device, copy=True)  # copied: value_fun may reuse its output buffer
 
 
 def _stack(
@@ -441,24 +362,42 @@ def _stack(
 ) -> BatchedOptimizeResult:
     """The results of the problems as one :class:`BatchedOptimizeResult`, tensors on the device of ``x0``.
 
-    The problems' results are on ``state_device``: the NaN of a problem without a value is made there too, so that a
-    column is stacked on one device and then moved in one transfer. Counts and flags are on the CPU.
+    The columns are made on ``state_device``, where the problems' results are (NaN where a problem has no value), and
+    filled row by row as :func:`_from_columns` fills the rows of handed-off problems; counts and flags are on the CPU.
     """
-    values: dict[str, Any] = {}
+    batch, loss_dtype = len(results), results[0].fun.dtype
+    columns: dict[str, Any] = {}
     for name, kind in _FIELDS.items():
-        column = [getattr(r, name) for r in results]
         if kind in ("count", "flag"):
-            values[name] = torch.tensor(column, dtype=torch.long if kind == "count" else torch.bool, device="cpu")
+            columns[name] = torch.zeros(batch, dtype=torch.long if kind == "count" else torch.bool, device="cpu")
         elif kind in ("tensor", "optional"):
-            # A point (x, recorded_best_x) has the shape of a problem's x; a loss is a scalar. NaN where there is none.
-            point = name == "x" or name.endswith("_x")
-            target = shape if point else torch.Size()
-            fill_dtype = dtype if point else results[0].fun.dtype
-            nan = torch.full(target, float("nan"), dtype=fill_dtype, device=state_device)
-            values[name] = torch.stack([nan if v is None else v.detach().reshape(target) for v in column]).to(device)
+            point = name == "x" or name.endswith("_x")  # the shape of a problem's x; a loss is a scalar
+            size, fill_dtype = ((batch, *shape), dtype) if point else ((batch,), loss_dtype)
+            columns[name] = torch.full(size, math.nan, dtype=fill_dtype, device=state_device)
         else:
-            values[name] = column
-    return BatchedOptimizeResult(**values)
+            columns[name] = [None] * batch
+    return _from_columns(columns, dict(enumerate(results)), device)
+
+
+def _from_columns(columns: dict[str, Any], results: dict[int, OptimizeResult], device: torch.device):
+    """The :class:`BatchedOptimizeResult` of stacked columns, with the rows of ``results`` filled from them.
+
+    The one place where a problem's :class:`piazzi.OptimizeResult` becomes a row: a run without phases fills every
+    row (:func:`_stack`), the vectorised phases only those of the problems handed to their generators.
+    """
+    for i, result in results.items():
+        for name, kind in _FIELDS.items():
+            value = getattr(result, name)
+            if kind == "optional" and value is None:
+                columns[name][i] = math.nan
+            elif kind in ("tensor", "optional"):
+                columns[name][i] = value.detach().reshape(columns[name][i].shape)
+            else:  # a count, a flag, or an entry of a list
+                columns[name][i] = value
+    for name, kind in _FIELDS.items():
+        if kind in ("tensor", "optional"):
+            columns[name] = columns[name].to(device)
+    return BatchedOptimizeResult(**columns)
 
 
 def _row_callback(callback: Callback | None, i: int, device: torch.device):
@@ -553,7 +492,7 @@ def _with_x_scale(
         user_args, scale = split(chunk_args)
         out = system(x, *user_args)
         if not isinstance(out, (tuple, list)) or len(out) < 3:
-            return out  # _system_replies reports the problem
+            return out  # _system_batch reports the problem
         loss, g, H = out[0], out[1], out[2]
         s = transfer(scale, g.device, g.dtype)  # a scalar, (n,) shared, or (k, n) for the call's problems
         rows, cols = (s, s) if s.dim() == 0 else (s[..., :, None], s[..., None, :])
@@ -583,6 +522,7 @@ def least_squares_system_batched(
     state_device: str | torch.device = "cpu",
     solve_dtype: torch.dtype = torch.float64,
     solve_device: str | torch.device = "cpu",
+    vectorised: bool | str = "auto",
     **kwargs,
 ) -> BatchedOptimizeResult:
     """Solve many independent problems given as one batched system, each with its own solver state.
@@ -648,6 +588,16 @@ def least_squares_system_batched(
             Default: ``"cpu"``
         solve_dtype (torch.dtype, optional): the dtype of the normal equations. Default: ``torch.float64``
         solve_device (str or torch.device, optional): where the normal equations are solved. Default: ``"cpu"``
+        vectorised (bool or str, optional): whether ``method="lm"`` runs in vectorised phases: the problems at the
+            same stage advance together in tensor operations (the damped solves in one batched LU, the acceptance
+            tests, the damping updates and the stopping tests), with the rules of a single run, and a problem that
+            meets a rule that the phases leave to its generator (a failed solve, a repeated trial point, the evidence
+            at a minimiser that needs a Gauss-Newton step) continues there from where it was, with nothing evaluated
+            twice. This removes most of the per-problem Python work, which matters when the evaluations are cheap.
+            The phases cover ``lm`` without bounds, ``callback``, ``verbose`` or ``has_aux``, with a shared
+            ``manifold`` and ``x_scale``, the default dense linear solver and the state on the CPU. ``"auto"`` uses them
+            when they cover the run and there are at least 16 problems; ``True`` requires them (a run that they do not
+            cover raises a :class:`ValueError`); ``False`` runs every problem in its generator. Default: ``"auto"``
         **kwargs: other keyword arguments of the method's solver, :func:`piazzi.gauss_newton`, :func:`piazzi.dogleg` or
             :func:`piazzi.trf` (``max_iter``, ``step_tol``, ``tau``, ``damping``, ...), applied to every problem. A
             ``linear_solver`` that works on ``J`` or ``r`` (``"qr"``, ``"lsmr"``) is refused: the system gives the
@@ -693,6 +643,16 @@ def least_squares_system_batched(
     options: dict[str, Any] = dict(kwargs)
     if method in ("lm", "gn"):
         options["method"] = method
+    if not (isinstance(vectorised, bool) or vectorised == "auto"):  # not 1 or 0, which equal True and False
+        raise ValueError(f"vectorised must be True, False or 'auto', not {vectorised!r}")
+    reason = _not_in_phases(method, bounds, callback, has_aux, x_scale, manifolds, state_device, options)
+    if vectorised is True and reason is not None:
+        raise ValueError(f"vectorised=True: the vectorised phases do not cover this run ({reason})")
+    if reason is None and (vectorised is True or (vectorised == "auto" and batch >= PHASES_MIN_BATCH)):
+        shared = manifold if x_scale is None else manifolds[0]
+        return _lm_in_phases(
+            system, value_fun, x0, shared, args, max_batch, state_device, solve_device, solve_dtype, options
+        )
     return _solve_batch(
         {"dogleg": dogleg, "trf": trf}.get(method, gauss_newton),
         x0,
@@ -708,6 +668,94 @@ def least_squares_system_batched(
         solve_device=solve_device,
         **options,
     )
+
+
+def _lm_in_phases(
+    system: Callable,
+    value_fun: Callable | None,
+    x0: torch.Tensor,
+    manifold: Manifold | None,
+    args: tuple,
+    max_batch: int | None,
+    state_device: torch.device,
+    solve_device: str | torch.device,
+    solve_dtype: torch.dtype,
+    options: dict[str, Any],
+) -> BatchedOptimizeResult:
+    """Run ``lm`` on every problem of ``x0`` in vectorised phases, handing problems to :func:`piazzi.gauss_newton`."""
+    batch, shape, device = x0.shape[0], x0.shape[1:], x0.device
+    host = x0.detach().to(state_device)
+    requests = requests_of(gauss_newton)
+    row_options = {
+        "manifold": manifold,
+        "value_fun": None if value_fun is None else _not_called,
+        "solve_dtype": solve_dtype,
+        "solve_device": solve_device,
+        **options,
+    }
+    primer = requests(_not_called, host[0], **row_options)
+    next(primer)  # the checks of a single run, with its messages, come before its first request
+    primer.close()
+
+    driver = BatchDriver(
+        batch,
+        _least_squares_answer(system, value_fun, False, state_device, solve_device, solve_dtype),
+        args=args,
+        shape=shape,
+        device=device,
+        max_batch=max_batch,
+        solve_device=solve_device,
+        make_row=lambda i, state: requests(_not_called, host[i], _resume=state, **row_options),
+    )
+    x = host.reshape(batch, -1).clone()
+    if manifold is not None:  # as check_x0: onto the manifold
+        x = torch.stack([manifold.project(row).reshape(-1) for row in x])
+    defaults = {n: p.default for n, p in inspect.signature(requests).parameters.items() if p.default is not p.empty}
+    program = LevenbergMarquardtPhases(
+        driver,
+        x,
+        manifold=manifold,
+        has_value_fun=value_fun is not None,
+        solve_device=solve_device,
+        solve_dtype=solve_dtype,
+        settings={**defaults, **options},
+    )
+    columns, handed = driver.run(program)
+    assert columns is not None  # a run with a program has its columns
+    columns["x"] = columns["x"].reshape(batch, *shape)
+    columns["recorded_best_x"] = columns["recorded_best_x"].reshape(batch, *shape)
+    return _from_columns(columns, handed, device)
+
+
+def _not_in_phases(
+    method: str,
+    bounds: Any,
+    callback: Callback | None,
+    has_aux: bool,
+    x_scale: Any,
+    manifolds: list[Manifold | None],
+    state_device: torch.device,
+    options: dict[str, Any],
+) -> str | None:
+    """Why the vectorised phases do not cover a batched run, or None if they do."""
+    if method != "lm":
+        return f"method={method!r}: they cover 'lm'"
+    if bounds is not None:
+        return "bounds"
+    if callback is not None:
+        return "a callback or verbose"
+    if has_aux:
+        return "has_aux=True"
+    if x_scale is not None and any(m is not manifolds[0] for m in manifolds):
+        return "an x_scale per problem"
+    if state_device.type != "cpu":
+        return f"state_device={state_device.type!r}: the state must be on the CPU"
+    if options.get("linear_solver") not in (None, "dense"):
+        return "a linear solver other than the dense one"
+    other = sorted(set(options) - LevenbergMarquardtPhases.OPTIONS - {"linear_solver"})
+    if other:
+        return ", ".join(other)
+    return None
 
 
 def _batched_residuals(out: Any, has_aux: bool, k: int) -> tuple[torch.Tensor, Any]:
@@ -784,8 +832,8 @@ def least_squares_batched(
             rows). Default: ``None``
         **kwargs: other keyword arguments of :func:`piazzi.least_squares_system_batched` (``x_scale``, shared or
             per problem: the Jacobian is taken in the variables ``x`` and the normal equations rescaled, which a
-            single run does with ``jac``; ``verbose``, ``state_device``, ``solve_dtype``, ...) and of the method's
-            solver (``max_iter``, ``step_tol``, ``tau``, ``damping``, ...).
+            single run does with ``jac``; ``verbose``, ``state_device``, ``vectorised``, ``solve_dtype``, ...) and of
+            the method's solver (``max_iter``, ``step_tol``, ``tau``, ``damping``, ...).
 
     Returns:
         BatchedOptimizeResult: the result of each problem, stacked.

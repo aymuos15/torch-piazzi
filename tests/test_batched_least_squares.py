@@ -409,7 +409,8 @@ def test_the_solvers_are_their_request_generators_run_on_one_problem(public):
     """The batched runs create a solver's generator with the solver's own arguments: one definition, one signature."""
     requests = requests_of(public)
     a, b = inspect.signature(public), inspect.signature(requests)
-    assert list(a.parameters.values()) == list(b.parameters.values())
+    # A private parameter (a batched hand-off's state, named with "_") is hidden from the public signature.
+    assert list(a.parameters.values()) == [p for p in b.parameters.values() if not p.name.startswith("_")]
     assert a.return_annotation == "OptimizeResult" and public.__doc__ == requests.__doc__
     assert inspect.isgeneratorfunction(requests) and not inspect.isgeneratorfunction(public)
     with pytest.raises(TypeError, match="not a solver"):
@@ -447,16 +448,17 @@ def test_a_system_that_reuses_its_output_buffers_does_not_change_kept_losses():
 def test_replies_do_not_alias_the_user_outputs():
     """The losses sent to the problems are copies: a value_fun (or system) that writes into the same output buffer at
     the next call must not change a loss a problem keeps, such as a rejected trial's, reused for a repeated point."""
-    from piazzi._batched import _system_replies, _value_replies
+    from piazzi._batched import _least_squares_answer
 
     values = torch.tensor([1.0, 2.0, 3.0], dtype=D)
-    replies = _value_replies(values, 3, torch.device("cpu"))
     loss, g, H = values.clone(), torch.ones(3, 2, dtype=D), torch.ones(3, 2, 2, dtype=D)
-    system = _system_replies((loss, g, H), 3, False, torch.device("cpu"), "cpu", D)
+    answer = _least_squares_answer(lambda x: (loss, g, H), lambda x: values, False, torch.device("cpu"), "cpu", D)
+    x = torch.zeros(3, 2, dtype=D)
+    replies, system = answer("value", x, ())[0], answer("system", x, ())[0]
     values.fill_(99.0)
     loss.fill_(99.0)
-    assert [r.item() for r in replies] == [1.0, 2.0, 3.0]
-    assert [r[0].item() for r in system] == [1.0, 2.0, 3.0]
+    assert [replies.row(j).item() for j in range(3)] == [1.0, 2.0, 3.0]
+    assert [system.row(j)[0].item() for j in range(3)] == [1.0, 2.0, 3.0]
 
 
 def test_print_progress_works_as_a_batched_callback(capsys):
