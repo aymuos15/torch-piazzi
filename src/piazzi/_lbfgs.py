@@ -21,7 +21,7 @@ from ._line_search import (
     curvature_steps,
     quadratic_step,
 )
-from ._manifolds import Manifold, XScale, coordinate_scale, rescales_vectors, scaled_manifold
+from ._manifolds import Manifold, Scaled, XScale, coordinate_scale, rescales_vectors, scaled_manifold
 from ._progress import with_progress
 from ._requests import FUN_GRAD, TRIAL, Requests, relay, solver
 from ._results import Callback, OptimizeResult, RunReport
@@ -53,6 +53,12 @@ NEAR_ULPS = 16 * RESOLUTION_ULPS
 # pair is taken as rounding noise and skipped. Noise-made pairs at a float32 noise floor measured 3 to 5 % of
 # the bound, sound pairs 70 % and more; 0.25 skipped sound pairs on the NIST benchmark.
 NOISY_CURVATURE = 0.1
+# The built-in stall rule: an accepted step from the memory whose change of x is at most STEP_REL of x (in the 2-norm,
+# as Ceres's ``parameter_tolerance``) ends the run where the relative gradient is at most ``eps ** (1 / 3)`` as well
+# (Dennis and Schnabel: 6e-6 in float64, 5e-3 in float32, where a gradient near a minimiser is rounding noise). A step
+# is also short when the memory underestimates the curvature along a curved valley, with the gradient far from zero.
+STEP_REL = 1e-12
+STEP_ULPS = 16  # in float32 the rule is 16 units in the last place of x, which 1e-12 of x is far below
 
 # The rules of an iteration, written once for a single run and for the vectorised phases of a batched run: float64 and
 # boolean tensors with one entry per problem, on the CPU. A single run passes zero-dimensional ones (``num``, ``flag``).
@@ -64,7 +70,7 @@ SEARCH_VERDICTS = {
     3: "predicted decrease below rounding noise",
 }
 # The verdicts of an accepted step that end the run as converged, or none (0).
-STEP_VERDICTS = {1: "step below step_tol", 2: "function change below ftol"}
+STEP_VERDICTS = {1: "step below step_tol", 2: "function change below ftol", 3: "step and gradient below tolerance"}
 
 
 def not_descent(gtd: Any, norms: Any, eps: float) -> Any:
@@ -137,18 +143,64 @@ def noisy_curvature(t: Any, t0: Any, sy: Any, gtd: Any, c1: float) -> Any:
     return (t < t0) & (sy < bound)
 
 
+def max_norm(t: torch.Tensor) -> torch.Tensor:
+    """The max-norm of each row of ``t``, 0 for rows with no entries."""
+    return t.abs().amax(-1) if t.shape[-1] else torch.zeros(t.shape[:-1], dtype=t.dtype, device=t.device)
+
+
+def own_units(manifold: Manifold | None, x: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+    """The gradient ``g`` (``(..., t)``, in the tangent coordinates of ``x_scale``) in the manifold's own units.
+
+    With ``x_scale`` the solver's gradient is ``x_scale`` times the gradient with respect to the manifold's own
+    tangent coordinates; the relative gradient pairs it with ``x`` in its own units, so that ``x_scale`` changes the
+    path of a run and not when it is done.
+    """
+    return g if not isinstance(manifold, Scaled) else g / manifold._scale_for(x, g)
+
+
+def relative_gradient_small(g_max: Any, x_max: Any, x0_max: Any, f: Any, f0: Any, eps: float) -> Any:
+    """Whether the relative gradient is at most ``r = eps ** (1 / 3)`` by two measures (Dennis and Schnabel).
+
+    Both ``g_max * max(x_max, x0_max) <= r * max(abs(f), r * abs(f0))`` and ``g_max * max(x_max, 1) <=
+    r * max(abs(f), 1)`` must hold, for the max-norms ``g_max`` of the gradient and ``x_max``, ``x0_max`` of the point
+    and of the start, and the losses ``f`` and ``f0`` at the point and at the start. The first has no units, and its
+    floor ``r * abs(f0)`` lets a run that ends at a zero loss pass; but from a far start ``f0`` is huge and the floor
+    lets almost any gradient pass (in float32 from Rosenbrock's (-120, 100), a gradient of 2e5). The second, with the
+    unit typical sizes of Dennis and Schnabel, is loose where the loss is far below 1 (MGH17), which the first is not.
+    Neither alone kept every far start and every small loss from a stall that is not a minimiser. The values are
+    float64 tensors on the CPU, one entry per problem (a single run passes zero-dimensional ones, ``num``).
+    """
+    rel = eps ** (1 / 3)
+    scale_free = g_max * torch.maximum(x_max, x0_max) <= rel * torch.maximum(abs(f), rel * abs(f0))
+    unit = g_max * torch.clamp(x_max, min=1.0) <= rel * torch.clamp(abs(f), min=1.0)
+    return scale_free & unit
+
+
 def step_verdict(
-    step_small: Any, step0_small: Any, near: Any, decrease: Any, noise: Any, ftol: float, f_start: Any, f: Any
+    step_small: Any,
+    step0_small: Any,
+    near: Any,
+    decrease: Any,
+    noise: Any,
+    ftol: float,
+    f_start: Any,
+    f: Any,
+    stalled: Any = False,
+    step0_stalled: Any = False,
 ) -> Any:
     """The code (:data:`STEP_VERDICTS`) of an accepted step from the memory that ends the run, or 0.
 
     A short step (``step_small``) counts if the full step was short too (``step0_small``), if the full step barely
     moved ``x`` (``near``), or if it made no measurable progress (``decrease`` within ``noise``); a change of the loss
-    from ``f_start`` to ``f`` within ``ftol`` ends the run on its own.
+    from ``f_start`` to ``f`` within ``ftol`` ends the run on its own. ``stalled`` is the built-in rule (a relative step
+    of at most ``STEP_REL`` where the relative gradient is small), which needs the same conditions on the step, with
+    the full step judged by the built-in relative step too (``step0_stalled``): a run that converges to ``x = 0``
+    with a zero loss makes progress at every step, so only the full step shows that it is done.
     """
     by_ftol = function_change_small(ftol, f_start, f)
-    by_step = step_small & (step0_small | near | (decrease <= noise))
-    return torch.where(by_step, 1, torch.where(by_ftol, 2, 0))
+    evidence = step0_small | near | (decrease <= noise)
+    stall = stalled & (evidence | step0_stalled)
+    return torch.where(step_small & evidence, 1, torch.where(by_ftol, 2, torch.where(stall, 3, 0)))
 
 
 class LimitedMemory:
@@ -270,7 +322,7 @@ def quasi_newton(
     zh_eta: float = 0.85,
     max_backtracks: int = 10,
     max_step: float = 1.0,
-    step_tol: float = 1e-5,
+    step_tol: float = 0.0,
     ftol: float = 0.0,
     gtol: float = 0.0,
     xtol: float = 0.0,
@@ -361,6 +413,18 @@ def quasi_newton(
 
     fails, stalled, x_stalled = 0, 0, None
     eps = torch.finfo(g.dtype).eps
+    x0_max, f0 = x.abs().max().item(), f.item()  # the scales of the start, for the relative gradient
+    # Without your own step criterion, the built-in relative step stands in for it (also in the failed-search rules
+    # of #131 and #198, which would otherwise never fire by default).
+    own_step = step_tol > 0 or xtol > 0
+    built_in = 0.0 if own_step else max(STEP_REL, STEP_ULPS * eps)
+
+    def stall_gradient(x_: torch.Tensor, g_: torch.Tensor) -> float:
+        """The max-norm of the gradient (projected with bounds) in the units of ``x``, not in those of ``x_scale``."""
+        if bounded:
+            return projected_gradient_norm(x_, g_ if scale is None else g_ / scale, lb, ub)
+        return own_units(manifold, x_, g_.reshape(-1)).abs().max().item()
+
     for it in range(max_iter):
         f_val = f.item()
         if not bounded:
@@ -431,7 +495,11 @@ def quasi_newton(
             # (#131). So it has when the full step was long but the slope predicts a decrease above the
             # noise at the last trial that the loss did not show: a gradient made of rounding noise (#198).
             noise = rounding_noise(f_val, f.dtype)
-            last_small = (step_tol > 0 and t * d_max < step_tol) or relative_step_small(xtol, x, x_new)
+            last_small = (
+                (step_tol > 0 and t * d_max < step_tol)
+                or relative_step_small(xtol, x, x_new)
+                or relative_step_small(built_in, x, x_new)
+            )
             verdict = search_verdict(
                 flag(first_unmoved),
                 num(f_new.item()),
@@ -464,6 +532,13 @@ def quasi_newton(
             notify(it, f, False)
             if at_noise:
                 return mk_result(it + 1, True, "predicted decrease below rounding noise")
+            # A zero step is below your ``step_tol`` or ``xtol``, and counts as for a backtracked step: if the full step
+            # was below it too (where the loss rounds beyond the bound of the noise, as on SO(3) with a rounded
+            # retraction, only your criterion can end the run). Unconditionally, it ended NIST's Bennett5 at 0.6 digits
+            # (a plateau, #202), where the full step was 1.7e-8 against step_tol=1e-8. Not the built-in rule's: with its
+            # gradient check, a zero step also ended Lanczos3 on a plateau.
+            if step0_small:
+                return mk_result(it + 1, True, "step below step_tol")
             return mk_result(it + 1, False, "step does not change x")
         # An earlier verdict holds across steepest-descent steps that succeed on noise at a noise
         # floor, not across real progress: an accepted step from memory clears it, and so does
@@ -520,6 +595,19 @@ def quasi_newton(
         # the Armijo bound can round to the loss itself, so a step that changes nothing passes).
         if used_memory:
             step_small = (step_tol > 0 and s_vec.abs().max().item() < step_tol) or relative_step_small(xtol, x_prev, x)
+            # Your own criteria (``step_tol``, ``xtol``) are enough; the built-in stall rule needs a small gradient too.
+            # Not ``stalled``, the verdict of a failed search carried across iterations (a ``True`` left there would
+            # end a later failed steepest-descent search as "step below the resolution of x").
+            stall = relative_step_small(max(STEP_REL, STEP_ULPS * eps), x_prev, x) and bool(
+                relative_gradient_small(
+                    num(stall_gradient(x, g)), num(x.abs().max().item()), num(x0_max), num(f.item()), num(f0), eps
+                )
+            )
+            # The full step as evidence, judged by the built-in bound only where the rule could end the run (a
+            # retraction on a manifold costs a little, and every iteration would pay it).
+            step0_stalled = (
+                stall and built_in > 0 and relative_step_small(built_in, x_prev, retract(manifold, x_prev, t0 * d))
+            )
             near = x_first is not None and within(manifold, x_prev, x_first, NEAR_ULPS * torch.finfo(x.dtype).eps)
             f_start_value, f_value = f_start.item(), f.item()
             decrease = f_start_value - f_value if tracker is None else abs(f_start_value - f_value)
@@ -534,6 +622,8 @@ def quasi_newton(
                     ftol,
                     num(f_start_value),
                     num(f_value),
+                    flag(stall),
+                    flag(step0_stalled),
                 )
             )
             if verdict:
@@ -564,7 +654,7 @@ def lbfgs(
     zh_eta: float = 0.85,
     max_backtracks: int = 10,
     max_step: float = 1.0,
-    step_tol: float = 1e-5,
+    step_tol: float = 0.0,
     ftol: float = 0.0,
     gtol: float = 0.0,
     xtol: float = 0.0,
@@ -590,12 +680,31 @@ def lbfgs(
 
     An accepted step that leaves ``x`` unchanged would be repeated by every later iteration, so it ends the run: as
     converged, with the message ``predicted decrease below rounding noise``, when the model predicted no more than
-    the rounding noise of the loss (a gradient of rounding size, not exactly zero, at a minimiser); otherwise as not
-    converged, with ``step does not change x``.
+    the rounding noise of the loss (a gradient of rounding size, not exactly zero, at a minimiser); as converged with
+    ``step below step_tol`` when you set ``step_tol`` or ``xtol`` and the full step was below it too (as for a
+    backtracked step, below); otherwise as not converged, with ``step does not change x``.
 
-    The optional tolerances ``gtol``, ``ftol`` and ``xtol`` (all off by default) add stopping rules with
-    their own messages: ``gradient below gtol``, ``function change below ftol``, and for ``xtol``, a
-    relative version of ``step_tol`` that is judged on the same step (``step below step_tol``).
+    The optional tolerances ``step_tol``, ``gtol``, ``ftol`` and ``xtol`` (all off by default) add your own stopping
+    rules with their own messages: ``step below step_tol`` (for ``xtol`` too, its relative version, judged on the
+    same step), ``gradient below gtol`` and ``function change below ftol``.
+
+    Whether you set them or not, a step from the memory that is hardly one (at most 1e-12 of ``x`` in the 2-norm, and
+    at least 16 units in the last place of ``x`` in float32) ends the run, with the message ``step and gradient below
+    tolerance``, where the relative gradient is small too, by two measures of Dennis and Schnabel with
+    ``r = eps ** (1 / 3)``: ``max|g| * max(|x|, |x0|) <= r * max(|f|, r * |f0|)`` and
+    ``max|g| * max(|x|, 1) <= r * max(|f|, 1)``, with the max-norms of ``g`` (the projected gradient with bounds, in
+    the units of ``x``, not of ``x_scale``), ``x`` and the start ``x0`` and the losses ``f`` and ``f0`` at the point
+    and at the start. The first has no units, and its floor lets a run end at a zero loss, but from a far start it
+    lets almost any gradient pass; the second, with unit typical sizes, is loose where the loss
+    is far below 1. The step counts, as for ``step_tol``, if the full step was below your ``step_tol`` or ``xtol``
+    (without them, within the same bound as the step), if it barely moved ``x``, or if the step made no measurable
+    progress. A short step alone says little: along a curved
+    valley a memory that underestimates the curvature takes steps of any size smaller than the distance to the
+    minimiser. The same bound on the step stands in for ``step_tol`` in the rules of a failed line search
+    (Convergence). L-BFGS-B has no step test: it stops on the projected gradient and on the relative reduction of the
+    loss (Zhu et al. 1997, section 3; ``factr`` times the machine precision, 1e7 by default in SciPy), which are
+    ``gtol`` and ``ftol`` here; that reduction is no proof of a minimiser (SciPy's L-BFGS-B stops on it on Rosenbrock
+    from (-1200, 1000) at a loss of 533).
 
     **Armijo backtracking** (``line_search="armijo"``, the default): each iteration
     tries the full step (``lr`` times the L-BFGS direction, scaled by
@@ -655,7 +764,7 @@ def lbfgs(
     for a step ``t`` cut back from ``t0`` along ``d``): its gradient change is rounding noise, as at
     a float32 noise floor. If no sufficient decrease is found, the memory is reset and the iterate
     does not move; the run retries once with steepest descent. It stops after two failures in a row,
-    after one failure of a steepest-descent step, or once a step is below ``step_tol`` (max-norm).
+    after one failure of a steepest-descent step, or by one of the step rules above.
     The stop counts as convergence when the last failed search from the L-BFGS memory showed a
     minimiser to working precision: its step left ``x`` unmoved (every entry within 64 units in the
     last place of its scale, ``|x|`` or the manifold's :meth:`~piazzi.Manifold.entry_scale`, at a
@@ -664,7 +773,8 @@ def lbfgs(
     or its last trial was below ``step_tol`` without a measurable rise of the loss, and either its full step, at a
     finite value, barely moved ``x`` (1024 units in the last place of each entry's scale) or the slope predicted a
     decrease above the rounding noise at that trial, which the loss did not show (a gradient made of noise, from a
-    memory inflated by it at a float32 noise floor near a zero residual; message ``step below step_tol``). A trial
+    memory inflated by it at a float32 noise floor near a zero residual; message ``step below step_tol``). Without
+    ``step_tol`` and ``xtol``, the built-in bound on the step (above) stands in for ``step_tol`` here. A trial
     point with a
     non-finite value never passes the line search, and a non-finite value at ``x0`` stops the run at
     once.
@@ -747,12 +857,15 @@ def lbfgs(
         max_step (float, optional): largest change of any coordinate in one step (in the
             units of ``x``, or of the tangent vector). Default: ``1.0``
         step_tol (float, optional): stop, as converged, once an accepted step from the
-            L-BFGS memory has a max-norm below this. A step shortened by backtracking counts
+            L-BFGS memory has a max-norm below this, in the units of ``x`` (or of the tangent vector): it
+            is your own criterion, and an absolute one, so it depends on those units (a minimiser with entries
+            of 1e-7 is reached by a step of 1e-5). A step shortened by backtracking counts
             only if the full step was below it too, or if the step made no measurable progress
             (at a minimiser the line search may accept a step that changes nothing), or if the
             full step, at a finite value, barely moved ``x`` (1024 units in the last place of each
             entry's scale), as at a float32 noise floor. A failed search from the memory counts likewise
-            (see Convergence). Default: ``1e-5``
+            (see Convergence). Default: ``0.0``, which is off: the run ends on the rules without
+            units of Convergence.
         ftol (float, optional): stop, as converged, after an accepted step that changes the loss by
             at most ``ftol * max(|f_old|, |f_new|)`` (Ceres's ``function_tolerance``). Only a step
             from the L-BFGS memory counts, not the unscaled steepest-descent step that starts a run
@@ -763,7 +876,7 @@ def lbfgs(
         xtol (float, optional): like ``step_tol`` but relative: a step also counts as below
             tolerance when the 2-norm of the change of ``x`` is at most ``xtol * (xtol + |x|)``. The
             norms are those of the stored point: on a manifold, of the change of its entries, not of
-            the tangent step. The same conditions apply as for ``step_tol``. Default: ``0.0``
+            the tangent step. The same conditions apply as for ``step_tol``. Default: ``0.0``, which is off
         callback (Callable, optional): called with an :class:`piazzi.IterationInfo` after
             every iteration, accepted or not; returning ``True`` stops the run.
             Default: ``None``
@@ -800,7 +913,7 @@ def lbfgs(
         ...     line_search="hager_zhang",
         ... )
         >>> res_hz.x, res_hz.converged
-        (tensor([1.0000, 1.0000], dtype=torch.float64), True)
+        (tensor([1., 1.], dtype=torch.float64), True)
     """
     if isinstance(history_size, bool) or not isinstance(history_size, int):
         raise TypeError(f"history_size must be an int (use piazzi.bfgs for the full matrix), got {history_size!r}")
@@ -853,7 +966,7 @@ def bfgs(
     zh_eta: float = 0.85,
     max_backtracks: int = 10,
     max_step: float = 1.0,
-    step_tol: float = 1e-5,
+    step_tol: float = 0.0,
     ftol: float = 0.0,
     gtol: float = 0.0,
     xtol: float = 0.0,
@@ -913,7 +1026,8 @@ def bfgs(
         max_step (float, optional): largest change of any coordinate in one step (in the units of ``x``,
             or of the tangent vector). Default: ``1.0``
         step_tol (float, optional): stop, as converged, once an accepted step from the matrix has a
-            max-norm below this (with the conditions of :func:`piazzi.lbfgs`). Default: ``1e-5``
+            max-norm below this, in the units of ``x`` (with the conditions of :func:`piazzi.lbfgs`; your own
+            criterion). Default: ``0.0``, which is off
         ftol (float, optional): stop, as converged, after an accepted step that changes the loss by
             at most ``ftol * max(|f_old|, |f_new|)``. Default: ``0.0``, which is off.
         gtol (float, optional): stop, as converged, once the max-norm of the gradient is at most
@@ -941,7 +1055,7 @@ def bfgs(
         ...     return (100 * (x[1:] - x[:-1] ** 2) ** 2 + (1 - x[:-1]) ** 2).sum()
         >>> res = piazzi.bfgs(rosenbrock, torch.tensor([-1.2, 1.0], dtype=torch.float64))
         >>> res.x, res.converged
-        (tensor([1.0000, 1.0000], dtype=torch.float64), True)
+        (tensor([1., 1.], dtype=torch.float64), True)
     """
     return (
         yield from quasi_newton(
@@ -1092,12 +1206,17 @@ class QuasiNewtonPhases(CurvatureSearches):
         # ``f`` is the loss that the result reports, ``f_val`` what the decisions read: the same, but for a problem
         # that stops on a step that does not move x.
         self.f_val = torch.zeros(batch, dtype=f64)
+        self.f0 = torch.zeros(batch, dtype=f64)
         self.it, self.fails, self.stalled = (torch.zeros(batch, dtype=long) for _ in range(3))
         self.x_stalled = x.clone()
+        self.x0_max = lane(max_norm(x)).clone()  # the scale of the start, for the relative gradient
         # The current line search: its direction and first step, the slope and the decrease it predicts, the max-norm
         # of the direction, the current trial (step, point, loss and backtracks so far), and its first trial point.
         self.t, self.t0, self.gtd, self.pred, self.d_max = (torch.zeros(batch, dtype=f64) for _ in range(5))
         self.step0_small, self.used, self.has_first = (torch.zeros(batch, dtype=flag) for _ in range(3))
+        self.step0_stalled = torch.zeros(batch, dtype=flag)
+        own_step = self.step_tol > 0 or self.xtol > 0  # else the built-in relative step stands in for it
+        self.built_in = 0.0 if own_step else max(STEP_REL, STEP_ULPS * self.eps)
         self.n_back = torch.zeros(batch, dtype=long)
         self.x_first = x.clone()
         self.f_trial = torch.zeros(batch, dtype=f64)
@@ -1141,6 +1260,7 @@ class QuasiNewtonPhases(CurvatureSearches):
         """The value and gradient at ``x0``: its stops (:meth:`ScalarPhases._first_evaluation`), then the first step."""
         rows, f, _ = self._first_evaluation(rows, reply)
         rows.put(self.f_val, f)
+        rows.put(self.f0, f)  # the loss at the start, for the relative gradient
         rows.put(self.stage, _STEP)
         if self.nonmonotone is not None and len(rows):
             self.nonmonotone.begin(rows, rows.take(self.x), f)
@@ -1185,6 +1305,7 @@ class QuasiNewtonPhases(CurvatureSearches):
         step0_small = t * d_max < self.step_tol
         if self.xtol > 0:
             step0_small |= relative_step_small(self.xtol, x, x_trial, batch=True)
+        step0_stalled = relative_step_small(self.built_in, x, x_trial, batch=True)
         for name, value in (
             ("d", d),
             ("t", t),
@@ -1193,6 +1314,7 @@ class QuasiNewtonPhases(CurvatureSearches):
             ("pred", -t * gtd),
             ("d_max", d_max),
             ("step0_small", step0_small),
+            ("step0_stalled", step0_stalled),
             ("used", used),
         ):
             rows.put(getattr(self, name), value)
@@ -1256,8 +1378,10 @@ class QuasiNewtonPhases(CurvatureSearches):
         self.fails[rows.idx] += 1
         f_val, t, d_max = rows.take(self.f_val), rows.take(self.t), rows.take(self.d_max)
         noise = rounding_noise(f_val, self.loss_dtype)
-        last_small = (t * d_max < self.step_tol) | relative_step_small(
-            self.xtol, x, rows.take(self.x_trial), batch=True
+        last_small = (
+            (t * d_max < self.step_tol)
+            | relative_step_small(self.xtol, x, rows.take(self.x_trial), batch=True)
+            | relative_step_small(self.built_in, x, rows.take(self.x_trial), batch=True)
         )
         verdict = search_verdict(
             first_unmoved,
@@ -1300,11 +1424,14 @@ class QuasiNewtonPhases(CurvatureSearches):
         if bool(same.any()):  # every later iteration would repeat a step that does not change x
             still = rows.where(same)
             at_noise = still.take(self.pred) <= rounding_noise(still.take(self.f_val), self.loss_dtype)
+            own = still.take(self.step0_small) & ~at_noise  # below your criterion, the full step too
             iterations = still.take(self.it) + 1
             self.driver.finish(
                 still.where(at_noise), True, "predicted decrease below rounding noise", iterations[at_noise]
             )
-            self.driver.finish(still.where(~at_noise), False, "step does not change x", iterations[~at_noise])
+            self.driver.finish(still.where(own), True, "step below step_tol", iterations[own])
+            rest = ~at_noise & ~own
+            self.driver.finish(still.where(rest), False, "step does not change x", iterations[rest])
             moved = ~same
             rows, x, x_new, g_new = rows.keep(moved, x, x_new, g_new)
             if not len(rows):
@@ -1346,7 +1473,28 @@ class QuasiNewtonPhases(CurvatureSearches):
         near = has_first & within(self.manifold, x, rows.take(self.x_first), NEAR_ULPS * self.eps, batch=True)
         noise = rounding_noise(f_start, self.loss_dtype)
         decrease = f_start - f if self.nonmonotone is None else (f_start - f).abs()  # a non-monotone search may rise
-        verdict = step_verdict(step_small, rows.take(self.step0_small), near, decrease, noise, self.ftol, f_start, f)
+        stalled_here = relative_step_small(
+            max(STEP_REL, STEP_ULPS * self.eps), x, x_new, batch=True
+        ) & relative_gradient_small(
+            lane(max_norm(own_units(self.manifold, x_new[0], g_new))),
+            lane(max_norm(x_new)),
+            rows.take(self.x0_max),
+            f,
+            rows.take(self.f0),
+            self.eps,
+        )
+        verdict = step_verdict(
+            step_small,
+            rows.take(self.step0_small),
+            near,
+            decrease,
+            noise,
+            self.ftol,
+            f_start,
+            f,
+            stalled_here,
+            rows.take(self.step0_stalled),
+        )
         verdict = torch.where(used, verdict, 0)
         self.driver.finish_by_code(rows, verdict, STEP_VERDICTS, rows.take(self.it) + 1)
         going = rows.where(verdict == 0)

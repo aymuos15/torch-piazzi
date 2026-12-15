@@ -143,13 +143,14 @@ def test_hzcg_cycles_end_at_their_lowest_point():
 @pytest.mark.parametrize("method", ["lbfgs", "bfgs"])
 @pytest.mark.parametrize("options", [{"line_search": "gll"}, {"line_search": "zh_average"}])
 def test_non_monotone_stop_at_a_last_iterate_that_is_not_the_best_point(method, options):
-    """From MGH 27's first start in float32, a non-monotone search stops (on a step below step_tol) at an iterate that
-    is not the best accepted point: the run returns that point, is not converged, and says why, in a batch as alone."""
+    """From MGH 27's first start in float32, a non-monotone search with ``step_tol=1e-5`` stops (on a step below it) at
+    an iterate that is not the best accepted point: the run returns that point, is not converged, and says why, in a
+    batch as alone. (Without ``step_tol`` the same runs reach the zero loss.)"""
     from mgh_benchmark import problem_and_starts
 
     pb, starts = problem_and_starts("mgh.pb27", torch.float32)
     x0 = starts[0][None].repeat(16, 1)
-    res = both(torch.vmap(pb.objective), x0, method, options={"max_iter": 200, **options})
+    res = both(torch.vmap(pb.objective), x0, method, options={"max_iter": 200, "step_tol": 1e-5, **options})
     assert all(m.endswith("at the last iterate, which is not the best accepted point") for m in res.message)
     assert not res.converged.any()
 

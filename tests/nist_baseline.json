@@ -461,7 +461,7 @@
   "lbfgs armijo|Lanczos2|1": {"lre": 0.8, "converged": false, "evals": 612},
   "lbfgs armijo|Lanczos2|2": {"lre": 7.9, "converged": true, "evals": 563},
   "lbfgs armijo|Lanczos3|1": {"lre": 0.7, "converged": false, "evals": 613},
-  "lbfgs armijo|Lanczos3|2": {"lre": 6.4, "converged": false, "evals": 575},
+  "lbfgs armijo|Lanczos3|2": {"lre": 6.4, "converged": true, "evals": 575},
   "lbfgs armijo|MGH09|1": {"lre": 9.5, "converged": true, "evals": 483},
   "lbfgs armijo|MGH09|2": {"lre": 8.7, "converged": true, "evals": 42},
   "lbfgs armijo|MGH10|1": {"lre": -1.9, "converged": true, "evals": 12},
