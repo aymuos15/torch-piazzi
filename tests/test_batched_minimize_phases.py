@@ -16,6 +16,7 @@ from test_batched_minimize import rosenbrock
 import piazzi
 import piazzi._hzcg as hz
 import piazzi._lbfgs as qn
+from piazzi._scalar_phases import PointCache
 from piazzi.benchmark import get_problem
 
 D = torch.float64
@@ -32,6 +33,18 @@ OPTIONS = [
     {"max_step": 0.05},
     {"max_backtracks": 0},
     {"lr": 4.0, "max_step": math.inf},
+    {"line_search": "strong_wolfe"},
+    {"line_search": "strong_wolfe", "max_backtracks": 3, "history_size": 3},
+    {"line_search": "strong_wolfe", "c2": 0.1, "max_step": 0.05},
+    {"line_search": "hager_zhang"},
+    {"line_search": "hager_zhang", "hz_epsilon": 0.0, "max_backtracks": 2},
+    {"line_search": "hager_zhang", "max_step": 0.05, "ftol": 1e-10},
+    {"line_search": "gll"},
+    {"line_search": "gll", "gll_memory": 3, "max_backtracks": 3},
+    {"line_search": "gll", "gll_memory": 1},
+    {"line_search": "zh_average"},
+    {"line_search": "zh_average", "zh_eta": 0.5, "max_step": 0.05},
+    {"line_search": "zh_average", "zh_eta": 0.0},
 ]
 
 
@@ -86,6 +99,9 @@ HZCG_OPTIONS = [
     {"max_backtracks": 1},
     {"lr": 4.0, "max_step": math.inf},
     {"eta": 0.5},
+    {"line_search": "strong_wolfe"},
+    {"line_search": "strong_wolfe", "max_backtracks": 3},
+    {"line_search": "strong_wolfe", "c2": 0.1, "max_step": 0.05},
 ]
 
 
@@ -100,14 +116,14 @@ def test_hzcg_reuses_evaluations_as_a_single_run(monkeypatch):
     """A search that comes back to a point evaluated since the last accepted one (x itself, a trial of the failed search
     it retries) reuses its evaluation: the phases find the same points, with the same counts."""
     reused = []
-    look_up = hz.ConjugateGradientPhases._look_up
+    look_up = PointCache.find
 
     def counted(self, rows, x):
         slot = look_up(self, rows, x)
         reused.append(int((slot >= 0).sum()))
         return slot
 
-    monkeypatch.setattr(hz.ConjugateGradientPhases, "_look_up", counted)
+    monkeypatch.setattr(PointCache, "find", counted)
     x0, args = batch(dtype=torch.float32)
     res = both(rosenbrock, x0, "hzcg", args=args, options={"gtol": 0.0, "max_iter": 3000})
     assert sum(reused) > 0
@@ -122,6 +138,20 @@ def test_hzcg_cycles_end_at_their_lowest_point():
     x0 = pb.x0.to(D) * (1 + 1e-3 * torch.linspace(-1, 1, 32, dtype=D)[:, None])
     res = both(fun, x0, "hzcg", options={"max_iter": 2000})
     assert res.message.count("iterates cycle") > 16
+
+
+@pytest.mark.parametrize("method", ["lbfgs", "bfgs"])
+@pytest.mark.parametrize("options", [{"line_search": "gll"}, {"line_search": "zh_average"}])
+def test_non_monotone_stop_at_a_last_iterate_that_is_not_the_best_point(method, options):
+    """From MGH 27's first start in float32, a non-monotone search stops (on a step below step_tol) at an iterate that
+    is not the best accepted point: the run returns that point, is not converged, and says why, in a batch as alone."""
+    from mgh_benchmark import problem_and_starts
+
+    pb, starts = problem_and_starts("mgh.pb27", torch.float32)
+    x0 = starts[0][None].repeat(16, 1)
+    res = both(torch.vmap(pb.objective), x0, method, options={"max_iter": 200, **options})
+    assert all(m.endswith("at the last iterate, which is not the best accepted point") for m in res.message)
+    assert not res.converged.any()
 
 
 def test_float32_noise_floor_verdicts():
@@ -300,8 +330,6 @@ def test_auto_uses_the_phases_from_16_problems(method, program, monkeypatch):
 @pytest.mark.parametrize(
     ("kwargs", "reason"),
     [
-        ({"options": {"line_search": "strong_wolfe"}}, "line_search='strong_wolfe': they cover 'armijo'"),
-        ({"method": "hzcg", "options": {"line_search": "strong_wolfe"}}, "they cover 'hager_zhang'"),
         ({"bounds": (-1.0, 1.0)}, "bounds"),
         ({"callback": lambda info: False}, "a callback"),
         ({"verbose": True}, "a callback or verbose"),
