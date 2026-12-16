@@ -21,7 +21,7 @@ from ._line_search import (
     curvature_steps,
     quadratic_step,
 )
-from ._manifolds import Manifold, Scaled, XScale, coordinate_scale, rescales_vectors, scaled_manifold
+from ._manifolds import Manifold, XScale, coordinate_scale, rescales_vectors, scaled_manifold, unscaled_gradient
 from ._progress import with_progress
 from ._requests import FUN_GRAD, TRIAL, Requests, relay, solver
 from ._results import Callback, OptimizeResult, RunReport
@@ -37,7 +37,7 @@ from ._stopping import (
     unmoved,
     within,
 )
-from ._tensors import check_x0, dot, flag, lane, matvec, num, per_row, retract, transfer
+from ._tensors import check_x0, dot, flag, lane, matvec, max_lane, num, per_row, retract, transfer
 
 LineSearch = Literal["armijo", "gll", "zh_average", "strong_wolfe", "hager_zhang"]
 
@@ -60,6 +60,21 @@ NOISY_CURVATURE = 0.1
 STEP_REL = 1e-12
 STEP_ULPS = 16  # in float32 the rule is 16 units in the last place of x, which 1e-12 of x is far below
 
+
+def stall_step(eps: float) -> float:
+    """The relative step of the built-in stall rule: ``STEP_REL``, or ``STEP_ULPS`` units in the last place."""
+    return max(STEP_REL, STEP_ULPS * eps)
+
+
+def built_in_step(step_tol: float, xtol: float, eps: float) -> float:
+    """The relative step that stands in for ``step_tol`` (:func:`stall_step`), or 0 when you set ``step_tol``/``xtol``.
+
+    It judges the full step for the stall rule and the last trial of a failed search for the rules of #131 and #198,
+    which would otherwise never fire by default.
+    """
+    return 0.0 if step_tol > 0 or xtol > 0 else stall_step(eps)
+
+
 # The rules of an iteration, written once for a single run and for the vectorised phases of a batched run: float64 and
 # boolean tensors with one entry per problem, on the CPU. A single run passes zero-dimensional ones (``num``, ``flag``).
 
@@ -69,6 +84,10 @@ SEARCH_VERDICTS = {
     2: "step below step_tol",
     3: "predicted decrease below rounding noise",
 }
+# The verdicts of an accepted step that leaves x unchanged and ends the run as converged; otherwise (0) it ends as not
+# converged, with UNMOVED.
+ZERO_STEP_VERDICTS = {1: "predicted decrease below rounding noise", 2: "step below step_tol"}
+UNMOVED = "step does not change x"
 # The verdicts of an accepted step that end the run as converged, or none (0).
 STEP_VERDICTS = {1: "step below step_tol", 2: "function change below ftol", 3: "step and gradient below tolerance"}
 
@@ -143,19 +162,18 @@ def noisy_curvature(t: Any, t0: Any, sy: Any, gtd: Any, c1: float) -> Any:
     return (t < t0) & (sy < bound)
 
 
-def max_norm(t: torch.Tensor) -> torch.Tensor:
-    """The max-norm of each row of ``t``, 0 for rows with no entries."""
-    return t.abs().amax(-1) if t.shape[-1] else torch.zeros(t.shape[:-1], dtype=t.dtype, device=t.device)
+def zero_step_verdict(pred: Any, noise: Any, step0_small: Any) -> Any:
+    """The code (:data:`ZERO_STEP_VERDICTS`) of an accepted step that leaves ``x`` unchanged, or 0 (not converged).
 
-
-def own_units(manifold: Manifold | None, x: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
-    """The gradient ``g`` (``(..., t)``, in the tangent coordinates of ``x_scale``) in the manifold's own units.
-
-    With ``x_scale`` the solver's gradient is ``x_scale`` times the gradient with respect to the manifold's own
-    tangent coordinates; the relative gradient pairs it with ``x`` in its own units, so that ``x_scale`` changes the
-    path of a run and not when it is done.
+    Every later iteration would repeat it. It is a stationary point to working precision when the model predicts no
+    more than the rounding ``noise`` (a gradient of rounding size, not exactly zero, at a minimiser), and below your
+    ``step_tol`` or ``xtol`` when the full step was below it too (``step0_small``), as for a backtracked step: where
+    the loss rounds beyond the bound of the noise, as on SO(3) with a rounded retraction, only your criterion can end
+    the run. Counting every zero step ended NIST's Bennett5 at 0.6 digits (a plateau, #202), where the full step was
+    1.7e-8 against ``step_tol=1e-8``; the built-in rule does not count it: with its gradient check, a zero step also
+    ended Lanczos3 on a plateau.
     """
-    return g if not isinstance(manifold, Scaled) else g / manifold._scale_for(x, g)
+    return torch.where(pred <= noise, 1, torch.where(step0_small, 2, 0))
 
 
 def relative_gradient_small(g_max: Any, x_max: Any, x0_max: Any, f: Any, f0: Any, eps: float) -> Any:
@@ -414,25 +432,25 @@ def quasi_newton(
     fails, stalled, x_stalled = 0, 0, None
     eps = torch.finfo(g.dtype).eps
     x0_max, f0 = x.abs().max().item(), f.item()  # the scales of the start, for the relative gradient
-    # Without your own step criterion, the built-in relative step stands in for it (also in the failed-search rules
-    # of #131 and #198, which would otherwise never fire by default).
-    own_step = step_tol > 0 or xtol > 0
-    built_in = 0.0 if own_step else max(STEP_REL, STEP_ULPS * eps)
+    built_in = built_in_step(step_tol, xtol, eps)
 
-    def stall_gradient(x_: torch.Tensor, g_: torch.Tensor) -> float:
-        """The max-norm of the gradient (projected with bounds) in the units of ``x``, not in those of ``x_scale``."""
-        if bounded:
-            return projected_gradient_norm(x_, g_ if scale is None else g_ / scale, lb, ub)
-        return own_units(manifold, x_, g_.reshape(-1)).abs().max().item()
+    def optimality(x_: torch.Tensor, g_: torch.Tensor, units_of_x: bool = False) -> float:
+        """The max-norm of the gradient, or of the projected gradient with bounds.
+
+        In the coordinates of ``x_scale`` (for ``gtol``), or in the units of ``x`` (``units_of_x``, for the relative
+        gradient of the stall rule, so that ``x_scale`` changes the path of a run and not when it is done).
+        """
+        if not bounded:
+            return (unscaled_gradient(manifold, x_, g_.reshape(-1)) if units_of_x else g_).abs().max().item()
+        if scale is None:
+            return projected_gradient_norm(x_, g_, lb, ub)
+        if units_of_x:
+            return projected_gradient_norm(x_, g_ / scale, lb, ub)
+        return projected_gradient_norm(x_ / scale, g_, lb / scale, ub / scale)
 
     for it in range(max_iter):
         f_val = f.item()
-        if not bounded:
-            g_max = g.abs().max().item()
-        elif scale is None:
-            g_max = projected_gradient_norm(x, g, lb, ub)
-        else:
-            g_max = projected_gradient_norm(x / scale, g, lb / scale, ub / scale)
+        g_max = optimality(x, g)
         if (message := gradient_verdict(g_max, gtol)) is not None:  # stationary: no direction to search
             return mk_result(it, True, message)
         # Two-loop recursion or dense product (L-BFGS-B: the generalised Cauchy point and a subspace minimisation).
@@ -525,21 +543,10 @@ def quasi_newton(
             continue
         fails = 0
         if torch.equal(x_new, x):
-            # An accepted step that does not change x: every further iteration would repeat it. That is a
-            # stationary point to working precision when the model predicts no measurable decrease (a gradient of
-            # rounding size, not exactly zero, at a minimiser).
-            at_noise = pred <= rounding_noise(f_val, f.dtype)
+            # An accepted step that does not change x: every further iteration would repeat it.
+            code = int(zero_step_verdict(num(pred), num(rounding_noise(f_val, f.dtype)), flag(step0_small)))
             notify(it, f, False)
-            if at_noise:
-                return mk_result(it + 1, True, "predicted decrease below rounding noise")
-            # A zero step is below your ``step_tol`` or ``xtol``, and counts as for a backtracked step: if the full step
-            # was below it too (where the loss rounds beyond the bound of the noise, as on SO(3) with a rounded
-            # retraction, only your criterion can end the run). Unconditionally, it ended NIST's Bennett5 at 0.6 digits
-            # (a plateau, #202), where the full step was 1.7e-8 against step_tol=1e-8. Not the built-in rule's: with its
-            # gradient check, a zero step also ended Lanczos3 on a plateau.
-            if step0_small:
-                return mk_result(it + 1, True, "step below step_tol")
-            return mk_result(it + 1, False, "step does not change x")
+            return mk_result(it + 1, code != 0, ZERO_STEP_VERDICTS.get(code, UNMOVED))
         # An earlier verdict holds across steepest-descent steps that succeed on noise at a noise
         # floor, not across real progress: an accepted step from memory clears it, and so does
         # leaving the neighbourhood where it was given. A minimiser is only determined to about
@@ -598,9 +605,14 @@ def quasi_newton(
             # Your own criteria (``step_tol``, ``xtol``) are enough; the built-in stall rule needs a small gradient too.
             # Not ``stalled``, the verdict of a failed search carried across iterations (a ``True`` left there would
             # end a later failed steepest-descent search as "step below the resolution of x").
-            stall = relative_step_small(max(STEP_REL, STEP_ULPS * eps), x_prev, x) and bool(
+            stall = relative_step_small(stall_step(eps), x_prev, x) and bool(
                 relative_gradient_small(
-                    num(stall_gradient(x, g)), num(x.abs().max().item()), num(x0_max), num(f.item()), num(f0), eps
+                    num(optimality(x, g, units_of_x=True)),
+                    num(x.abs().max().item()),
+                    num(x0_max),
+                    num(f.item()),
+                    num(f0),
+                    eps,
                 )
             )
             # The full step as evidence, judged by the built-in bound only where the rule could end the run (a
@@ -1209,14 +1221,13 @@ class QuasiNewtonPhases(CurvatureSearches):
         self.f0 = torch.zeros(batch, dtype=f64)
         self.it, self.fails, self.stalled = (torch.zeros(batch, dtype=long) for _ in range(3))
         self.x_stalled = x.clone()
-        self.x0_max = lane(max_norm(x)).clone()  # the scale of the start, for the relative gradient
+        self.x0_max = max_lane(x)  # the scale of the start, for the relative gradient
         # The current line search: its direction and first step, the slope and the decrease it predicts, the max-norm
         # of the direction, the current trial (step, point, loss and backtracks so far), and its first trial point.
         self.t, self.t0, self.gtd, self.pred, self.d_max = (torch.zeros(batch, dtype=f64) for _ in range(5))
         self.step0_small, self.used, self.has_first = (torch.zeros(batch, dtype=flag) for _ in range(3))
         self.step0_stalled = torch.zeros(batch, dtype=flag)
-        own_step = self.step_tol > 0 or self.xtol > 0  # else the built-in relative step stands in for it
-        self.built_in = 0.0 if own_step else max(STEP_REL, STEP_ULPS * self.eps)
+        self.built_in = built_in_step(self.step_tol, self.xtol, self.eps)
         self.n_back = torch.zeros(batch, dtype=long)
         self.x_first = x.clone()
         self.f_trial = torch.zeros(batch, dtype=f64)
@@ -1423,15 +1434,11 @@ class QuasiNewtonPhases(CurvatureSearches):
         same = (x_new == x).all(-1)
         if bool(same.any()):  # every later iteration would repeat a step that does not change x
             still = rows.where(same)
-            at_noise = still.take(self.pred) <= rounding_noise(still.take(self.f_val), self.loss_dtype)
-            own = still.take(self.step0_small) & ~at_noise  # below your criterion, the full step too
+            noise = rounding_noise(still.take(self.f_val), self.loss_dtype)
+            codes = zero_step_verdict(still.take(self.pred), noise, still.take(self.step0_small))
             iterations = still.take(self.it) + 1
-            self.driver.finish(
-                still.where(at_noise), True, "predicted decrease below rounding noise", iterations[at_noise]
-            )
-            self.driver.finish(still.where(own), True, "step below step_tol", iterations[own])
-            rest = ~at_noise & ~own
-            self.driver.finish(still.where(rest), False, "step does not change x", iterations[rest])
+            self.driver.finish_by_code(still, codes, ZERO_STEP_VERDICTS, iterations)
+            self.driver.finish(still.where(codes == 0), False, UNMOVED, iterations[codes == 0])
             moved = ~same
             rows, x, x_new, g_new = rows.keep(moved, x, x_new, g_new)
             if not len(rows):
@@ -1473,11 +1480,9 @@ class QuasiNewtonPhases(CurvatureSearches):
         near = has_first & within(self.manifold, x, rows.take(self.x_first), NEAR_ULPS * self.eps, batch=True)
         noise = rounding_noise(f_start, self.loss_dtype)
         decrease = f_start - f if self.nonmonotone is None else (f_start - f).abs()  # a non-monotone search may rise
-        stalled_here = relative_step_small(
-            max(STEP_REL, STEP_ULPS * self.eps), x, x_new, batch=True
-        ) & relative_gradient_small(
-            lane(max_norm(own_units(self.manifold, x_new[0], g_new))),
-            lane(max_norm(x_new)),
+        stalled_here = relative_step_small(stall_step(self.eps), x, x_new, batch=True) & relative_gradient_small(
+            max_lane(unscaled_gradient(self.manifold, x_new[0], g_new)),
+            max_lane(x_new),
             rows.take(self.x0_max),
             f,
             rows.take(self.f0),

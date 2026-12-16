@@ -841,6 +841,15 @@ def coordinate_scale(manifold: Manifold, x: torch.Tensor, like: torch.Tensor) ->
     return transfer(scale, like.device, like.dtype).clone()
 
 
+def unscaled_gradient(manifold: Manifold | None, x: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+    """A gradient ``g`` in the tangent coordinates of ``x_scale``, shaped ``(..., t)``, in the manifold's own units.
+
+    With ``x_scale`` the solver's gradient is ``x_scale`` times the gradient with respect to the manifold's own tangent
+    coordinates; without it, ``g`` is returned as it is.
+    """
+    return g if not isinstance(manifold, Scaled) else g / manifold._scale_for(x, g)
+
+
 def scaled_manifold(manifold: Manifold | None, x_scale: XScale | None) -> Manifold | None:
     """The manifold for ``x_scale=``: ``manifold`` (or plain vectors) with scaled tangent coordinates."""
     return manifold if x_scale is None else Scaled(Euclidean() if manifold is None else manifold, x_scale)

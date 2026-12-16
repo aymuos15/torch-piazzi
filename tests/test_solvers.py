@@ -332,13 +332,16 @@ BATCHED_TRANSFORMS = {
 }
 
 
-def sweep_failures(transform, seeds=range(1000)):
+SWEEP_OPTIONS = {"max_iter": 2000, "step_tol": 1e-6}
+
+
+def sweep_failures(transform, seeds=range(1000), options=None):
     """The runs of one order, as one batched minimisation: what went wrong in those not at the minimiser.
 
     Each problem is ``registration(seed)``'s, but all share one pivot (``SE3`` takes one), the mean of the points
     before the perturbation: the problems are those of the single runs up to that ulp-sized change of the pivot.
+    ``options`` are those of :func:`piazzi.minimize_batched` (default :data:`SWEEP_OPTIONS`).
     """
-    torch.set_num_threads(1)  # one order per process: the pool is the parallelism
     seeds = list(seeds)
     g = torch.Generator().manual_seed(0)
     P0 = 5 * torch.randn(30, 3, generator=g, dtype=torch.float64) + torch.tensor([100.0, 80.0, -60.0])
@@ -362,11 +365,17 @@ def sweep_failures(transform, seeds=range(1000)):
             args=(P, Q),
             manifold=piazzi.SE3(pivot=P0.float().mean(0)),
             vectorised=True,
-            options={"max_iter": 2000, "step_tol": 1e-6},
+            options=SWEEP_OPTIONS if options is None else options,
         )
     error = (res.x.double() - T_true).abs().amax((-2, -1))
     bad = torch.nonzero(~(res.converged & (error <= 1e-3))).flatten().tolist()
     return [(transform, seeds[i], res.message[i], f"{error[i]:.1e}") for i in bad]
+
+
+def sweep_failures_in_one_thread(transform):
+    """:func:`sweep_failures` in a worker of the slow sweep: one order per process, the pool is the parallelism."""
+    torch.set_num_threads(1)
+    return sweep_failures(transform)
 
 
 @pytest.mark.slow
@@ -387,7 +396,7 @@ def test_float32_registration_sweep_converges():
     more than the noise where the loss did not move, counted as convergence (#198)."""
     context = multiprocessing.get_context("spawn")  # fork is unsafe once torch has started its threads
     with concurrent.futures.ProcessPoolExecutor(len(TRANSFORMS), mp_context=context) as pool:
-        failures = [f for found in pool.map(sweep_failures, TRANSFORMS) for f in found]
+        failures = [f for found in pool.map(sweep_failures_in_one_thread, TRANSFORMS) for f in found]
     assert not failures, failures
 
 

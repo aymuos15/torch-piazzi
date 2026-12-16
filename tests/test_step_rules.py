@@ -14,6 +14,11 @@ D = torch.float64
 METHODS = [piazzi.lbfgs, piazzi.bfgs]
 
 
+def half_squares(p):
+    """``0.5 * ||r||^2`` of a benchmark problem's residuals (its ``objective`` has no 0.5)."""
+    return lambda x: 0.5 * p.fun(x).square().sum()
+
+
 def linear_fit(scale: float):
     """The same 30 x 9 least-squares problem with ``x`` in other units: the loss is rescaled so that every step is the
     same, apart from the units of ``x``. Returns the loss, the start and the minimiser."""
@@ -42,7 +47,7 @@ def test_converged_means_a_minimiser_whatever_the_units_of_x(method, scale):
 def test_a_short_step_along_a_curved_valley_is_not_convergence(method):
     # #151: from (-120, 100) BFGS took steps below 1e-5 (relative 1e-8) at a loss of 64, with a gradient of 0.55.
     p = get_problem("scipy.rosen", n=2)
-    res = method(lambda x: 0.5 * p.fun(x).square().sum(), p.starts[2].clone(), max_iter=5000)
+    res = method(half_squares(p), p.starts[2].clone(), max_iter=5000)
     assert res.fun.item() < 1e-12, (res.message, res.fun.item())
     assert res.converged, res.message
 
@@ -52,17 +57,14 @@ def test_a_short_step_along_a_curved_valley_is_not_convergence(method):
 def test_the_stall_rule_does_not_depend_on_the_units_of_the_loss(method, c):
     # The relative gradient divides by the loss: multiplying the loss by a constant leaves the verdict unchanged.
     p = get_problem("scipy.rosen", n=2)
-    res = method(lambda x: c * 0.5 * p.fun(x).square().sum(), p.starts[2].clone(), max_iter=5000)
+    res = method(lambda x: c * half_squares(p)(x), p.starts[2].clone(), max_iter=5000)
     assert res.converged and res.fun.item() / c < 1e-12, (res.message, res.fun.item() / c)
 
 
 def test_step_tol_and_xtol_are_off_by_default_and_stay_unconditional():
     # Your own criteria are enough: they end the run at a point with a large gradient, as they say.
     p = get_problem("scipy.rosen", n=2)
-
-    def loss(x):
-        return 0.5 * p.fun(x).square().sum()
-
+    loss = half_squares(p)
     res = piazzi.lbfgs(loss, p.starts[1].clone(), step_tol=1.0)
     assert res.converged and res.message == "step below step_tol" and res.fun.item() > 1.0
     assert piazzi.lbfgs(loss, p.starts[1].clone(), max_iter=5000).fun.item() < 1e-12
@@ -72,9 +74,7 @@ def test_a_batch_takes_the_same_rule():
     # The vectorised phases apply the same stall rule as a single run: every start of Rosenbrock reaches the minimiser.
     p = get_problem("scipy.rosen", n=2)
     x0 = torch.stack([s.clone() for s in p.starts])
-    res = piazzi.minimize_batched(
-        torch.vmap(lambda x: 0.5 * p.fun(x).square().sum()), x0, method="bfgs", options={"max_iter": 5000}
-    )
+    res = piazzi.minimize_batched(torch.vmap(half_squares(p)), x0, method="bfgs", options={"max_iter": 5000})
     assert res.converged.all(), res.message
     assert (res.fun < 1e-12).all(), res.fun
 
@@ -86,7 +86,7 @@ def test_far_starts_in_float32_reach_the_minimiser():
     p = get_problem("scipy.rosen", n=2, dtype=torch.float32)
     for method in METHODS:
         for x0 in ([-12.0, 10.0], [-120.0, 100.0]):
-            res = method(lambda x: 0.5 * p.fun(x).square().sum(), torch.tensor(x0), max_iter=5000)
+            res = method(half_squares(p), torch.tensor(x0), max_iter=5000)
             assert res.converged and res.fun.item() < 1e-6, (method.__name__, x0, res.message, res.fun.item())
 
 
@@ -131,7 +131,7 @@ def test_x_scale_does_not_change_when_a_run_is_done(method, dtype):
     # The relative gradient pairs the gradient with x in its own units: with x_scale the solver's gradient is x_scale
     # times larger, and x_scale=1e-4 let the stall rule end float32 runs from (-120, 100) at a loss of 2e10.
     p = get_problem("scipy.rosen", n=2, dtype=dtype)
-    res = method(lambda x: 0.5 * p.fun(x).square().sum(), torch.tensor([-120.0, 100.0], dtype=dtype), x_scale=1e-4)
+    res = method(half_squares(p), torch.tensor([-120.0, 100.0], dtype=dtype), x_scale=1e-4)
     assert not res.converged or (res.x - 1).abs().max().item() < 1e-2, (res.message, res.fun.item())
 
 
@@ -139,29 +139,8 @@ def test_the_failed_search_rules_take_the_built_in_step_by_default():
     # With step_tol off, the rules of #131 and #198 (a failed search from the memory with a short last trial at a
     # flat loss is a minimiser) never fired: these float32 registrations near a zero residual, run as one batch with the
     # default options, ended "line search failed twice in a row" at the minimiser. They take the built-in step now.
-    from test_solvers import BATCHED_TRANSFORMS
+    from test_solvers import sweep_failures
 
     seeds = {"matmul": [115, 225, 557, 636, 815], "elementwise": [198, 795]}
-    g = torch.Generator().manual_seed(0)
-    P0 = 5 * torch.randn(30, 3, generator=g, dtype=D) + torch.tensor([100.0, 80.0, -60.0], dtype=D)
-    T_true = piazzi.se3_exp(torch.tensor([3.0, -2.0, 5.0, 0.9, -1.2, 0.6], dtype=D))
-    for transform, chosen in seeds.items():
-        P = torch.stack(
-            [
-                P0.float() + 1e-5 * torch.randint(-1, 2, P0.shape, generator=torch.Generator().manual_seed(s))
-                for s in chosen
-            ]
-        )
-        Q = (P.double() @ T_true[:3, :3].T + T_true[:3, 3]).float()
-        apply = BATCHED_TRANSFORMS[transform]
-
-        def loss(T, P, Q, apply=apply):
-            return 0.5 * (apply(P, T[:, :3, :3], T[:, :3, 3]) - Q).reshape(len(T), -1).square().sum(-1)
-
-        x0 = torch.eye(4).expand(len(P), 4, 4).clone()
-        manifold = piazzi.SE3(pivot=P0.float().mean(0))
-        res = piazzi.minimize_batched(
-            loss, x0, args=(P, Q), manifold=manifold, vectorised=True, options={"max_iter": 2000}
-        )
-        error = (res.x.double() - T_true).abs().amax((-2, -1))
-        assert (res.converged & (error <= 1e-3)).all(), (transform, res.message)
+    failures = [f for order, chosen in seeds.items() for f in sweep_failures(order, chosen, {"max_iter": 2000})]
+    assert not failures, failures
