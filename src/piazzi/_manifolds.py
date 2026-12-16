@@ -836,9 +836,17 @@ def coordinate_scale(manifold: Manifold, x: torch.Tensor, like: torch.Tensor) ->
         scale = manifold._scale_at(x, probe)
     else:
         assert isinstance(manifold, Scaled)  # rescales_vectors holds
-        scale = manifold._scale_for(x, probe)
+        scale = manifold.scale_for(x, probe)
     scale = scale.expand(n) if scale.ndim == 0 else scale.reshape(n)
     return transfer(scale, like.device, like.dtype).clone()
+
+
+def vector_scale(x_scale: XScale, like: torch.Tensor) -> torch.Tensor:
+    """``x_scale`` for the plain vector ``like`` (``(n,)``), validated (positive and finite) and sized.
+
+    In the dtype and on the device of ``like``: a float, or a tensor of ``n`` entries.
+    """
+    return Scaled(Euclidean(), x_scale).scale_for(like, like)
 
 
 def unscaled_gradient(manifold: Manifold | None, x: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
@@ -847,7 +855,7 @@ def unscaled_gradient(manifold: Manifold | None, x: torch.Tensor, g: torch.Tenso
     With ``x_scale`` the solver's gradient is ``x_scale`` times the gradient with respect to the manifold's own tangent
     coordinates; without it, ``g`` is returned as it is.
     """
-    return g if not isinstance(manifold, Scaled) else g / manifold._scale_for(x, g)
+    return g if not isinstance(manifold, Scaled) else g / manifold.scale_for(x, g)
 
 
 def scaled_manifold(manifold: Manifold | None, x_scale: XScale | None) -> Manifold | None:
@@ -896,8 +904,12 @@ class Scaled(Manifold):
         self.scale = scale
         self.ambient_shape = manifold.ambient_shape
 
-    def _scale_for(self, x: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
-        """The scale in the dtype and on the device of ``like``, a tangent vector (or a batch of them, ``(..., t)``)."""
+    def scale_for(self, x: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
+        """The scale in the dtype and on the device of ``like``, a tangent vector (or a batch of them, ``(..., t)``).
+
+        For the solvers that work in the scaled coordinates (``x_scale``); :func:`vector_scale` validates and sizes an
+        ``x_scale`` for plain vectors.
+        """
         scale = self.scale.to(dtype=like.dtype, device=like.device)
         if scale.ndim == 1 and scale.numel() != like.shape[-1]:
             raise ValueError(f"scale has {scale.numel()} entries, the tangent space has {like.shape[-1]}")
@@ -907,11 +919,11 @@ class Scaled(Manifold):
         return self.manifold.tangent_size(x)
 
     def plus(self, x, delta):
-        return self.manifold.plus(x, self._scale_for(x, delta) * delta)
+        return self.manifold.plus(x, self.scale_for(x, delta) * delta)
 
     def minus(self, y, x):
         delta = self.manifold.minus(y, x)
-        return delta / self._scale_for(x, delta)
+        return delta / self.scale_for(x, delta)
 
     def project(self, x):
         return self.manifold.project(x)

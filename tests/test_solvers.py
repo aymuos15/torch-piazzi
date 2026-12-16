@@ -1,4 +1,5 @@
 import concurrent.futures
+import functools
 import multiprocessing
 import warnings
 
@@ -372,14 +373,15 @@ def sweep_failures(transform, seeds=range(1000), options=None):
     return [(transform, seeds[i], res.message[i], f"{error[i]:.1e}") for i in bad]
 
 
-def sweep_failures_in_one_thread(transform):
+def sweep_failures_in_one_thread(transform, options=None):
     """:func:`sweep_failures` in a worker of the slow sweep: one order per process, the pool is the parallelism."""
     torch.set_num_threads(1)
-    return sweep_failures(transform)
+    return sweep_failures(transform, options=options)
 
 
 @pytest.mark.slow
-def test_float32_registration_sweep_converges():
+@pytest.mark.parametrize("options", [SWEEP_OPTIONS, {"max_iter": 2000}], ids=["step_tol", "default"])
+def test_float32_registration_sweep_converges(options):
     """The rate behind #131, on any platform: 1,000 seeds for each order of computing the residual, each order one
     batched run of 1,000 problems (``minimize_batched``, about 4 minutes of CPU, one process per order, against 9 for
     the runs one at a time). Before the fix, 12 of these 4,000 runs ended "line search failed" at the minimiser on
@@ -393,10 +395,14 @@ def test_float32_registration_sweep_converges():
     with one batched ``plus`` and round in their own way: in that rounding seed 397 (three orders) and 795
     ("elementwise") ended "line search failed twice in a row" at the minimiser, after a step from a curvature history
     inflated by rounding noise, until a failed search with a last trial below ``step_tol``, whose slope predicted
-    more than the noise where the loss did not move, counted as convergence (#198)."""
+    more than the noise where the loss did not move, counted as convergence (#198). The sweep runs both with
+    ``step_tol=1e-6`` and with the default options, where ``step_tol`` is off (#130): there those rules take the
+    built-in relative step instead, without which 17 of these 4,000 runs ended "line search failed twice in a row" at
+    the minimiser on macOS arm64 (#209)."""
     context = multiprocessing.get_context("spawn")  # fork is unsafe once torch has started its threads
     with concurrent.futures.ProcessPoolExecutor(len(TRANSFORMS), mp_context=context) as pool:
-        failures = [f for found in pool.map(sweep_failures_in_one_thread, TRANSFORMS) for f in found]
+        sweep = functools.partial(sweep_failures_in_one_thread, options=options)
+        failures = [f for found in pool.map(sweep, TRANSFORMS) for f in found]
     assert not failures, failures
 
 

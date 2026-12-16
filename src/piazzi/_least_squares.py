@@ -253,7 +253,7 @@ def _scale_system(system: Callable, manifold: Scaled, has_aux: bool) -> Callable
 
     def scaled(x):
         model = LocalQuadraticModel._from_system_output(system(x), has_aux, copy=False)
-        return model._scaled(manifold._scale_for(x, model.g))
+        return model._scaled(manifold.scale_for(x, model.g))
 
     return scaled
 
