@@ -57,6 +57,13 @@ def lane(t: torch.Tensor) -> torch.Tensor:
     return transfer(t, "cpu", torch.float64)
 
 
+def max_lane(t: torch.Tensor) -> torch.Tensor:
+    """The max-norm of each row of ``t``, as :func:`lane` gives it: 0 for an empty row, where ``amax`` raises."""
+    if not t.shape[-1]:
+        return torch.zeros(t.shape[:-1], dtype=torch.float64, device="cpu")
+    return lane(t.abs().amax(-1))
+
+
 def num(x: float | int) -> torch.Tensor:
     """A Python number as a zero-dimensional float64 tensor on the CPU: what a single run passes to a shared rule."""
     return torch.tensor(x, dtype=torch.float64, device="cpu")

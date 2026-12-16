@@ -363,6 +363,16 @@ def test_lbfgs(device, dtype, line_search):
     assert all(info.x.device.type == device and info.fun.device.type == device for info in seen)
 
 
+@pytest.mark.parametrize(("solver", "x0"), [("lbfgs", [-120.0, 100.0]), ("bfgs", [-12.0, 10.0])])
+@device_dtype
+def test_the_stall_rule_on_every_device(device, dtype, solver, x0):
+    # From these starts the runs end on the built-in stall rule (a tiny step where the relative gradient is small),
+    # whose check once compared a loss on MPS with float64 numbers from the start, which raised there.
+    res = getattr(piazzi, solver)(rosen, tensor(x0, device, dtype), max_iter=3000)
+    assert res.converged, res.message
+    assert_result(res, device, dtype, torch.ones(2, dtype=torch.float64))
+
+
 @pytest.mark.parametrize("solver", ["lbfgs", "hzcg"])
 @pytest.mark.parametrize("line_search", ["strong_wolfe", "hager_zhang"])
 @device_dtype
