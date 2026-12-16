@@ -23,7 +23,7 @@ import torch
 from ._local_quadratic_model import LocalQuadraticModel
 from ._requests import SYSTEM, VALUE
 from ._stopping import accept_trial, function_change_small, gain_ratio, relative_step_small, rounding_noise, trial_small
-from ._tensors import lane, transfer
+from ._tensors import lane, max_lane, transfer
 from ._trust_region import Resume
 
 __all__ = ["TrustRegionPhases"]
@@ -334,7 +334,7 @@ class TrustRegionPhases:
             return
         rows.put(self.trial.d, d)
         rows.put(self.trial.pred, self._predicted_decrease(rows.take(self.point.g), rows.take(self.point.H), d))
-        rows.put(self.trial.step_max, lane(d.abs().amax(-1)))
+        rows.put(self.trial.step_max, max_lane(d))
         x, x_new = rows.take(self.point.x), self._retract(rows.take(self.point.x), d.to("cpu"))
         rows.put(self.trial.x, x_new)
         moved = (x_new != x).any(-1)
@@ -357,7 +357,7 @@ class TrustRegionPhases:
             finite = (torch.isfinite(g).all(-1) & torch.isfinite(H).flatten(1).all(-1)).cpu()
             it = fresh.take(self.point.it)
             self.driver.finish(fresh.where(~finite), False, "gradient or curvature is not finite", it[~finite])
-            g_max = lane(g.abs().amax(-1))
+            g_max = max_lane(g)
             zero = finite & (g_max == 0)
             self.driver.finish(fresh.where(zero), True, "gradient is zero", it[zero])
             if self.gtol > 0:

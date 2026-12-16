@@ -15,7 +15,7 @@ import torch
 from .._batch import evaluate_population
 from .._bounds import parse_bounds
 from .._charts import FixedAnchor, chart_for
-from .._manifolds import Euclidean, Manifold, Scaled, XScale
+from .._manifolds import Manifold, XScale, vector_scale
 from .._numpy import n2t, t2n
 from .._poll import noise, poll_points, poll_step
 from .._results import Callback, IterationInfo, OptimizeResult
@@ -247,7 +247,7 @@ def minimize(
     variable_scale = torch.ones_like(y0)  # the size of each of cma's variables, for the convergence test
     if x_scale is not None:
         n_scale = x if free is not None else y0  # x_scale has one entry per variable, fixed ones included
-        scale = Scaled(Euclidean(), x_scale)._scale_for(n_scale, n_scale)  # validated: positive, finite, sized
+        scale = vector_scale(x_scale, n_scale)
         variable_scale = scale.expand(n_scale.shape) if free is None else scale.expand(x.shape)[free]
         settings["CMA_stds"] = t2n(variable_scale)
     if box is not None:

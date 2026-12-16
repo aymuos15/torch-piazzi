@@ -19,7 +19,7 @@ from dataclasses import replace
 
 import torch
 
-from ._manifolds import Euclidean, Manifold, Scaled, XScale, scaled_manifold
+from ._manifolds import Euclidean, Manifold, XScale, scaled_manifold, vector_scale
 from ._results import Callback, IterationInfo, OptimizeResult
 from ._tensors import check_x0
 
@@ -74,7 +74,7 @@ class ScaledVariables(_Chart):
     def __init__(self, x0: torch.Tensor, x_scale: XScale):
         flat, self.shape = check_x0(x0)
         self.anchor = flat
-        self.scale = Scaled(Euclidean(), x_scale)._scale_for(flat, flat)  # validated: positive, finite, sized
+        self.scale = vector_scale(x_scale, flat)
         self.x0 = flat / self.scale
         self._box: tuple[torch.Tensor, torch.Tensor] | None = None
 

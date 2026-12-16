@@ -422,3 +422,13 @@ def test_a_problem_handed_off_carries_what_its_rejected_trials_measured(monkeypa
     same_runs(a, b)
     assert carried and all(noise[1] > 0 for noise in carried)
     assert MEASURED_MESSAGE in b.message
+
+
+@pytest.mark.parametrize("method", ["lm", "dogleg"])
+def test_no_free_parameters_ends_at_the_first_evaluation(method):
+    """A problem with no free parameters ends before any phase computes a max-norm of its rows, where ``max_lane``
+    returns 0 for an empty row (``amax`` raised): the zero is never read as a zero gradient."""
+    res = piazzi.least_squares_batched(
+        lambda x: x, torch.zeros(3, 0, dtype=torch.float64), method=method, vectorised=True
+    )
+    assert res.message == ["no free parameters"] * 3 and res.converged.all()
