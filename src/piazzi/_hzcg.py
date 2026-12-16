@@ -25,7 +25,7 @@ from ._stopping import (
     start_verdict,
     within,
 )
-from ._tensors import check_x0, dot, flag, host_scalars, lane, num, per_row, retract
+from ._tensors import check_x0, dot, flag, host_scalars, lane, max_lane, num, per_row, retract
 
 __all__ = ["ConjugateGradientPhases", "hzcg"]
 
@@ -452,7 +452,7 @@ class ConjugateGradientPhases(CurvatureSearches):
         bad = ~torch.isfinite(g).all(-1)
         self.driver.finish(rows.where(bad), False, "gradient is not finite at x0", 0)
         rows, g = rows.keep(~bad, g)
-        g_max = lane(g.abs().amax(-1))
+        g_max = max_lane(g)
         roundoff = self.eps * g_max
         tolerance = GRADIENT_PROGRESS_EPS * roundoff if self.gtol is None else torch.full_like(g_max, self.gtol)
         rows.put(self.g_max, g_max)
@@ -473,7 +473,7 @@ class ConjugateGradientPhases(CurvatureSearches):
         if not len(rows):
             return
         g, d = rows.take(self.g), rows.take(self.d)
-        slope, d_max = lane(dot(g, d)), lane(d.abs().amax(-1))
+        slope, d_max = lane(dot(g, d)), max_lane(d)
         bad = ~torch.isfinite(slope) | (slope >= 0)
         self.driver.finish(rows.where(bad), False, "no finite descent direction", rows.where(bad).take(self.it) + 1)
         rows, slope, d_max = rows.keep(~bad, slope, d_max)
@@ -492,7 +492,7 @@ class ConjugateGradientPhases(CurvatureSearches):
 
     def _searched(self, rows, index, t, ok, x_new, f_new, g_new) -> None:
         """Searches that have ended: their accepted points, or the iteration's failure."""
-        g_new_max = lane(g_new.abs().amax(-1))
+        g_new_max = max_lane(g_new)
         moved = ~(x_new == rows.take(self.x)).all(-1)
         good = ok & (index > 0) & moved & torch.isfinite(f_new) & torch.isfinite(g_new_max)
         self._no_point(rows.where(~good))

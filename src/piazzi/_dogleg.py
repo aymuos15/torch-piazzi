@@ -31,7 +31,7 @@ from ._requests import Requests, solver
 from ._results import Callback, OptimizeResult, RunReport
 from ._sparse import all_finite, matvec
 from ._stopping import NO_MEASURE, below_noise, noise_after_rejection, rounding_noise, step_small, unmoved
-from ._tensors import check_x0, flag, lane, num, per_row, retract, transfer
+from ._tensors import check_x0, flag, lane, max_lane, num, per_row, retract, transfer
 from ._trust_region import Resume, Step, Subspace, Trial, trust_region
 from ._trust_region_phases import TrustRegionPhases
 
@@ -1132,4 +1132,4 @@ class DoglegPhases(TrustRegionPhases):
         distance = rows.take(st.has_gn) & (rows.take(st.mu_used) <= MAX_DISTANCE_MU)
         x, gn = rows.take(self.point.x), rows.take(st.gn)
         gn_x = self._retract(x, gn.to("cpu"))
-        return distance, self._step_small(x, lane(gn.abs().amax(-1)), gn_x), gn_x
+        return distance, self._step_small(x, max_lane(gn), gn_x), gn_x

@@ -1291,7 +1291,7 @@ class QuasiNewtonPhases(CurvatureSearches):
         self.driver.finish(rows.where(exhausted), False, "max_iter reached", self.max_iter)
         rows = rows.where(~exhausted)
         g = rows.take(self.g)
-        g_max = lane(g.abs().amax(-1))
+        g_max = max_lane(g)
         zero = g_max == 0
         small = ~zero & (g_max <= self.gtol) if self.gtol > 0 else torch.zeros_like(zero)
         self.driver.finish(rows.where(zero), True, "gradient is zero", rows.where(zero).take(self.it))
@@ -1309,7 +1309,7 @@ class QuasiNewtonPhases(CurvatureSearches):
             d = torch.where(bad[:, None], -g, d)
             gtd = torch.where(bad, lane(dot(g, d)), gtd)
         used = self.memory.used(rows)
-        d_max = lane(d.abs().amax(-1))
+        d_max = max_lane(d)
         t = first_step(self.lr, used, lane(g.abs().sum(-1)), d_max, self.max_step)
         x = rows.take(self.x)
         x_trial = self._retract(x, t, d)
@@ -1476,7 +1476,7 @@ class QuasiNewtonPhases(CurvatureSearches):
             self.memory.update(rows.where(keep), s[keep], y[keep])
         rows.put(self.g, g_new)
         # A step from the memory may end the run (an unscaled steepest-descent step says nothing about convergence).
-        step_small = (lane(s.abs().amax(-1)) < self.step_tol) | relative_step_small(self.xtol, x, x_new, batch=True)
+        step_small = (max_lane(s) < self.step_tol) | relative_step_small(self.xtol, x, x_new, batch=True)
         near = has_first & within(self.manifold, x, rows.take(self.x_first), NEAR_ULPS * self.eps, batch=True)
         noise = rounding_noise(f_start, self.loss_dtype)
         decrease = f_start - f if self.nonmonotone is None else (f_start - f).abs()  # a non-monotone search may rise
