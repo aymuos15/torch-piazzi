@@ -844,7 +844,8 @@ def coordinate_scale(manifold: Manifold, x: torch.Tensor, like: torch.Tensor) ->
 def vector_scale(x_scale: XScale, like: torch.Tensor) -> torch.Tensor:
     """``x_scale`` for the plain vector ``like`` (``(n,)``), validated (positive and finite) and sized.
 
-    In the dtype and on the device of ``like``: a float, or a tensor of ``n`` entries.
+    A tensor in the dtype and on the device of ``like``: zero-dimensional for a scalar ``x_scale``, else of ``n``
+    entries.
     """
     return Scaled(Euclidean(), x_scale).scale_for(like, like)
 

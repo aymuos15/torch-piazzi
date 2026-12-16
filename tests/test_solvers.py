@@ -398,7 +398,7 @@ def test_float32_registration_sweep_converges(options):
     more than the noise where the loss did not move, counted as convergence (#198). The sweep runs both with
     ``step_tol=1e-6`` and with the default options, where ``step_tol`` is off (#130): there those rules take the
     built-in relative step instead, without which 17 of these 4,000 runs ended "line search failed twice in a row" at
-    the minimiser on macOS arm64 (#209)."""
+    the minimiser on macOS arm64 (#209), and 8 on Linux x86-64 (2 per order, with PyTorch 2.15's CPU wheel)."""
     context = multiprocessing.get_context("spawn")  # fork is unsafe once torch has started its threads
     with concurrent.futures.ProcessPoolExecutor(len(TRANSFORMS), mp_context=context) as pool:
         sweep = functools.partial(sweep_failures_in_one_thread, options=options)

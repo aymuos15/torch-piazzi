@@ -222,8 +222,11 @@ def test_a_step_that_does_not_move_x():
     assert set(res.message[1::2]) == {"step does not change x"} and not res.converged[1::2].any()
 
 
-@pytest.mark.parametrize("method", ["lbfgs", "hzcg"])
+@pytest.mark.parametrize("method", ["lbfgs", "bfgs", "hzcg"])
 def test_no_free_parameters(method):
+    """A problem with no free parameters ends at its first evaluation, before any phase computes a max-norm of its rows:
+    ``max_lane`` returns 0 for an empty row (where ``amax`` raises), which must never be read as a zero gradient."""
+
     def fun(x, a):
         return a + x.sum(-1)
 
