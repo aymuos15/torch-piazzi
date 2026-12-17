@@ -47,6 +47,11 @@ PLATFORM_SENSITIVE = {
     "lbfgs|mgh.pb12|2",  # Box three-dimensional from 10 x0: 12 digits on macOS, 1.8 on Linux
     "gn|mgh.pb35|3",  # Chebyquad from 100 x0: 12 digits on both, but 136 evaluations on macOS and 286 on Linux
     "lm|mgh.pb2|1",  # Freudenstein and Roth stops at its other minimum; only Linux reports converged=True there
+    # Brown almost-linear from 100 x0 (costs near 1e29 on the way): the cost differs in its last digits from iteration 4
+    # on PyTorch 2.16 (the residuals and Jacobian of one point are bit-identical on 2.15 and 2.16, so it is in the solve
+    # or a reduction), and the paths part. 2.15: 12 digits in 150 evaluations; 2.16: the problem's other minimiser,
+    # x = (0, ..., 0, n + 1) with cost 1/2 (gradient 5e-8), reported converged=True, in 105 evaluations.
+    "trf|mgh.pb27|3",
     # The helical valley with bounds from x0 = (-1, 0, 0): on Linux the step capped at max_step lands on x1 = 0 exactly,
     # where the benchmark's theta is its constant limit, so the gradient in x1 is 0 and, with x3 on its bound, the
     # projected gradient is too: "projected gradient is zero" at 0 digits (as unbounded lm|mgh.pb7|1 on macOS). macOS
