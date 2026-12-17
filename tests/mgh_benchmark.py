@@ -52,6 +52,7 @@ PLATFORM_SENSITIVE = {
     # or a reduction), and the paths part. 2.15: 12 digits in 150 evaluations; 2.16: the problem's other minimiser,
     # x = (0, ..., 0, n + 1) with cost 1/2 (gradient 5e-8), reported converged=True, in 105 evaluations.
     "trf|mgh.pb27|3",
+    "trf|mgh.pb34|1",  # 12 digits on both, but 20 evaluations on macOS and 36 on PR 217's Linux runners (PyTorch 2.16)
     # The helical valley with bounds from x0 = (-1, 0, 0): on Linux the step capped at max_step lands on x1 = 0 exactly,
     # where the benchmark's theta is its constant limit, so the gradient in x1 is 0 and, with x3 on its bound, the
     # projected gradient is too: "projected gradient is zero" at 0 digits (as unbounded lm|mgh.pb7|1 on macOS). macOS
