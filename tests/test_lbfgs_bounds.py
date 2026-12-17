@@ -310,7 +310,16 @@ def test_none_means_no_bound_and_tensors_are_unambiguous_for_two_variables():
 
 def test_an_accepted_step_that_leaves_x_unchanged_ends_an_unbounded_run():
     """f = 1e-20 x^2 at x = 1e-10: the gradient (2e-30) is not zero, but the step is far below the spacing of x
-    (1e-26), so the Armijo search accepts a zero move, which every later iteration would repeat."""
+    (1e-26), so the Armijo search accepts a zero move, which every later iteration would repeat. The normalised first
+    step (#133) now moves x, and the run ends at the minimiser in two iterations."""
     res = piazzi.lbfgs(lambda x: (1e-20 * x**2).sum(), t(1e-10), max_iter=100)
+    assert res.converged, (res.message, res.n_iter)
+    assert res.n_iter < 5 and res.x.abs().item() < 1e-30
+
+
+def test_a_step_that_rounds_away_even_when_normalised_ends_an_unbounded_run():
+    """One ulp from the minimiser, even the normalised step predicts less than the noise of the offset.
+    Armijo accepts a zero move, which every later iteration would repeat."""
+    res = piazzi.lbfgs(lambda x: 1 + 0.1 * ((x - 1) ** 2).sum(), t(1 + torch.finfo(torch.float64).eps))
     assert res.converged and res.message == "predicted decrease below rounding noise", (res.message, res.n_iter)
-    assert res.n_iter < 5
+    assert res.n_iter == 1

@@ -72,6 +72,14 @@ cannot establish convergence by the step tolerance.
 
 ## L-BFGS line searches
 
+On the first iteration without bounds, L-BFGS and BFGS start with a steepest-descent step, whichever line search follows.
+Multiplying the loss by a small constant can make this step too short to change `x`.
+If `-lr * g` predicts a decrease within the rounding noise of the loss, the solver checks
+the prediction for `-lr * g / ||g||_1`, capped by `max_step`. If that decrease exceeds
+the noise, the line search starts there. Comparing the predictions costs no objective evaluations.
+If the gradient is non-zero but its squared norm rounds to zero at the start, the run stops with
+`converged=False` and `squared gradient underflowed`. Rescale the loss or use a wider dtype.
+
 {func}`~piazzi.lbfgs` and {func}`~piazzi.bfgs` offer five line searches through `line_search`:
 
 - `"armijo"` (the default) backtracks until the sufficient-decrease condition holds. A rejected trial costs a forward pass only (`n_fun`), and the backward pass runs once, at the accepted point. This is the cheapest choice when the objective is expensive, but `sᵀy > 0` is not guaranteed, so pairs with non-positive curvature are skipped.

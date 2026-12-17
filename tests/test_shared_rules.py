@@ -56,5 +56,5 @@ def test_a_nan_propagates_through_the_clamped_rules():
     nan = num(float("nan"))
     assert torch.isnan(gain_ratio(num(1.0), nan))
     assert torch.isnan(damping_after_accept(num(1.0), nan, num(0.0)))
-    assert torch.isnan(first_step(1.0, flag(False), nan, num(1.0), 1.0))
-    assert torch.isnan(first_step(1.0, flag(True), num(1.0), nan, 1.0))
+    assert torch.isnan(first_step(1.0, flag(False), nan, num(1.0), 1.0, num(-1.0), num(0.0), flag(True))[0])
+    assert torch.isnan(first_step(1.0, flag(True), num(1.0), nan, 1.0, num(-1.0), num(0.0), flag(False))[0])

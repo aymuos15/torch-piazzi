@@ -80,6 +80,17 @@ def test_hzcg(device, dtype, line_search):
 
 
 @device_dtype
+@pytest.mark.parametrize("method", [piazzi.lbfgs, piazzi.bfgs])
+def test_small_loss_scale(device, dtype, method):
+    """#133: the first steepest-descent step rounded away at a small loss scale."""
+    scale = 1e-9 if dtype == torch.float32 else 1e-18
+    residual, x0 = exp_problem(device, dtype)
+    result = method(lambda x: 0.5 * scale * residual(x).square().sum(), x0)
+    assert result.converged, result.message
+    assert_result(result, device, dtype, EXP_SOLUTION)
+
+
+@device_dtype
 @pytest.mark.parametrize("line_search", ["armijo", "strong_wolfe", "hager_zhang"])
 @pytest.mark.parametrize("scaled", [False, True])
 def test_lbfgs_with_bounds(device, dtype, line_search, scaled):

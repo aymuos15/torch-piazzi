@@ -205,6 +205,45 @@ def test_non_finite_starts_trials_and_gradients(method):
         assert res.message[4] == "gradient is not finite at x0" and res.n_iter[4] == 0
 
 
+@pytest.mark.parametrize("max_step", [1.0, 0.01, float("inf")])
+@pytest.mark.parametrize("line_search", ["armijo", "strong_wolfe", "hager_zhang"])
+@pytest.mark.parametrize("method", ["lbfgs", "bfgs"])
+@pytest.mark.parametrize(("dtype", "scale"), [(torch.float32, 2.0**-30), (D, 2.0**-60)])
+def test_small_loss_scale(method, dtype, scale, line_search, max_step):
+    """#133: the scaled fit used to stop as converged at its starting point after one iteration."""
+    t = torch.linspace(0, 4, 40, dtype=dtype)
+    y = 2.5 * torch.exp(-1.3 * t)
+
+    def fit(x, weight):
+        residual = x[:, :1] * torch.exp(-x[:, 1:] * t) - y
+        return 0.5 * weight * residual.square().sum(-1)
+
+    x0 = torch.tensor([[1.0, 0.5], [1.0, 0.5]], dtype=dtype)
+    weights = torch.tensor([1.0, scale], dtype=dtype)
+    res = both(
+        fit, x0, method, args=(weights,), options={"line_search": line_search, "max_step": max_step, "max_iter": 1000}
+    )
+    assert res.converged.all()
+    torch.testing.assert_close(res.x[1], torch.tensor([2.5, 1.3], dtype=dtype))
+    if line_search == "armijo" and max_step == 1.0:  # the scaled problem takes the path of the unscaled one
+        assert torch.equal(res.x[0], res.x[1])
+        assert res.n_iter[0] == res.n_iter[1]
+        assert res.n_fun_grad[0] == res.n_fun_grad[1]
+        assert res.n_fun[0] == res.n_fun[1]
+
+
+@pytest.mark.parametrize("method", ["lbfgs", "bfgs"])
+@pytest.mark.parametrize(("dtype", "scale"), [(torch.float32, 1e-25), (D, 1e-165)])
+def test_underflow_in_the_first_slope(method, dtype, scale):
+    """A non-zero gradient whose square rounds to zero cannot certify a minimiser."""
+    x0 = torch.ones(2, 1, dtype=dtype)
+    weights = torch.tensor([1.0, scale], dtype=dtype)
+    res = both(lambda x, w: w * x.square().sum(-1), x0, method, args=(weights,))
+    assert res.converged.tolist() == [True, False]
+    assert res.message[1] == "squared gradient underflowed"
+    assert res.n_fun_grad[1] == 1 and res.n_fun[1] == 0
+
+
 def test_a_step_that_does_not_move_x():
     """One ulp from a minimiser, a gradient of rounding size gives a step that leaves x unchanged, and the Armijo test
     accepts it when its bound rounds to the loss. That ends the run: as converged when the decrease predicted (about
