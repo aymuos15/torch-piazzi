@@ -702,3 +702,22 @@ def test_the_rounding_is_measured_only_from_rises_that_no_quadratic_along_the_ra
         assert after(measure, 1e-7, 3.0, **options) == measure
     assert after(measure, 1e-7, math.inf) == measure
     assert after(measure, 1e-5, 3.0) == (0.0, 1e-5, 3.0)
+
+
+def test_radius_after_reject_shrinks_further_where_the_model_predicts_only_rounding():
+    """At a point where the Gauss-Newton model predicts no more than the rounding noise, a rejected trial measures the
+    loss's rounding, and the radius is shrunk by STATIONARY_SHRINK more, so that the trials reach the Cauchy scale
+    within the 20 rejections allowed (NIST MGH10 and Lanczos2 from their second start, on some CPUs with PyTorch 2.16,
+    needed 19 halvings from the Gauss-Newton step to it: "too many rejected steps in a row", unconverged, at the
+    minimum). A single run's floats and the phases' tensors agree."""
+    from piazzi._dogleg import STATIONARY_SHRINK, radius_after_reject
+
+    radius = torch.tensor([1e-7, 1e-7, 1e-3], dtype=torch.float64)
+    inside = torch.tensor([False, False, True])
+    step = torch.tensor([1e-8, 1e-8, 1e-5], dtype=torch.float64)
+    stationary = torch.tensor([False, True, True])
+    out = radius_after_reject(radius, inside, step, stationary)
+    plain = radius_after_reject(radius, inside, step)
+    assert out[0] == plain[0] and out[1] == plain[1] * STATIONARY_SHRINK and out[2] == plain[2] * STATIONARY_SHRINK
+    assert [float(radius_after_reject(num(r), flag(i), num(s), flag(t))) for r, i, s, t in zip(
+        radius.tolist(), inside.tolist(), step.tolist(), stationary.tolist(), strict=True)] == out.tolist()  # fmt: skip
