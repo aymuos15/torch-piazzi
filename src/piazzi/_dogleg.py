@@ -43,6 +43,7 @@ __all__ = [
     "cauchy_length",
     "dogleg",
     "dogleg_case",
+    "model_stationary",
     "radius_after_accept",
     "radius_after_reject",
     "rejection_verdict",
@@ -82,8 +83,8 @@ def radius_after_reject(radius: Any, inside: Any, step_norm: Any, stationary: An
     the one that the repeated halvings would have reached. An infinite radius, which no halving brings below the step,
     starts from the step's norm instead.
 
-    At a point where the Gauss-Newton model predicts no more than the rounding noise (``stationary``: the point is
-    the model's minimiser, so a rejected trial measures the loss's rounding, not a bad model) the radius is shrunk
+    At a point that the Gauss-Newton model says is its minimiser to the loss's rounding (``stationary``, see
+    :func:`model_stationary`: a rejected trial there measures the loss's rounding, not a bad model) the radius is shrunk
     by ``STATIONARY_SHRINK`` more, so that the trials reach the scale of the Cauchy step, whose samples measure that
     rounding (:func:`piazzi._stopping.noise_after_rejection`), within the rejections allowed: halving from the
     Gauss-Newton step (7e-8) to the Cauchy step (1.5e-13), as at the float64 minimiser of NIST MGH10 on some CPUs,
@@ -99,6 +100,24 @@ def radius_after_reject(radius: Any, inside: Any, step_norm: Any, stationary: An
 
 
 STATIONARY_SHRINK = 2.0**-8  # the further shrink of the radius at a point where the model predicts only rounding
+STATIONARY_RISE = 1e6  # a rise this many times the predicted decrease is not the model's error, but the loss's rounding
+
+
+def model_stationary(gn_pred: Any, fn: Any, f_val: Any, dtype: torch.dtype) -> Any:
+    """Whether the Gauss-Newton model's minimiser is the current point to the loss's rounding, after a rejected trial.
+
+    The model predicts a decrease ``gn_pred`` of at most the rounding noise of ``f_val`` (:func:`rounding_noise`), or
+    of at most ``sqrt(eps) * abs(f_val)``, a decrease that no one wants, while the finite loss ``fn`` of the trial
+    rose by more than the noise and ``STATIONARY_RISE`` times that prediction: a rise that no model that predicts so
+    little can have made, so the loss's rounding exceeds ``8 * eps * abs(f_val)`` (a sum of squares of residuals,
+    each rounded at ``eps`` times the values it is the difference of: NIST Lanczos2 at its minimum, with a prediction
+    of 2e-22 against a noise of 2e-26). Tensors of shape ``(B,)``.
+    """
+    noise = rounding_noise(f_val, dtype)
+    rise = fn - f_val
+    measured = torch.isfinite(fn) & (rise > noise) & (gn_pred * STATIONARY_RISE <= rise)
+    small = gn_pred <= torch.finfo(dtype).eps ** 0.5 * abs(f_val)
+    return (gn_pred <= noise) | (measured & small)
 
 
 def ridge_after_accept(mu: Any) -> Any:
@@ -802,7 +821,7 @@ def dogleg(
                     not bounded
                     and model.distance_step() is not None
                     and model.gn_pred is not None
-                    and model.gn_pred <= rounding_noise(f_val, trial.dtype)
+                    and bool(model_stationary(num(model.gn_pred), num(fn), num(f_val), trial.dtype))
                 )
                 self.radius = float(
                     radius_after_reject(num(self.radius), flag(inside), num(self.step_norm), flag(stationary))
@@ -1126,8 +1145,8 @@ class DoglegPhases(TrustRegionPhases):
         stay = code == 0
         kept = rows.where(stay)
         inside = kept.take(st.case) == GAUSS_NEWTON
-        stationary = distance[stay] & (
-            kept.take(st.gn_pred) <= rounding_noise(kept.take(self.point.f_val), self.loss_dtype)
+        stationary = distance[stay] & model_stationary(
+            kept.take(st.gn_pred), fn[stay], kept.take(self.point.f_val), self.loss_dtype
         )
         kept.put(st.radius, radius_after_reject(kept.take(st.radius), inside, kept.take(st.step_norm), stationary))
         return stay

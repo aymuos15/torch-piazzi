@@ -721,3 +721,18 @@ def test_radius_after_reject_shrinks_further_where_the_model_predicts_only_round
     assert out[0] == plain[0] and out[1] == plain[1] * STATIONARY_SHRINK and out[2] == plain[2] * STATIONARY_SHRINK
     assert [float(radius_after_reject(num(r), flag(i), num(s), flag(t))) for r, i, s, t in zip(
         radius.tolist(), inside.tolist(), step.tolist(), stationary.tolist(), strict=True)] == out.tolist()  # fmt: skip
+
+
+def test_model_stationary_reads_a_rise_that_the_model_cannot_have_made_as_rounding():
+    """The Gauss-Newton model's minimiser, to the loss's rounding: a prediction within the noise, or one far below the
+    loss (sqrt(eps)) and a rise of a rejected trial over a million times it (NIST Lanczos2 at its minimum: 2e-22
+    predicted, a noise of 2e-26); not a rise on a model that predicts a real decrease, nor a non-finite loss."""
+    from piazzi._dogleg import model_stationary
+
+    f = torch.tensor([1.1e-11] * 6, dtype=torch.float64)
+    pred = torch.tensor([1e-30, 2e-22, 2e-22, 2e-22, 1e-3, 2e-22], dtype=torch.float64)
+    rise = torch.tensor([0.0, 1e-15, 1e-23, 1e-15, 1e-12, math.inf], dtype=torch.float64)
+    out = model_stationary(pred, f + rise, f, torch.float64)
+    assert out.tolist() == [True, True, False, True, False, False]
+    assert [bool(model_stationary(num(p), num(v), num(1.1e-11), torch.float64)) for p, v in zip(
+        pred.tolist(), (f + rise).tolist(), strict=True)] == out.tolist()  # fmt: skip
