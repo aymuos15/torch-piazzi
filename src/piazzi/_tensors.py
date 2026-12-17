@@ -124,6 +124,44 @@ def retract(manifold, x: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
     return x + d if manifold is None else manifold.plus(x, d)
 
 
+def _identity_script(obj=None, *args, **kwargs):
+    """A stand-in for ``torch.jit.script`` that returns what it is given, so a decorated function stays Python."""
+    return obj
+
+
+@contextlib.contextmanager
+def jit_script_disabled(package: str):
+    """Give ``torch.jit.script`` a no-op while a third-party package is imported, if torch has none.
+
+    PyTorch 2.16 removed ``torch.jit.script`` from the public ``torch.jit`` namespace. PyPose and
+    pytorch-minimize decorate functions with ``@torch.jit.script`` when they are imported, so they
+    fail to import on 2.16. For the duration of the ``with`` block, and only if the attribute is
+    missing, ``torch.jit.script`` returns the function unchanged (no TorchScript, no private API),
+    and then the attribute is removed again, so piazzi leaves ``torch.jit`` as it found it. On
+    torch 2.15 and earlier this does nothing. Drop it once releases of both packages no longer
+    use ``torch.jit.script``.
+
+    Args:
+        package (str): The package being imported, named in the :class:`UserWarning` that says
+            that its functions run as plain Python (the warning is issued only when the alias is made).
+    """
+    missing = not hasattr(torch.jit, "script")
+    if missing:
+        warnings.warn(
+            f"piazzi disabled torch.jit.script while importing {package}, since PyTorch 2.16 removed it: "
+            f"the functions that {package} decorates with it run as plain Python, without TorchScript.",
+            UserWarning,
+            stacklevel=3,
+        )
+        # through the module dict: the attribute is missing for the type checker on 2.16 and later
+        torch.jit.__dict__["script"] = _identity_script
+    try:
+        yield
+    finally:
+        if missing:
+            del torch.jit.__dict__["script"]
+
+
 @contextlib.contextmanager
 def quiet_jvp_warnings():
     """Silence a spurious warning about ``torch.jit.script`` on forward-mode AD calls.
@@ -141,6 +179,6 @@ def quiet_jvp_warnings():
             "ignore",
             r"`torch\.jit\.script` is (deprecated|not supported in Python 3\.14\+)",
             FutureWarning,
-            r"torch\.jit",
+            r"torch\.(jit|_decomp)",
         )
         yield
