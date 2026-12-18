@@ -38,7 +38,7 @@ from ._stopping import (
     step_small,
     unmoved,
 )
-from ._tensors import LINALG_ERROR, check_x0, num, retract, transfer
+from ._tensors import LINALG_ERROR, check_x0, num, retract, transfer, underflow_safe_norm
 from ._trust_region import Subspace
 
 __all__ = ["trf"]
@@ -103,16 +103,6 @@ def _default_radius(x, mc, lb, ub, damping):
     return (x * scale_inv / v.sqrt()).norm().item() or 1.0
 
 
-def _norm(v):
-    """The 2-norm of ``v`` as a float, without the underflow of ``torch.linalg.norm``.
-
-    That squares the entries, so it returns 0 for a nonzero vector whose entries are below about 1e-162, such as the
-    gradient at the end of a zero-residual run.
-    """
-    top = v.abs().max().item()
-    return top * (v / top).norm().item() if top > 0 else 0.0
-
-
 def _solve_more(lam, V, gt, radius, alpha0, rtol=0.01, max_iter=10):
     """More's trust-region solve in the eigenbasis of ``B_h`` (SciPy's ``solve_lsq_trust_region``).
 
@@ -167,7 +157,7 @@ def _solve_more(lam, V, gt, radius, alpha0, rtol=0.01, max_iter=10):
     try:
         return iterate()
     except ArithmeticError:
-        return -V @ (gt / _norm(gt)) * radius, None
+        return -V @ (gt / underflow_safe_norm(gt)) * radius, None
 
 
 @solver
@@ -435,7 +425,7 @@ def trf(
 
         def _reg_term(self, radius):
             ag_h = -self.g_h
-            g_h_norm = _norm(self.g_h)
+            g_h_norm = underflow_safe_norm(self.g_h)
             if g_h_norm == 0:  # a scaled gradient of zero: the run stops before using the model
                 return 0.0
             a, b, _ = self.quad_1d(ag_h)
@@ -449,13 +439,13 @@ def trf(
                 p_h, self.alpha = _solve_more(self.lam, self.V, self.gt, radius, self.alpha)
                 return p_h
             if self.gn_h is None:  # no usable Gauss-Newton step: along the gradient to the boundary
-                return -(radius / _norm(self.g_h)) * self.g_h
+                return -(radius / underflow_safe_norm(self.g_h)) * self.g_h
             if self.gn_h.norm().item() <= radius:
                 return self.gn_h
             if self.subspace is None:
                 self.subspace = Subspace(self.g_h, self.gn_h, self.bh)
             p_h = self.subspace.step(self.g_h, radius)
-            return p_h if p_h is not None else -(radius / _norm(self.g_h)) * self.g_h
+            return p_h if p_h is not None else -(radius / underflow_safe_norm(self.g_h)) * self.g_h
 
         def select(self, x_h, radius):
             """The best of the trust-region, reflected and Cauchy steps: ``(step, step_h, predicted decrease)``."""
@@ -490,7 +480,7 @@ def trf(
             p_value = self.value(p_h)
             ag_h = -self.g_h
             ag = d * ag_h
-            to_tr = radius / _norm(ag_h)
+            to_tr = radius / underflow_safe_norm(ag_h)
             to_bound, _ = step_to_bound(x_h, ag, lb_h, ub_h)
             ag_stride = theta * to_bound if to_bound < to_tr else to_tr
             a, b, _ = self.quad_1d(ag_h)

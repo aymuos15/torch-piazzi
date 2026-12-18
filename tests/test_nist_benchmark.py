@@ -72,7 +72,9 @@ RUNS = [
 def test_no_regression(bench, run_key):
     solver, problem, start = run_key.split("|")
     if solver.startswith("torchmin"):
-        pytest.importorskip("torchmin")
+        # Not importorskip("torchmin"): that imports pytorch-minimize without piazzi's torch.jit.script stand-in, so on
+        # PyTorch 2.16 it raised AttributeError (not ImportError) and the run failed instead of skipping or running.
+        pytest.importorskip("piazzi.torchmin")
     before = BASELINE[run_key]
     after = bench.run(solver, problem, int(start) - 1)
     solved = bench.solved

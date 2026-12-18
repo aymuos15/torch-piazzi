@@ -74,6 +74,23 @@ def flag(x: bool) -> torch.Tensor:
     return torch.tensor(bool(x), device="cpu")
 
 
+def underflow_safe_norm(v: torch.Tensor) -> float:
+    """The 2-norm of ``v`` as a float, scaled by its largest entry so that squaring cannot underflow or overflow.
+
+    ``torch.linalg.norm`` squares the entries first, so it returns 0 for a nonzero vector whose entries are below about
+    1e-162 (a gradient at the end of a zero-residual run) and the caller then divides by it. This returns 0 only for the
+    zero vector. A vector with a non-finite entry gives a non-finite result, as the plain norm does.
+
+    Args:
+        v (Tensor): the vector, shape ``(n,)``.
+
+    Returns:
+        float: ``v``'s 2-norm.
+    """
+    top = v.abs().max().item()
+    return 0.0 if top == 0 else top * (v / top).norm().item()
+
+
 def per_row(values: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
     """One number per row (decided on the CPU) as a column on the device and in the dtype of ``like``.
 
