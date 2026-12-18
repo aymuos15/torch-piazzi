@@ -100,7 +100,6 @@ def radius_after_reject(radius: Any, inside: Any, step_norm: Any, stationary: An
 
 
 STATIONARY_SHRINK = 2.0**-8  # the further shrink of the radius at a point where the model predicts only rounding
-STATIONARY_RISE = 1e6  # a rise this many times the predicted decrease is not the model's error, but the loss's rounding
 
 
 def model_stationary(gn_pred: Any, fn: Any, f_val: Any, dtype: torch.dtype) -> Any:
@@ -108,14 +107,14 @@ def model_stationary(gn_pred: Any, fn: Any, f_val: Any, dtype: torch.dtype) -> A
 
     The model predicts a decrease ``gn_pred`` of at most the rounding noise of ``f_val`` (:func:`rounding_noise`), or
     of at most ``sqrt(eps) * abs(f_val)``, a decrease that no one wants, while the finite loss ``fn`` of the trial
-    rose by more than the noise and ``STATIONARY_RISE`` times that prediction: a rise that no model that predicts so
-    little can have made, so the loss's rounding exceeds ``8 * eps * abs(f_val)`` (a sum of squares of residuals,
-    each rounded at ``eps`` times the values it is the difference of: NIST Lanczos2 at its minimum, with a prediction
-    of 2e-22 against a noise of 2e-26). Tensors of shape ``(B,)``.
+    rose by more than the noise: where the model promises that little, the rise of a rejected trial is mostly the
+    loss's rounding, which exceeds ``8 * eps * abs(f_val)`` for a sum of squares of residuals, each rounded at ``eps``
+    times the values it is the difference of (NIST Lanczos2 at its minimum: a prediction of 4e-23, rises of 1e-21,
+    against a noise of 2e-26). Tensors of shape ``(B,)``.
     """
     noise = rounding_noise(f_val, dtype)
     rise = fn - f_val
-    measured = torch.isfinite(fn) & (rise > noise) & (gn_pred * STATIONARY_RISE <= rise)
+    measured = torch.isfinite(fn) & (rise > noise)
     small = gn_pred <= torch.finfo(dtype).eps ** 0.5 * abs(f_val)
     return (gn_pred <= noise) | (measured & small)
 

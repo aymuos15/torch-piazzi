@@ -723,16 +723,39 @@ def test_radius_after_reject_shrinks_further_where_the_model_predicts_only_round
         radius.tolist(), inside.tolist(), step.tolist(), stationary.tolist(), strict=True)] == out.tolist()  # fmt: skip
 
 
-def test_model_stationary_reads_a_rise_that_the_model_cannot_have_made_as_rounding():
+def test_model_stationary_reads_a_rise_on_a_model_that_predicts_nothing_as_rounding():
     """The Gauss-Newton model's minimiser, to the loss's rounding: a prediction within the noise, or one far below the
-    loss (sqrt(eps)) and a rise of a rejected trial over a million times it (NIST Lanczos2 at its minimum: 2e-22
-    predicted, a noise of 2e-26); not a rise on a model that predicts a real decrease, nor a non-finite loss."""
+    loss (sqrt(eps)) with a rejected trial whose finite loss rose by more than the noise (NIST Lanczos2 at its minimum:
+    4e-23 predicted, rises of 1e-21, a noise of 2e-26); not a model that predicts a real decrease, a rise within the
+    noise, nor a non-finite loss."""
     from piazzi._dogleg import model_stationary
 
     f = torch.tensor([1.1e-11] * 6, dtype=torch.float64)
-    pred = torch.tensor([1e-30, 2e-22, 2e-22, 2e-22, 1e-3, 2e-22], dtype=torch.float64)
-    rise = torch.tensor([0.0, 1e-15, 1e-23, 1e-15, 1e-12, math.inf], dtype=torch.float64)
+    pred = torch.tensor([1e-30, 4e-23, 4e-23, 4e-23, 1e-3, 4e-23], dtype=torch.float64)
+    rise = torch.tensor([0.0, 1e-21, 1e-27, 1e-15, 1e-12, math.inf], dtype=torch.float64)
     out = model_stationary(pred, f + rise, f, torch.float64)
     assert out.tolist() == [True, True, False, True, False, False]
     assert [bool(model_stationary(num(p), num(v), num(1.1e-11), torch.float64)) for p, v in zip(
         pred.tolist(), (f + rise).tolist(), strict=True)] == out.tolist()  # fmt: skip
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("name", ["Lanczos2", "Lanczos3", "MGH10"])
+def test_dogleg_converges_from_perturbed_nist_starts(name):
+    """Which runs of dog-leg spent their twenty rejections at the minimum of these problems ("too many rejected steps in
+    a row", unconverged) depends on the platform's rounding (CI's runners with PyTorch 2.16; here, starts perturbed by
+    1e-10): before the radius shrank further where the model predicts only rounding, about one run in five of
+    Lanczos2 and Lanczos3 and one in forty of MGH10 did, on any platform. A sweep, as one start does not fail
+    everywhere."""
+    from piazzi.benchmark import get_problem
+
+    problem = get_problem(f"nist.strd.{name}")
+    gen = torch.Generator().manual_seed(0)
+    failed = []
+    for k in range(120):
+        x0 = problem.starts[1].to(torch.float64)
+        x0 = x0 * (1 + 1e-10 * (torch.rand(x0.shape, generator=gen, dtype=torch.float64) - 0.5))
+        res = piazzi.least_squares(problem.fun, x0, **NIST_DOGLEG)
+        if not res.converged:
+            failed.append((k, res.message))
+    assert not failed, failed
