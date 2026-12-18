@@ -14,8 +14,10 @@ works too (that call imports this module itself).
 
 import warnings
 
+from .._tensors import jit_script_disabled
+
 try:
-    with warnings.catch_warnings():
+    with warnings.catch_warnings(), jit_script_disabled("pytorch-minimize"):
         # torchmin decorates a class with torch.jit.script when it is imported. That warns that it is deprecated
         # and, on Python 3.14+, that it "is not supported in Python 3.14+". Remove this filter once a torchmin
         # release no longer does (upstream: https://github.com/rfeinman/pytorch-minimize, torchmin/function.py).
@@ -23,7 +25,7 @@ try:
             "ignore",
             r"`torch\.jit\.script` is (deprecated|not supported in Python 3\.14\+)",
             FutureWarning,
-            r"torch\.jit",
+            r"(torch\.(jit|_decomp)|torchmin)(\.|$)",
         )
         import torchmin  # noqa: F401
 except ImportError as e:

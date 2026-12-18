@@ -109,7 +109,13 @@ def test_cli_uses_mgh_regression_settings(tmp_path, solver, budget, line_search)
 
 
 def test_torchmin_adapter_passes_the_budget_as_an_option():
-    pytest.importorskip("torchmin")
+    # Not importorskip("torchmin"): that imports it without piazzi's torch.jit.script stand-in, which PyTorch 2.16
+    # needs. Not importorskip("piazzi.torchmin") either: it re-raises a plain ImportError, which importorskip does not
+    # skip on (only ModuleNotFoundError).
+    try:
+        import piazzi.torchmin  # noqa: F401
+    except ImportError:
+        pytest.skip("pytorch-minimize is not installed")
     row = _runner.run_case(get_problem("mgh.pb1"), 0, "torchmin-l-bfgs", 3)
     assert row["status"] != "exception", row["message"]
     assert 0 < row["iter"] <= 3

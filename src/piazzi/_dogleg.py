@@ -43,6 +43,7 @@ __all__ = [
     "cauchy_length",
     "dogleg",
     "dogleg_case",
+    "model_stationary",
     "radius_after_accept",
     "radius_after_reject",
     "rejection_verdict",
@@ -73,20 +74,54 @@ def radius_after_accept(radius: Any, rho: Any, step_norm: Any, max_radius: float
     return torch.where(rho < 0.25, radius * 0.5, grown).clamp(max=max_radius)
 
 
-def radius_after_reject(radius: Any, inside: Any, step_norm: Any) -> Any:
+def radius_after_reject(radius: Any, inside: Any, step_norm: Any, stationary: Any = None) -> Any:
     """Dog-leg's trust radius after a rejected trial: halved, as in Ceres Solver, and again until below the step.
 
     A rejected step inside the region (``inside``, the Gauss-Newton step of scaled norm ``step_norm``) stays the
     trial step of every radius at least its norm: halving once would only repeat that point, which counts as a
     rejection. The radius is halved as many times as it takes to fall below ``step_norm``, at once: the next trial is
     the one that the repeated halvings would have reached. An infinite radius, which no halving brings below the step,
-    starts from the step's norm instead. Tensors of shape ``(B,)``, as the rules of :mod:`piazzi._stopping`.
+    starts from the step's norm instead.
+
+    At a point that the Gauss-Newton model says is its minimiser to the loss's rounding (``stationary``, see
+    :func:`model_stationary`: a rejected trial there measures the loss's rounding, not a bad model) the radius is shrunk
+    by ``STATIONARY_SHRINK`` more, so that the trials reach the scale of the Cauchy step, whose samples measure that
+    rounding (:func:`piazzi._stopping.noise_after_rejection`), within the rejections allowed: halving from the
+    Gauss-Newton step (7e-8) to the Cauchy step (1.5e-13), as at the float64 minimiser of NIST MGH10 on some CPUs,
+    took more than the 20 of them. Tensors of shape ``(B,)``, as the rules of :mod:`piazzi._stopping`.
     """
     inside = inside & (step_norm > 0)
     radius = torch.where(inside & torch.isinf(radius), step_norm, radius) * 0.5
     while bool((again := inside & (radius >= step_norm)).any()):
         radius = torch.where(again, radius * 0.5, radius)
+    if stationary is not None:
+        radius = torch.where(stationary, radius * STATIONARY_SHRINK, radius)
     return radius
+
+
+STATIONARY_SHRINK = 2.0**-8  # the further shrink of the radius at a point where the model predicts only rounding
+
+
+def model_stationary(gn_pred: Any, fn: Any, f_val: Any, dtype: torch.dtype) -> Any:
+    """Whether the Gauss-Newton model's minimiser is the current point to the loss's rounding, after a rejected trial.
+
+    The model predicts a decrease ``gn_pred`` of at most the rounding noise of ``f_val`` (:func:`rounding_noise`), or
+    of at most ``sqrt(eps) * abs(f_val)``, a decrease that no one wants, while the finite loss ``fn`` of the trial
+    rose by more than the noise: where the model promises that little, the rise of a rejected trial is mostly the
+    loss's rounding, which exceeds ``8 * eps * abs(f_val)`` for a sum of squares of residuals, each rounded at ``eps``
+    times the values it is the difference of (NIST Lanczos2 at its minimum: a prediction of 4e-23, rises of 1e-21,
+    against a noise of 2e-26). Tensors of shape ``(B,)``.
+
+    The ``sqrt(eps)`` bound is the same relative bound in every dtype, hence coarse in float32 (3e-4 of the loss).
+    On the 27 NIST problems from both starts in float32 it did no harm: with it 48 of 54 runs converged (39 with at
+    least 3 correct digits) in 3520 evaluations, against 47 (39) in 3595 with the rounding-noise clause alone, and
+    47 (39) in 3606 without the rule.
+    """
+    noise = rounding_noise(f_val, dtype)
+    rise = fn - f_val
+    measured = torch.isfinite(fn) & (rise > noise)
+    small = gn_pred <= torch.finfo(dtype).eps ** 0.5 * abs(f_val)
+    return (gn_pred <= noise) | (measured & small)
 
 
 def ridge_after_accept(mu: Any) -> Any:
@@ -786,7 +821,15 @@ def dogleg(
             else:
                 # A rejected Gauss-Newton step inside the region is skipped past, not repeated (radius_after_reject).
                 inside = not trial.clipped and model.took_gn
-                self.radius = float(radius_after_reject(num(self.radius), flag(inside), num(self.step_norm)))
+                stationary = (
+                    not bounded
+                    and model.distance_step() is not None
+                    and model.gn_pred is not None
+                    and bool(model_stationary(num(model.gn_pred), num(fn), num(f_val), trial.dtype))
+                )
+                self.radius = float(
+                    radius_after_reject(num(self.radius), flag(inside), num(self.step_norm), flag(stationary))
+                )
             if not stalled and bounded and math.isfinite(fn):
                 assert limits is not None and self.box is not None  # set with each new model when bounded
                 full_step = model.box_distance_step(self.box)
@@ -1106,7 +1149,10 @@ class DoglegPhases(TrustRegionPhases):
         stay = code == 0
         kept = rows.where(stay)
         inside = kept.take(st.case) == GAUSS_NEWTON
-        kept.put(st.radius, radius_after_reject(kept.take(st.radius), inside, kept.take(st.step_norm)))
+        stationary = distance[stay] & model_stationary(
+            kept.take(st.gn_pred), fn[stay], kept.take(self.point.f_val), self.loss_dtype
+        )
+        kept.put(st.radius, radius_after_reject(kept.take(st.radius), inside, kept.take(st.step_norm), stationary))
         return stay
 
     def _resume_state(self, i: int, step_known: bool) -> DoglegResume:

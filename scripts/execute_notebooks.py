@@ -6,7 +6,8 @@ Usage: python scripts/execute_notebooks.py [--smoke] [NOTEBOOK ...]  (default: n
 so that the run checks that the code works, not that the solvers converge (the numbers then differ from the
 committed outputs). Without it, or in Colab, the notebooks run in full.
 
-The kernel runs with PYTHONWARNINGS=default, so every warning is shown in the cell output
+The kernel runs with PYTHONWARNINGS=default (but for the notice of ``jit_script_disabled``), so every warning is
+shown in the cell output
 (including DeprecationWarnings raised inside libraries, which IPython hides by default).
 A warning is printed to stderr, so any stderr output fails the run. The notebooks are not
 modified: re-run them with ``jupyter nbconvert --execute --inplace`` to refresh their outputs.
@@ -43,7 +44,9 @@ def problems_in(path: Path) -> list[str]:
 
 
 def main(argv: list[str]) -> int:
-    os.environ["PYTHONWARNINGS"] = "default"  # inherited by the kernel
+    # Inherited by the kernel. The one warning that piazzi.pypose and piazzi.torchmin issue on PyTorch 2.16 and later
+    # (jit_script_disabled) is for users' code and is not a problem of the notebooks.
+    os.environ["PYTHONWARNINGS"] = "default,ignore:piazzi disabled torch.jit.script while importing:UserWarning"
     if "--smoke" in argv:
         os.environ["PIAZZI_NOTEBOOK_SMOKE"] = "1"
     else:  # a value left in the shell must not cap a full run

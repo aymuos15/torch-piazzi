@@ -47,6 +47,20 @@ PLATFORM_SENSITIVE = {
     "lbfgs|mgh.pb12|2",  # Box three-dimensional from 10 x0: 12 digits on macOS, 1.8 on Linux
     "gn|mgh.pb35|3",  # Chebyquad from 100 x0: 12 digits on both, but 136 evaluations on macOS and 286 on Linux
     "lm|mgh.pb2|1",  # Freudenstein and Roth stops at its other minimum; only Linux reports converged=True there
+    # Brown almost-linear from 100 x0 (costs near 1e29 on the way): the cost differs in its last digits from iteration 4
+    # on PyTorch 2.16 (the residuals and Jacobian of one point are bit-identical on 2.15 and 2.16, so it is in the solve
+    # or a reduction), and the paths part. 2.15: 12 digits in 150 evaluations; 2.16: the problem's other minimiser,
+    # x = (0, ..., 0, n + 1) with cost 1/2 (gradient 5e-8), reported converged=True, in 105 evaluations.
+    "trf|mgh.pb27|3",
+    "trf|mgh.pb34|1",  # 12 digits on both, but 20 evaluations on macOS and 36 on PR 217's Linux runners (PyTorch 2.16)
+    # Box three-dimensional from 10 x0 = (0, 100, 200): trf reaches 12 digits by iteration 3 on every platform, but its
+    # eigh-based subproblem (cond(J^T J) 2e11) differs in the last bits between PyTorch 2.15 and 2.16, and the run ends
+    # after 25 to 1,200 evaluations for a 1e-12 change of x0. macOS: 30, unconverged; 2.16 on Linux: 86, converged.
+    "trf|mgh.pb12|2",
+    # Biggs EXP6 from x0: J^T J is numerically singular (cond 1e17), so the null-space eigenvectors of eigh, and with
+    # them the accepted and rejected steps from iteration 16, differ between PyTorch versions: 78 to 116 evaluations for
+    # a 1e-12 change of x0, on 2.15 and 2.16 alike. macOS: 81; PyTorch 2.16 on Linux: 111.
+    "trf|mgh.pb18|1",
     # The helical valley with bounds from x0 = (-1, 0, 0): on Linux the step capped at max_step lands on x1 = 0 exactly,
     # where the benchmark's theta is its constant limit, so the gradient in x1 is 0 and, with x3 on its bound, the
     # projected gradient is too: "projected gradient is zero" at 0 digits (as unbounded lm|mgh.pb7|1 on macOS). macOS

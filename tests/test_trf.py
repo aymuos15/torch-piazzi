@@ -543,3 +543,42 @@ def test_other_linear_solver_errors_are_not_swallowed():
 
     with pytest.raises(RuntimeError, match="out of memory"):
         run(fun_rosenbrock, t(-1.2, 1.0), tr_solver="subspace", linear_solver=failing)
+
+
+def test_the_exact_subproblem_fallback_is_finite_for_a_gradient_near_1e_163():
+    """The steepest-descent fallback of the exact solver divided by ``gt.norm()``, which squares the entries: for a
+    gradient near 1e-163 that is 0, so the step was NaN and ``select`` then divided by a zero norm
+    (ZeroDivisionError). This is the end of a zero-residual run (MGH Box three-dimensional)."""
+    from piazzi._trf import _solve_more
+
+    lam = t(1e-3, 0.0655, 1.2329)
+    gt = t(-1.5530e-163, 1.5530e-163, -6.8707e-163)
+    radius = 1.5559e-161
+    p, alpha = _solve_more(lam, torch.eye(3, dtype=torch.float64), gt, radius, None)
+    assert alpha is None  # the root finding underflowed: the fallback ran
+    assert torch.isfinite(p).all()
+    assert torch.linalg.vector_norm(p / radius).item() == pytest.approx(1.0, rel=1e-12)  # p.norm() would underflow
+    assert torch.dot(p, gt) < 0  # a descent direction
+
+
+def test_a_zero_residual_run_that_drives_the_loss_to_underflow_does_not_raise():
+    """MGH Box three-dimensional from its second start (0, 100, 200) perturbed by 1e-12 (start 120 of a seeded sweep,
+    which crashed on PyTorch 2.15 and 2.16): the loss fell to 4e-323 and then 0, the gradient to 1e-163, and the run
+    raised ZeroDivisionError. It now returns a finite result."""
+    import piazzi.benchmark
+
+    pb = piazzi.benchmark.get_problem("mgh.pb12")
+    x0 = t(0.0, 100.00000000004943, 200.00000000030292)  # (0, 100, 200) times 1e-12 noise
+    res = piazzi.least_squares(pb.fun, x0, method="trf", max_iter=1000)
+    assert torch.isfinite(res.x).all() and torch.isfinite(res.fun), res.message
+
+
+@pytest.mark.parametrize("tr_solver", ["exact", "subspace"])
+def test_a_radius_below_1e_162_does_not_raise(tr_solver):
+    """The subspace solver divided by ``radius**2``, which is 0.0 for a radius below about 1e-162 (and the exact
+    solver's step norm underflowed to 0 there, collapsing the radius): ZeroDivisionError."""
+    x0 = t(2.0, 3.0)
+    res = piazzi.least_squares(
+        lambda x: 0.1 * (x - 1.0), x0, method="trf", initial_radius=1e-170, tr_solver=tr_solver, max_iter=100
+    )
+    assert torch.isfinite(res.x).all() and torch.isfinite(res.fun), res.message

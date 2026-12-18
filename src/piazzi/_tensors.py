@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import threading
 import warnings
 
 import torch
@@ -74,6 +75,24 @@ def flag(x: bool) -> torch.Tensor:
     return torch.tensor(bool(x), device="cpu")
 
 
+def underflow_safe_norm(v: torch.Tensor) -> float:
+    """The 2-norm of ``v`` as a float, scaled by its largest entry so that squaring cannot underflow or overflow.
+
+    ``torch.linalg.norm`` squares the entries first, so it returns 0 for a nonzero vector whose entries are below about
+    1e-162 (a gradient at the end of a zero-residual run) and the caller then divides by it. This returns 0 only for the
+    zero vector. A vector with a non-finite entry gives a non-finite result, as the plain norm does.
+
+    Args:
+        v (Tensor): the vector, shape ``(n,)``.
+
+    Returns:
+        float: ``v``'s 2-norm.
+    """
+    top = v.abs().max()
+    # the quotient is NaN for the zero vector, which ``where`` replaces by its norm, 0
+    return torch.where(top == 0, top, top * (v / top).norm()).item()
+
+
 def per_row(values: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
     """One number per row (decided on the CPU) as a column on the device and in the dtype of ``like``.
 
@@ -124,6 +143,60 @@ def retract(manifold, x: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
     return x + d if manifold is None else manifold.plus(x, d)
 
 
+def _identity_script(obj=None, *args, **kwargs):
+    """A stand-in for ``torch.jit.script`` that returns what it is given, so a decorated function stays Python."""
+    return obj
+
+
+_JIT_LOCK = threading.Lock()
+_jit_users = 0  # the ``with`` blocks of jit_script_disabled that are open now, in any thread
+_jit_alias = False  # whether the stand-in below is the ``torch.jit.script`` that piazzi put there
+
+
+@contextlib.contextmanager
+def jit_script_disabled(package: str):
+    """Give ``torch.jit.script`` a no-op while a third-party package is imported, if torch has none.
+
+    PyTorch 2.16 removed ``torch.jit.script`` from the public ``torch.jit`` namespace. PyPose and
+    pytorch-minimize decorate functions with ``@torch.jit.script`` when they are imported, so they
+    fail to import on 2.16. For the duration of the ``with`` block, and only if the attribute is
+    missing, ``torch.jit.script`` returns the function unchanged (no TorchScript, no private API),
+    and then the attribute is removed again, so piazzi leaves ``torch.jit`` as it found it. On
+    torch 2.15 and earlier this does nothing. Drop it once releases of both packages no longer
+    use ``torch.jit.script``.
+
+    The stand-in is one object on ``torch.jit``, shared by every thread: the first block to open makes it and the
+    last to close removes it, so imports in two threads at once (PyPose and pytorch-minimize, say) each find it
+    for as long as they need it.
+
+    Args:
+        package (str): The package being imported, named in the :class:`UserWarning` that says
+            that its functions run as plain Python (the warning is issued only when the alias is made).
+    """
+    global _jit_users, _jit_alias
+    with _JIT_LOCK:
+        if _jit_users == 0 and not hasattr(torch.jit, "script"):
+            # A warning turned into an error raises here, before anything is changed.
+            warnings.warn(
+                f"piazzi disabled torch.jit.script while importing {package}, since PyTorch 2.16 removed it: "
+                f"the functions that {package} decorates with it run as plain Python, without TorchScript.",
+                UserWarning,
+                stacklevel=3,
+            )
+            # through the module dict: the attribute is missing for the type checker on 2.16 and later
+            torch.jit.__dict__["script"] = _identity_script
+            _jit_alias = True
+        _jit_users += 1
+    try:
+        yield
+    finally:
+        with _JIT_LOCK:
+            _jit_users -= 1
+            if _jit_users == 0 and _jit_alias:
+                del torch.jit.__dict__["script"]
+                _jit_alias = False
+
+
 @contextlib.contextmanager
 def quiet_jvp_warnings():
     """Silence a spurious warning about ``torch.jit.script`` on forward-mode AD calls.
@@ -141,6 +214,6 @@ def quiet_jvp_warnings():
             "ignore",
             r"`torch\.jit\.script` is (deprecated|not supported in Python 3\.14\+)",
             FutureWarning,
-            r"torch\.jit",
+            r"torch\.(jit|_decomp)",
         )
         yield

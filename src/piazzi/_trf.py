@@ -38,7 +38,7 @@ from ._stopping import (
     step_small,
     unmoved,
 )
-from ._tensors import LINALG_ERROR, check_x0, num, retract, transfer
+from ._tensors import LINALG_ERROR, check_x0, num, retract, transfer, underflow_safe_norm
 from ._trust_region import Subspace
 
 __all__ = ["trf"]
@@ -125,9 +125,9 @@ def _solve_more(lam, V, gt, radius, alpha0, rtol=0.01, max_iter=10):
     def iterate():
         if full_rank:
             p = -V @ (gt / lam)
-            if p.norm().item() <= radius:
+            if underflow_safe_norm(p) <= radius:
                 return p, 0.0
-        alpha_upper = gt.norm().item() / radius
+        alpha_upper = underflow_safe_norm(gt) / radius
         if full_rank:
             phi, phi_prime = phi_and_derivative(0.0)
             alpha_lower = -phi / phi_prime
@@ -149,7 +149,7 @@ def _solve_more(lam, V, gt, radius, alpha0, rtol=0.01, max_iter=10):
             if abs(phi) < rtol * radius:
                 break
         p = -V @ (gt / (lam + alpha))
-        p_norm = p.norm().item()
+        p_norm = underflow_safe_norm(p)
         if not (p_norm > 0 and math.isfinite(p_norm)):
             raise ArithmeticError
         return p * (radius / p_norm), alpha
@@ -157,7 +157,7 @@ def _solve_more(lam, V, gt, radius, alpha0, rtol=0.01, max_iter=10):
     try:
         return iterate()
     except ArithmeticError:
-        return -V @ (gt / gt.norm()) * radius, None
+        return -V @ (gt / underflow_safe_norm(gt)) * radius, None
 
 
 @solver
@@ -425,12 +425,13 @@ def trf(
 
         def _reg_term(self, radius):
             ag_h = -self.g_h
-            if self.g_h.norm().item() == 0:  # a scaled gradient of zero: the run stops before using the model
+            g_h_norm = underflow_safe_norm(self.g_h)
+            if g_h_norm == 0:  # a scaled gradient of zero: the run stops before using the model
                 return 0.0
             a, b, _ = self.quad_1d(ag_h)
-            to_tr = radius / ag_h.norm().item()
+            to_tr = radius / g_h_norm
             _, ag_value = _minimize_quadratic_1d(a, b, 0.0, to_tr)
-            return max(-ag_value / radius**2, 0.0)
+            return max(-ag_value / radius / radius, 0.0)  # not radius**2, which underflows to 0 below about 1e-162
 
         def tr_step(self, radius):
             """The trust-region step in the hat variables."""
@@ -438,13 +439,13 @@ def trf(
                 p_h, self.alpha = _solve_more(self.lam, self.V, self.gt, radius, self.alpha)
                 return p_h
             if self.gn_h is None:  # no usable Gauss-Newton step: along the gradient to the boundary
-                return -(radius / self.g_h.norm().item()) * self.g_h
-            if self.gn_h.norm().item() <= radius:
+                return -(radius / underflow_safe_norm(self.g_h)) * self.g_h
+            if underflow_safe_norm(self.gn_h) <= radius:
                 return self.gn_h
             if self.subspace is None:
                 self.subspace = Subspace(self.g_h, self.gn_h, self.bh)
             p_h = self.subspace.step(self.g_h, radius)
-            return p_h if p_h is not None else -(radius / self.g_h.norm().item()) * self.g_h
+            return p_h if p_h is not None else -(radius / underflow_safe_norm(self.g_h)) * self.g_h
 
         def select(self, x_h, radius):
             """The best of the trust-region, reflected and Cauchy steps: ``(step, step_h, predicted decrease)``."""
@@ -479,7 +480,7 @@ def trf(
             p_value = self.value(p_h)
             ag_h = -self.g_h
             ag = d * ag_h
-            to_tr = radius / ag_h.norm().item()
+            to_tr = radius / underflow_safe_norm(ag_h)
             to_bound, _ = step_to_bound(x_h, ag, lb_h, ub_h)
             ag_stride = theta * to_bound if to_bound < to_tr else to_tr
             a, b, _ = self.quad_1d(ag_h)
@@ -523,7 +524,7 @@ def trf(
                 return result(it, True, message)
         assert model is not None
         step, step_h, pred = model.select(x_h, radius)
-        step_h_norm = step_h.norm().item()
+        step_h_norm = underflow_safe_norm(step_h)
         x_new = retract(manifold, x, transfer(step, x.device, x.dtype))
         if bounds is not None:
             x_new = make_strictly_feasible(x_new, lb_cpu, ub_cpu)

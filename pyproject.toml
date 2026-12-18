@@ -127,7 +127,12 @@ markers = [
     "slow: slow regression benchmarks, run on demand with -m slow (minutes; see AGENTS.md)",
     "very_slow: the large-problem tier of the regression benchmarks, run on demand with -m very_slow (about 45 minutes)",
 ]
-filterwarnings = ["error"]
+filterwarnings = [
+    "error",
+    # piazzi.pypose and piazzi.torchmin say so when they give torch.jit.script a no-op on PyTorch 2.16 and later
+    # (jit_script_disabled): expected in the tests there, which check the warning where it matters.
+    "ignore:piazzi disabled torch.jit.script while importing:UserWarning",
+]
 
 [tool.ruff]
 line-length = 120

@@ -16,6 +16,8 @@ PyPose's own updates implement, for ``manifold=``.
 
 import warnings
 
+from .._tensors import jit_script_disabled
+
 try:
     # Importing PyPose triggers two warnings of its own, which the test suite turns into errors:
     # torch's deprecation of torch.jit.script (PyPose uses it for its Lie group kernels; torch says "not
@@ -23,7 +25,7 @@ try:
     # invalid escape sequence in a docstring, reported only while compiling pypose/testing/comparison.py,
     # that is, on the first import after installation without byte-compiled files. Both are PyPose's
     # (https://github.com/pypose/pypose); drop the filters once a release no longer triggers them.
-    with warnings.catch_warnings():
+    with warnings.catch_warnings(), jit_script_disabled("PyPose"):
         warnings.filterwarnings("ignore", r"`torch\.jit\.script` is (deprecated|not supported)", FutureWarning)
         # A DeprecationWarning before Python 3.12, a SyntaxWarning from then on.
         warnings.filterwarnings("ignore", r".*invalid escape sequence", DeprecationWarning)
