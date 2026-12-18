@@ -22,6 +22,7 @@ least-squares system or of a scalar objective) keep the indexing in one place.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -30,6 +31,7 @@ import torch
 import torch.utils._pytree as pytree
 
 from ._batch import _slice_tree
+from ._logging import BATCHED, current_problem, resumed
 from ._requests import GRADIENT, SYSTEM, TRIAL, VALUE, Requests
 from ._results import OptimizeResult
 
@@ -228,6 +230,7 @@ class BatchDriver:
         self.converged = torch.zeros(batch, dtype=torch.bool)
         self.n_iter = torch.zeros(batch, dtype=torch.long)
         self.messages: list[str] = [""] * batch
+        self.ended: list[int] = []  # the problems that ended since the last round's record
         self.results: dict[int, OptimizeResult] = {}
         self._rows: dict[int, Requests[OptimizeResult]] = {}  # the generator of each problem in its generator
         self._pending: dict[int, Any] = {}  # its pending request
@@ -243,6 +246,26 @@ class BatchDriver:
         self.done[rows.idx], self.converged[rows.idx], self.n_iter[rows.idx] = True, converged, iterations
         for i in rows.tolist():
             self.messages[i] = message
+        if BATCHED.isEnabledFor(logging.DEBUG):
+            self.ended.extend(rows.tolist())
+        if BATCHED.isEnabledFor(logging.INFO):
+            counts = iterations if isinstance(iterations, int) else iterations.tolist()
+            for k, i in enumerate(rows.tolist()):
+                n_iter = counts[k] if isinstance(counts, list) else counts
+                BATCHED.info(
+                    "problem %d: %s after %s iterations: %s",
+                    i,
+                    "converged" if converged else "stopped",
+                    n_iter,
+                    message,
+                    extra={
+                        "event": "problem_ended",
+                        "problem": i,
+                        "converged": converged,
+                        "verdict": message,
+                        "n_iter": n_iter,
+                    },
+                )
 
     def finish_by_code(
         self, rows: Rows, codes: torch.Tensor, messages: dict[int, str], iterations: torch.Tensor | int
@@ -271,7 +294,11 @@ class BatchDriver:
         assert self._make_row is not None  # a driver with a program makes its hand-offs' generators
         self.handed[i] = True
         self._rows[i], self._kept[i] = self._make_row(i, state), kept
-        self._advance(i, None, first=True)
+        token = resumed.set(True)  # its solver's first record says that the run continues, not that it starts
+        try:
+            self._advance(i, None, first=True)
+        finally:
+            resumed.reset(token)
 
     def _advance(self, i: int, reply: Any, first: bool = False) -> None:
         """Send ``reply`` to problem ``i``'s generator (or start it), answering from its kept replies while it can.
@@ -280,12 +307,15 @@ class BatchDriver:
         """
         gen, kept = self._rows[i], self._kept[i]
         while True:
+            token = current_problem.set(i)  # the records of the problem's solver carry its row
             try:
                 request = next(gen) if first else gen.send(reply)
             except StopIteration as stop:
                 self.results[i] = stop.value
                 self._pending.pop(i, None)
                 return
+            finally:
+                current_problem.reset(token)
             first = False
             hit = next(
                 (k for k, (kind, x, _) in enumerate(kept) if kind == request.kind and torch.equal(x, request.x)), -1
@@ -303,6 +333,7 @@ class BatchDriver:
         """
         everyone = torch.arange(self.batch)
         requests = [] if program is None else program.start()
+        rounds = 0
         while requests or self._pending:
             theirs: dict[str, list[int]] = {}
             for i, request in self._pending.items():
@@ -312,6 +343,19 @@ class BatchDriver:
             for kind in dict.fromkeys([r[0] for r in requests] + list(theirs)):
                 self._call(kind, [r for r in requests if r[0] == kind], theirs.get(kind, []), program)
             requests = [] if program is None else program.requests(self.rows(everyone[~self.done & ~self.handed]))
+            rounds += 1
+            if BATCHED.isEnabledFor(logging.DEBUG):
+                # One record per round, for the whole batch, from the host state: the rows that ended in it, not one
+                # record (or one read) per row of every iteration.
+                active = int((~self.done & ~self.handed).sum()) + len(self._pending)
+                BATCHED.debug(
+                    "round %d: %d problems running, %d ended",
+                    rounds,
+                    active,
+                    len(self.ended),
+                    extra={"event": "round", "round": rounds, "active": active, "ended": list(self.ended)},
+                )
+            self.ended.clear()
         assert set(self.results) == set(everyone[self.handed].tolist())
         return (None if program is None else program.columns()), self.results
 

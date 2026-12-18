@@ -253,7 +253,7 @@ def hzcg(
     callback = with_progress(callback, verbose)
     x, shape = check_x0(x0, manifold)
     manifold = scaled_manifold(manifold, x_scale)
-    run = RunReport(shape, callback)
+    run = RunReport(shape, callback, "hzcg")
     evaluator = ScalarEvaluator(fun, None, run, has_aux=has_aux, manifold=manifold)
     # At most two search budgets: retain a failed conjugate search through its retry.
     cache: list[tuple[torch.Tensor, torch.Tensor, Any, torch.Tensor]] = []
@@ -331,6 +331,12 @@ def hzcg(
                     if message is not None:
                         return result(it + 1, True, message)
                 return result(it + 1, False, "line search failed")
+            run.event(
+                "restart",
+                "iteration %d: line search failed along a conjugate direction, steepest descent",
+                it,
+                iteration=it,
+            )
             d, conjugate, length = -g, False, first_length()
             continue
         old_g, old_d, old_aux = g, d, aux
@@ -359,6 +365,7 @@ def hzcg(
             # which they would repeat until max_iter, as on NIST problems at their rounding floor (Misra1a, BoxBOD,
             # ENSO). No point of the cycle passed the gradient test, so this is no certificate: stop without
             # converging, at the lowest point of the cycle, all already evaluated.
+            run.event("cycle", "iteration %d: the iterates cycle", it, iteration=it)
             x, f, aux, g = min(points[repeat:], key=lambda point: point[1].item())
             return result(it + 1, False, "iterates cycle")
         if length < cap and bool(function_change_small(ftol, num(f_val), num(f_new_val))):

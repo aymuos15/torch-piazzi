@@ -397,7 +397,7 @@ def quasi_newton(
             assert rescales_vectors(manifold)  # plain vectors, maybe scaled: any other manifold was refused above
             scale = coordinate_scale(manifold, x, x.reshape(-1))
             scale_h = transfer(scale, "cpu", torch.float64)
-    run = RunReport(shape, callback)
+    run = RunReport(shape, callback, "bfgs" if history_size is None else "lbfgs")
     # The evaluations, as requests: the value and gradient; a trial's value with its graph kept, whose gradient
     # (the deferred backward pass) is requested only if the trial is accepted; and value_fun's loss.
     evaluator = ScalarEvaluator(fun, value_fun, run, has_aux=has_aux, manifold=manifold)
@@ -472,6 +472,9 @@ def quasi_newton(
         # Not a descent direction (relative to the scale of g and d, so that objectives with
         # tiny gradients still count as descending): restart from steepest descent.
         if not_descent(num(gtd), num((torch.linalg.vector_norm(g) * torch.linalg.vector_norm(d)).item()), eps):
+            run.event(
+                "restart", "iteration %d: not a descent direction, restart from steepest descent", it, iteration=it
+            )
             mem.clear()
             d = box_direction(False) if bounded else -g
             gtd = dot(g, d).item()
@@ -525,6 +528,17 @@ def quasi_newton(
             x_new, f_new, aux_new, g_new, t, x_first, first_unmoved, search_ok = trial
 
         if not search_ok:  # no sufficient decrease found
+            run.event(
+                "line_search_failed",
+                "iteration %d: %s line search found no acceptable step (failure %d in a row, from the %s)",
+                it,
+                line_search,
+                fails + 1,
+                "memory" if used_memory else "steepest descent",
+                iteration=it,
+                failures=fails + 1,
+                from_memory=used_memory,
+            )
             mem.clear()
             fails += 1
             stop = notify(it, f, False)
@@ -616,6 +630,17 @@ def quasi_newton(
         )
         if not noisy and sy > eps * (torch.linalg.vector_norm(s_vec) * torch.linalg.vector_norm(y_vec)).item():
             mem.update(s_vec, y_vec)
+        else:
+            run.event(
+                "pair_skipped",
+                "iteration %d: curvature pair skipped (%s, s.y=%.3e)",
+                it,
+                "made of rounding noise" if noisy else "no positive curvature",
+                sy,
+                iteration=it,
+                noisy=noisy,
+                sy=sy,
+            )
         g = g_new
         stop = notify(it, f_start, True)
         # An unscaled steepest-descent step (no curvature pairs yet) says nothing about

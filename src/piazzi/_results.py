@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from typing import Any
 
 import torch
 
+from ._logging import RunLog
 from ._tensors import detach_tree
 
 
@@ -225,25 +227,59 @@ class EvaluationCounts:
         """Add the iterations of a linear solve (the ``report_iterations`` hook of the linear solvers)."""
         self.n_linear_iter += iterations
 
+    def fields(self) -> dict[str, int]:
+        """The counts as the fields of a log record."""
+        return {
+            "n_fun_grad": self.n_fun_grad,
+            "n_fun": self.n_fun,
+            "n_system": self.n_system,
+            "n_linear_iter": self.n_linear_iter,
+        }
+
 
 class RunReport:
-    """The reporting side of a run: the shape of ``x0``, the callback and the counts.
+    """The reporting side of a run: the shape of ``x0``, the callback, the counts and the log.
 
     The solver passes its current point to :meth:`notify` and :meth:`result`, so that there is one copy of its state.
     The callback receives its own copy of every tensor (``x``, ``fun``, ``fun_start``, ``aux`` and ``best_fun``): a
     callback that writes into them cannot change the run.
+
+    The run is also logged, to ``piazzi.<solver>`` (:mod:`piazzi._logging`): ``INFO`` at the start and the end,
+    ``DEBUG`` after every iteration. Every record is built only if its level is enabled, from numbers the run holds
+    and the loss as a :class:`~piazzi._logging.LazyScalar`, so that a disabled logger costs no evaluation and no read
+    from a device, and an enabled one reads only what a handler formats.
     """
 
-    def __init__(self, shape: torch.Size, callback: Callback | None):
+    def __init__(self, shape: torch.Size, callback: Callback | None, solver: str = "piazzi"):
         self.shape = shape
         self.callback = callback
+        self.solver = solver
+        self.log = RunLog(solver)
         self.counts = EvaluationCounts()
         self.recorded_best: tuple[torch.Tensor, torch.Tensor, float] | None = None  # (x, loss, loss as a float)
+        self.log.start(shape.numel())
+
+    def event(self, name: str, text: str, *args: Any, level: int = logging.DEBUG, **extra: Any) -> None:
+        """Log a decision of the run: ``name`` is the ``event`` field, ``text % args`` the message.
+
+        The arguments and ``extra`` must be Python numbers the solver already holds: a decision point never reads a
+        tensor for its record. Nothing is built unless ``level`` is enabled.
+        """
+        self.log.event(name, text, *args, level=level, **extra)
 
     def record(self, x: torch.Tensor, loss: torch.Tensor) -> None:
         """Note an evaluation: the lowest finite loss so far and its point (copied), the earliest on ties."""
         loss = loss.detach()  # a loss whose gradient is still to come (lbfgs) is read without its graph
         value = loss.item()
+        counts = self.counts
+        self.event(
+            "evaluation",
+            "evaluation %d, fun=%.6e",
+            counts.n_fun_grad + counts.n_fun + counts.n_system,
+            value,
+            fun=value,
+            **counts.fields(),
+        )
         if math.isfinite(value) and (self.recorded_best is None or value < self.recorded_best[2]):
             self.recorded_best = x.reshape(self.shape).clone(), loss.clone(), value
 
@@ -257,7 +293,8 @@ class RunReport:
         accepted: bool,
         best_fun: torch.Tensor | None = None,
     ) -> bool:
-        """Call the callback after an iteration; whether it asks to stop the run."""
+        """Log the iteration and call the callback; whether the callback asks to stop the run."""
+        self.log.iteration(iteration, f, f_start, accepted, self.counts.fields())
         if self.callback is None:
             return False
         counts = self.counts
@@ -281,6 +318,7 @@ class RunReport:
     ) -> OptimizeResult:
         """The result of a run that ends at ``x``."""
         counts = self.counts
+        self.log.end(f, n_iter, converged, message, counts.fields())
         return OptimizeResult(
             x=x.reshape(self.shape),
             fun=f,

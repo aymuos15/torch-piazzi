@@ -450,7 +450,7 @@ def gauss_newton(
         raise ValueError("bounds need a linear solver on the normal equations, not one that works on J ('qr', 'lsmr')")
     x, shape = check_x0(x0, manifold)
     limits = feasible_bounds(bounds, x, shape) if bounded else None
-    run = RunReport(shape, callback)
+    run = RunReport(shape, callback, method)
     # Private: the hand-off of a batched run's vectorised phases, which cover Levenberg-Marquardt without bounds.
     assert _resume is None or (method == "lm" and not bounded and not inexact_linear)
     evaluator = SystemEvaluator(
@@ -573,6 +573,13 @@ def gauss_newton(
             d, newton = gn_step, True
         else:
             newton = False
+            run.event(
+                "gradient_step",
+                "iteration %d: no Gauss-Newton descent step (%s), steepest descent",
+                it,
+                "solve failed" if gn_step is None else "not a descent direction",
+                iteration=it,
+            )
             gp = solves.pinned.g  # with bounds, zero along the pinned coordinates
             d = -gp * min(1.0, max_step / gp.abs().max().item())
             gtd = torch.dot(gc, d).item()

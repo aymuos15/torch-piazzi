@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import sys
 from collections.abc import Callable
-from typing import TextIO
+from typing import Any, TextIO
 
 from ._results import Callback, IterationInfo
 
-__all__ = ["print_progress"]
+__all__ = ["ProgressHandler", "print_progress"]
 
 _HEADER = (
     f"{'iter':>5}  {'fun':>13}  {'rel_decrease':>12}  {'step':>8}  {'n_fun_grad':>10}  {'n_fun':>6}  {'n_system':>8}"
@@ -73,28 +74,96 @@ class _Printer:
         self.seen.clear()
 
     def __call__(self, info: IterationInfo) -> None:
+        self.row(
+            info.iteration,
+            float(info.fun),
+            float(info.fun_start),
+            info.accepted,
+            (info.n_fun_grad, info.n_fun, info.n_system),
+            info.problem,
+        )
+
+    def row(
+        self,
+        iteration: int,
+        fun: float,
+        start: float,
+        accepted: bool,
+        counts: tuple[int, int, int],
+        problem: int | None,
+    ) -> None:
+        """Print an iteration's row (and the header before a run's first): from a callback or from a log record."""
         out = sys.stdout if self.file is None else self.file
-        problem = info.problem
         if problem is not None:
             # Without new_run (a printer inside another callback): a problem that reported in this printer already and
             # starts over at iteration 0 is in a new run.
-            if info.iteration == 0 and problem in self.seen:
+            if iteration == 0 and problem in self.seen:
                 self.seen.clear()
             if not self.seen:
                 print(f"{'problem':>7}  {_HEADER}", file=out)
             self.seen.add(problem)
-        elif info.iteration == 0:
+        elif iteration == 0:
             print(_HEADER, file=out)
-        if info.iteration % self.every:
+        if iteration % self.every:
             return
-        fun, start = float(info.fun), float(info.fun_start)
         rel = (start - fun) / abs(start) if start != 0 and math.isfinite(start) else math.nan
-        step = "accepted" if info.accepted else "rejected"
-        row = (
-            f"{info.iteration:>5}  {fun:>13.6e}  {rel:>12.3e}  {step:>8}  "
-            f"{info.n_fun_grad:>10}  {info.n_fun:>6}  {info.n_system:>8}"
-        )
+        step = "accepted" if accepted else "rejected"
+        row = f"{iteration:>5}  {fun:>13.6e}  {rel:>12.3e}  {step:>8}  {counts[0]:>10}  {counts[1]:>6}  {counts[2]:>8}"
         print(f"{problem:>7}  {row}" if problem is not None else row, file=out)
+
+
+class ProgressHandler(logging.Handler):
+    """A :class:`logging.Handler` that prints the table of :func:`print_progress` from the log records of a run.
+
+    Every ``DEBUG`` iteration record of a solver (the loggers ``piazzi.lbfgs``, ``piazzi.lm``, ... of
+    :doc:`the logging guide <../guide/logging>`) carries the fields of a row (the iteration, the loss, whether the
+    step was accepted, the counts), and this handler prints them with the code of :func:`print_progress`, so that
+    ``verbose=True``, :func:`print_progress` and the log show one table. Add it to the ``piazzi`` logger and enable
+    ``DEBUG`` there; a run in a batch prints the row of its problem as :func:`print_progress` does. It reads no more
+    from a device than the printer does (one loss per printed row) and never prints a record of another kind.
+
+    Args:
+        every (int, optional): print every ``every``-th iteration. Default: ``1``
+        file (TextIO, optional): where to print. Default: ``None``, which prints to :data:`sys.stdout` (looked up at
+            each record).
+
+    Example::
+
+        >>> import logging, io
+        >>> out = io.StringIO()
+        >>> logger = logging.getLogger("piazzi")
+        >>> handler = piazzi.ProgressHandler(file=out)
+        >>> logger.addHandler(handler)
+        >>> logger.setLevel(logging.DEBUG)
+        >>> t = torch.linspace(0, 1, 20, dtype=torch.float64)
+        >>> y = 2 * torch.exp(-3 * t)
+        >>> res = piazzi.least_squares(
+        ...     lambda p: p[0] * torch.exp(-p[1] * t) - y, torch.tensor([1.0, 1.0], dtype=torch.float64)
+        ... )
+        >>> logger.removeHandler(handler)
+        >>> logger.setLevel(logging.NOTSET)
+        >>> out.getvalue().splitlines()[0].split()
+        ['iter', 'fun', 'rel_decrease', 'step', 'n_fun_grad', 'n_fun', 'n_system']
+    """
+
+    def __init__(self, every: int = 1, file: TextIO | None = None):
+        super().__init__(logging.DEBUG)
+        if not (isinstance(every, int) and every >= 1):
+            raise ValueError(f"every must be a positive integer, got {every!r}")
+        self.printer = _Printer(every, file)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        row: Any = record
+        if hasattr(row, "event") or not hasattr(row, "iteration"):
+            return  # an iteration record has no event
+        self.printer.row(
+            row.iteration,
+            float(row.fun),
+            float(row.fun_start),
+            row.accepted,
+            (row.n_fun_grad, row.n_fun, row.n_system),
+            getattr(row, "problem", None),
+        )
 
 
 class _Chained:

@@ -15,9 +15,11 @@ import torch
 from .._batch import evaluate_population
 from .._bounds import parse_bounds
 from .._charts import FixedAnchor, chart_for
+from .._logging import logged_backend
 from .._manifolds import Manifold, XScale, vector_scale
 from .._numpy import n2t, t2n
 from .._poll import noise, poll_points, poll_step
+from .._progress import with_progress
 from .._results import Callback, IterationInfo, OptimizeResult
 from .._tensors import check_x0, detach_tree
 
@@ -43,6 +45,7 @@ _ALLEVIATE_MESSAGE = r"\s*geno-pheno transformation introduced based on the\s+cu
 _ARGUMENTS = {"bounds": "bounds=", "CMA_stds": "x_scale=", "randn": "options['seed']"}
 
 
+@logged_backend("cma")
 def minimize(
     fun: Callable,
     x0: torch.Tensor,
@@ -53,7 +56,7 @@ def minimize(
     x_scale: XScale | None = None,
     has_aux: bool = False,
     callback: Callback | None = None,
-    verbose: bool = False,
+    verbose: bool | int = False,
     final_poll: bool = False,
     options: dict[str, Any] | None = None,
     fun_batch: Callable | None = None,
@@ -159,7 +162,9 @@ def minimize(
             Default: ``False``
         callback (Callable, optional): called with a :class:`piazzi.IterationInfo` after each
             generation. Returning True stops the run. Default: ``None``
-        verbose (bool, optional): print one line per generation. Default: ``False``
+        verbose (bool or int, optional): print a table of the run's progress with :func:`piazzi.print_progress`
+            before calling ``callback``: ``True`` prints every generation, an integer ``k`` every ``k``-th.
+            Default: ``False``
         final_poll (bool, optional): confirm convergence with a poll of ``fun`` around the best point
             (see above), at the cost of up to ``2 n`` evaluations. Default: ``False``
         options (dict, optional): cma's options by name, and ``seed``. Default: ``None``
@@ -193,6 +198,7 @@ def minimize(
         >>> res.converged, bool(torch.allclose(res.x, torch.ones(2, dtype=torch.float64), atol=1e-6))
         (True, True)
     """
+    callback = with_progress(callback, verbose)
     settings = dict(options or {})
     seed = settings.pop("seed", 0)
     known = cma.CMAOptions()
@@ -288,8 +294,6 @@ def minimize(
                 best_fun, best_x, best_aux = values[i].clone(), batch[i].clone(), aux_at(i)
                 best_y = n2t(np.asarray(Y[i]), x)
             n_iter += 1
-            if verbose:
-                print(f"generation {n_iter - 1}: best fun = {float(best_fun):.6g} after {n_fun} evaluations")
             if callback is not None:
                 info = IterationInfo(
                     n_iter - 1,
