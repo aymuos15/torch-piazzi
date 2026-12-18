@@ -88,6 +88,7 @@ SEARCH_VERDICTS = {
 # converged, with UNMOVED.
 ZERO_STEP_VERDICTS = {1: "predicted decrease below rounding noise", 2: "step below step_tol"}
 UNMOVED = "step does not change x"
+UNDERFLOW = "squared gradient underflowed"
 # The verdicts of an accepted step that end the run as converged, or none (0).
 STEP_VERDICTS = {1: "step below step_tol", 2: "function change below ftol", 3: "step and gradient below tolerance"}
 
@@ -101,14 +102,26 @@ def not_descent(gtd: Any, norms: Any, eps: float) -> Any:
     return ~torch.isfinite(gtd) | (gtd >= -eps * norms)
 
 
-def first_step(lr: Any, used_memory: Any, g_sum: Any, d_max: Any, max_step: float) -> Any:
-    """The first trial step along ``d``.
+def first_step(
+    lr: float, used_memory: Any, g_sum: Any, d_max: Any, max_step: float, gtd: Any, noise: Any, initial: Any
+) -> tuple[Any, Any]:
+    """The first trial step along ``d`` and the largest length allowed by ``max_step``.
 
     ``lr``, times ``min(1, 1 / |g|_1)`` without curvature pairs (``g_sum``), capped so that no coordinate moves more
-    than ``max_step`` (``d_max``, the max-norm of ``d``).
+    than ``max_step`` (``d_max``, the max-norm of ``d``). On the first iteration without bounds (``initial``),
+    allow a longer normalised step when only its predicted decrease exceeds the rounding noise.
     """
-    t = torch.where(used_memory, lr, lr * over(1.0, g_sum.clamp(min=1e-12)).clamp(max=1.0))
-    return torch.minimum(t, over(max_step, d_max.clamp(min=1e-12)))
+    tiny = torch.finfo(g_sum.dtype).tiny
+    unit = over(1.0, g_sum.clamp(min=tiny))  # 1 / |g|_1
+    t = torch.where(used_memory, lr, lr * unit.clamp(max=1.0))
+    cap = over(max_step, d_max.clamp(min=1e-12))
+    # At the start, -lr*g predicts a decrease quadratic in the loss scale, while the noise is linear (#133), so a
+    # tiny loss can hide the decrease of the step above. The normalised step lr / |g|_1 is linear in the scale too.
+    # Only the start qualifies: a failed search near a minimiser can already have exhausted the useful steps.
+    scaled_cap = over(max_step, d_max.clamp(min=tiny))
+    normalised = torch.minimum(lr * unit, scaled_cap)
+    hidden = initial & (-lr * gtd <= noise) & torch.isfinite(normalised) & (-normalised * gtd > noise)
+    return torch.where(hidden, normalised, torch.minimum(t, cap)), torch.where(hidden, scaled_cap, cap)
 
 
 def search_verdict(
@@ -462,10 +475,23 @@ def quasi_newton(
             mem.clear()
             d = box_direction(False) if bounded else -g
             gtd = dot(g, d).item()
+            # g is non-zero, but at the start no step length can recover its slope. Later, a zero slope ends the run
+            # through the noise rules, as it always did.
+            if not bounded and gtd == 0 and it == 0:
+                return mk_result(it, False, UNDERFLOW)
         used_memory = bool(mem)
         d_max = d.abs().max().item()
-        t = float(first_step(lr, flag(used_memory), num(g.abs().sum().item()), num(d_max), max_step))
-        t_cap = max_step / max(d_max, 1e-12)
+        length, cap = first_step(
+            lr,
+            flag(used_memory),
+            num(g.abs().sum().item()),
+            num(d_max),
+            max_step,
+            num(gtd),
+            num(rounding_noise(f_val, f.dtype)),
+            flag(it == 0 and not bounded),
+        )
+        t, t_cap = float(length), float(cap)
         # Armijo only backtracks from t and does not use t_cap; retract_ls clips each trial to the box.
         # The extrapolating searches need the cap: they may not step past max_step or (after the first
         # iteration in L-BFGS-B) past the box along d.
@@ -717,6 +743,13 @@ def lbfgs(
     loss (Zhu et al. 1997, section 3; ``factr`` times the machine precision, 1e7 by default in SciPy), which are
     ``gtol`` and ``ftol`` here; that reduction is no proof of a minimiser (SciPy's L-BFGS-B stops on it on Rosenbrock
     from (-1200, 1000) at a loss of 533).
+
+    **First step** (every line search, without bounds): on the first iteration, if the decrease predicted for
+    ``lr`` times the steepest-descent step is within the loss's rounding noise (a loss multiplied by a small constant),
+    but that predicted for the normalised step ``lr / ||g||_1``, capped by ``max_step``, exceeds it, the search starts
+    at the latter length. The comparison costs no evaluations. If the gradient is non-zero but its squared norm
+    rounds to zero at the start, the run ends as ``squared gradient underflowed`` (not converged) before evaluating
+    a trial: rescale the loss or use a wider dtype.
 
     **Armijo backtracking** (``line_search="armijo"``, the default): each iteration
     tries the full step (``lr`` times the L-BFGS direction, scaled by
@@ -1308,9 +1341,25 @@ class QuasiNewtonPhases(CurvatureSearches):
             self.memory.clear(rows.where(bad))
             d = torch.where(bad[:, None], -g, d)
             gtd = torch.where(bad, lane(dot(g, d)), gtd)
+            stuck = (gtd == 0) & (rows.take(self.it) == 0)  # as in a single run: only at the start
+            underflow = rows.where(stuck)
+            if len(underflow):
+                self.driver.finish(underflow, False, UNDERFLOW, underflow.take(self.it))
+                rows, g, d, gtd = rows.keep(~stuck, g, d, gtd)
+                if not len(rows):
+                    return
         used = self.memory.used(rows)
         d_max = max_lane(d)
-        t = first_step(self.lr, used, lane(g.abs().sum(-1)), d_max, self.max_step)
+        t, cap = first_step(
+            self.lr,
+            used,
+            lane(g.abs().sum(-1)),
+            d_max,
+            self.max_step,
+            gtd,
+            rounding_noise(rows.take(self.f_val), self.loss_dtype),
+            rows.take(self.it) == 0,
+        )
         x = rows.take(self.x)
         x_trial = self._retract(x, t, d)
         step0_small = t * d_max < self.step_tol
@@ -1335,7 +1384,6 @@ class QuasiNewtonPhases(CurvatureSearches):
             rows.put(self.stage, _TRIAL)
             return
         # The search may not step past max_step (Armijo only backtracks from t).
-        cap = over(self.max_step, d_max.clamp(min=1e-12))
         self.cache.store(rows, x, rows.take(self.f_val), g, reset=True)
         self._start_searches(rows, rows.take(self.f_val), gtd, t, cap)
 
