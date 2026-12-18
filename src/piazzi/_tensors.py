@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import threading
 import warnings
 
 import torch
@@ -87,8 +88,9 @@ def underflow_safe_norm(v: torch.Tensor) -> float:
     Returns:
         float: ``v``'s 2-norm.
     """
-    top = v.abs().max().item()
-    return 0.0 if top == 0 else top * (v / top).norm().item()
+    top = v.abs().max()
+    # the quotient is NaN for the zero vector, which ``where`` replaces by its norm, 0
+    return torch.where(top == 0, top, top * (v / top).norm()).item()
 
 
 def per_row(values: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
@@ -146,6 +148,11 @@ def _identity_script(obj=None, *args, **kwargs):
     return obj
 
 
+_JIT_LOCK = threading.Lock()
+_jit_users = 0  # the ``with`` blocks of jit_script_disabled that are open now, in any thread
+_jit_alias = False  # whether the stand-in below is the ``torch.jit.script`` that piazzi put there
+
+
 @contextlib.contextmanager
 def jit_script_disabled(package: str):
     """Give ``torch.jit.script`` a no-op while a third-party package is imported, if torch has none.
@@ -158,25 +165,36 @@ def jit_script_disabled(package: str):
     torch 2.15 and earlier this does nothing. Drop it once releases of both packages no longer
     use ``torch.jit.script``.
 
+    The stand-in is one object on ``torch.jit``, shared by every thread: the first block to open makes it and the
+    last to close removes it, so imports in two threads at once (PyPose and pytorch-minimize, say) each find it
+    for as long as they need it.
+
     Args:
         package (str): The package being imported, named in the :class:`UserWarning` that says
             that its functions run as plain Python (the warning is issued only when the alias is made).
     """
-    missing = not hasattr(torch.jit, "script")
-    if missing:
-        warnings.warn(
-            f"piazzi disabled torch.jit.script while importing {package}, since PyTorch 2.16 removed it: "
-            f"the functions that {package} decorates with it run as plain Python, without TorchScript.",
-            UserWarning,
-            stacklevel=3,
-        )
-        # through the module dict: the attribute is missing for the type checker on 2.16 and later
-        torch.jit.__dict__["script"] = _identity_script
+    global _jit_users, _jit_alias
+    with _JIT_LOCK:
+        if _jit_users == 0 and not hasattr(torch.jit, "script"):
+            # A warning turned into an error raises here, before anything is changed.
+            warnings.warn(
+                f"piazzi disabled torch.jit.script while importing {package}, since PyTorch 2.16 removed it: "
+                f"the functions that {package} decorates with it run as plain Python, without TorchScript.",
+                UserWarning,
+                stacklevel=3,
+            )
+            # through the module dict: the attribute is missing for the type checker on 2.16 and later
+            torch.jit.__dict__["script"] = _identity_script
+            _jit_alias = True
+        _jit_users += 1
     try:
         yield
     finally:
-        if missing:
-            del torch.jit.__dict__["script"]
+        with _JIT_LOCK:
+            _jit_users -= 1
+            if _jit_users == 0 and _jit_alias:
+                del torch.jit.__dict__["script"]
+                _jit_alias = False
 
 
 @contextlib.contextmanager

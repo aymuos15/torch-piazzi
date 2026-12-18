@@ -111,6 +111,11 @@ def model_stationary(gn_pred: Any, fn: Any, f_val: Any, dtype: torch.dtype) -> A
     loss's rounding, which exceeds ``8 * eps * abs(f_val)`` for a sum of squares of residuals, each rounded at ``eps``
     times the values it is the difference of (NIST Lanczos2 at its minimum: a prediction of 4e-23, rises of 1e-21,
     against a noise of 2e-26). Tensors of shape ``(B,)``.
+
+    The ``sqrt(eps)`` bound is the same relative bound in every dtype, hence coarse in float32 (3e-4 of the loss).
+    On the 27 NIST problems from both starts in float32 it did no harm: with it 48 of 54 runs converged (39 with at
+    least 3 correct digits) in 3520 evaluations, against 47 (39) in 3595 with the rounding-noise clause alone, and
+    47 (39) in 3606 without the rule.
     """
     noise = rounding_noise(f_val, dtype)
     rise = fn - f_val

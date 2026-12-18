@@ -29,6 +29,11 @@ BASELINE = read_baseline()
 DIGITS_SLACK = 1.0  # digits a solved run may lose, for platform differences in rounding
 EVALS_SLACK = 1.25, 5  # a solved run may use this factor of its baseline evaluations, plus this many
 
+# Runs whose digits dropped on purpose: dogleg now stops at a stationary model instead of taking extra steps
+# (fewer evaluations, 137 instead of 139 and 14 instead of 28, at the price of digits). The baseline keeps the
+# digits of main, so that a later change cannot lose them unnoticed; the floor here is what is accepted today.
+KNOWN_DIGIT_LOSSES = {"dogleg|Lanczos2|1": 6.0, "dogleg|Misra1c|1": 7.3}
+
 # The HZCG entries use the least digits and greatest evaluation count observed on
 # CPU (default and compatible kernels) and CUDA. Thus a precision or count target
 # applies only when the case was solved in every measured configuration.
@@ -85,9 +90,8 @@ def test_no_regression(bench, run_key):
     solved = bench.solved
     if before["lre"] >= solved:
         # No separate "still solved" test: a run just above the threshold may lose a digit on another platform.
-        assert after["lre"] >= before["lre"] - DIGITS_SLACK, (
-            f"{run_key} lost digits or is no longer solved: {before} -> {after}"
-        )
+        floor = KNOWN_DIGIT_LOSSES.get(run_key, before["lre"] - DIGITS_SLACK)
+        assert after["lre"] >= floor, f"{run_key} lost digits or is no longer solved: {before} -> {after}"
         factor, extra = EVALS_SLACK
         assert after["evals"] <= factor * before["evals"] + extra, (
             f"{run_key} needs more evaluations: {before} -> {after}"

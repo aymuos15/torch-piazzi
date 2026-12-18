@@ -571,3 +571,14 @@ def test_a_zero_residual_run_that_drives_the_loss_to_underflow_does_not_raise():
     x0 = t(0.0, 100.00000000004943, 200.00000000030292)  # (0, 100, 200) times 1e-12 noise
     res = piazzi.least_squares(pb.fun, x0, method="trf", max_iter=1000)
     assert torch.isfinite(res.x).all() and torch.isfinite(res.fun), res.message
+
+
+@pytest.mark.parametrize("tr_solver", ["exact", "subspace"])
+def test_a_radius_below_1e_162_does_not_raise(tr_solver):
+    """The subspace solver divided by ``radius**2``, which is 0.0 for a radius below about 1e-162 (and the exact
+    solver's step norm underflowed to 0 there, collapsing the radius): ZeroDivisionError."""
+    x0 = t(2.0, 3.0)
+    res = piazzi.least_squares(
+        lambda x: 0.1 * (x - 1.0), x0, method="trf", initial_radius=1e-170, tr_solver=tr_solver, max_iter=100
+    )
+    assert torch.isfinite(res.x).all() and torch.isfinite(res.fun), res.message

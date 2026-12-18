@@ -58,7 +58,9 @@ def test_the_tests_that_need_torchmin_run_in_a_fresh_process(node_id, marker):
     """``pytest.importorskip("torchmin")`` imported pytorch-minimize without ``piazzi.torchmin``'s stand-in for
     ``torch.jit.script``, which PyTorch 2.16 removed. That raised AttributeError, which ``importorskip`` does not
     catch, so these tests failed in a process where nothing had imported ``piazzi.torchmin`` first (``pytest -m slow``
-    on the NIST benchmark: 486 failures). Run in their own process, they must not fail."""
+    on the NIST benchmark: 486 failures). Run in their own process, that error must not occur. The outcome of the
+    benchmark run itself is not asserted: it is compared with a baseline made on macOS, which another platform's
+    rounding may miss, and is not what this test is about."""
     root = Path(__file__).resolve().parent.parent
     run = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-m", marker, node_id],
@@ -66,7 +68,9 @@ def test_the_tests_that_need_torchmin_run_in_a_fresh_process(node_id, marker):
         capture_output=True,
         text=True,
     )
-    assert run.returncode == 0, run.stdout[-2000:] + run.stderr[-500:]
+    output = run.stdout + run.stderr
+    assert "no attribute 'script'" not in output, output[-2000:]
+    assert " error" not in output.splitlines()[-1], output[-2000:]  # a collection or setup error
 
 
 @needs_torchmin

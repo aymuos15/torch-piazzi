@@ -1,5 +1,6 @@
 """``jit_script_disabled``: third-party packages that decorate with ``@torch.jit.script`` import on torch 2.16."""
 
+import threading
 import warnings
 
 import pytest
@@ -34,3 +35,28 @@ def test_an_existing_script_is_left_alone():
     with jit_script_disabled("a-package"):  # no warning (they are errors here): nothing was disabled
         assert torch.jit.script is original
     assert torch.jit.script is original
+
+
+def test_imports_in_two_threads_share_the_stand_in(monkeypatch):
+    """A second block opened while the first is open used to see the stand-in already there and do nothing, so the
+    first block's exit removed it under the second: its package's import then failed with AttributeError."""
+    monkeypatch.delattr(torch.jit, "script", raising=False)
+    second_open, first_closed = threading.Event(), threading.Event()
+    seen = {}
+
+    def second():
+        with jit_script_disabled("b"):
+            second_open.set()
+            assert first_closed.wait(timeout=10)
+            seen["inside"] = hasattr(torch.jit, "script")  # after the first block closed
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # the notice is a UserWarning, an error in these tests
+        with jit_script_disabled("a"):
+            thread = threading.Thread(target=second)
+            thread.start()
+            assert second_open.wait(timeout=10)
+        first_closed.set()
+        thread.join(timeout=10)
+    assert seen == {"inside": True}
+    assert not hasattr(torch.jit, "script")  # the last block removed it
