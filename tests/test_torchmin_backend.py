@@ -32,14 +32,28 @@ def test_import_piazzi_does_not_import_torchmin():
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
+TORCHMIN_TESTS = [
+    ("tests/test_benchmark_cli.py::test_torchmin_adapter_passes_the_budget_as_an_option", "not slow"),
+    ("tests/test_nist_benchmark.py::test_no_regression[torchmin cg|Thurber|1]", "slow"),
+]
+
+
+@pytest.mark.parametrize(("node_id", "marker"), TORCHMIN_TESTS)
+def test_the_tests_that_need_torchmin_skip_when_it_is_missing(node_id, marker):
+    """``piazzi.torchmin`` raises a plain ImportError without pytorch-minimize, which ``pytest.importorskip`` does not
+    skip on (it only skips on ModuleNotFoundError): these tests failed in CI's job with only the required dependencies.
+    Run them in their own process with ``torchmin`` blocked: they must skip."""
+    root = Path(__file__).resolve().parent.parent
+    code = (
+        "import sys; sys.modules['torchmin'] = None; import pytest; "
+        f"sys.exit(pytest.main(['-q', '-p', 'no:cacheprovider', '-m', {marker!r}, {node_id!r}]))"
+    )
+    run = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True)
+    assert run.returncode == 0 and "1 skipped" in run.stdout, run.stdout[-2000:] + run.stderr[-500:]
+
+
 @needs_torchmin
-@pytest.mark.parametrize(
-    ("node_id", "marker"),
-    [
-        ("tests/test_benchmark_cli.py::test_torchmin_adapter_passes_the_budget_as_an_option", "not slow"),
-        ("tests/test_nist_benchmark.py::test_no_regression[torchmin cg|Thurber|1]", "slow"),
-    ],
-)
+@pytest.mark.parametrize(("node_id", "marker"), TORCHMIN_TESTS)
 def test_the_tests_that_need_torchmin_run_in_a_fresh_process(node_id, marker):
     """``pytest.importorskip("torchmin")`` imported pytorch-minimize without ``piazzi.torchmin``'s stand-in for
     ``torch.jit.script``, which PyTorch 2.16 removed. That raised AttributeError, which ``importorskip`` does not
