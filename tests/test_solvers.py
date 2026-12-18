@@ -712,3 +712,45 @@ def test_large_gn_ridge_step_is_no_distance_estimate():
     x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
     res = piazzi.least_squares(fun_rosenbrock, x0, method="gn", gn_ridge=1e12, max_iter=20)
     assert not res.converged, res.message
+
+
+# Not fixed (#224): every local test of the end of a run that does not change when the loss is multiplied by a
+# constant shows this point as nearer a minimiser than a float32 zero-residual fit at its noise floor, which must stay
+# converged at any loss scale (test_float32_registration_converges_at_any_loss_scale). A check of the gradient against
+# a loss of unit size fixed it, and turned registrations with a loss 1,000 times larger into failures.
+@pytest.mark.xfail(reason="float32 far start reported as a minimiser: #210, left to #224", strict=False)
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("method", ["lbfgs", "bfgs"])
+def test_float32_far_start_is_not_reported_as_a_minimiser(method, batched):
+    """From (-1200, 1000) float32 cannot follow Rosenbrock's valley: the line search fails at a loss of 1,000 and the
+    loss cannot show any decrease. That is not a minimiser (#210)."""
+    start = torch.tensor([-1200.0, 1000.0])
+    if batched:
+        rows = lambda x: 100 * (x[..., 1] - x[..., 0] ** 2) ** 2 + (1 - x[..., 0]) ** 2  # noqa: E731
+        batch = piazzi.minimize_batched(rows, start[None].clone(), method=method, options={"max_iter": 3000})
+        converged, fun, message = bool(batch.converged[0]), batch.fun[0].item(), batch.message[0]
+    else:
+        res = getattr(piazzi, method)(rosen, start.clone(), max_iter=3000)
+        converged, fun, message = res.converged, res.fun.item(), res.message
+    assert not converged or fun < 1e-3, (message, fun)
+
+
+@pytest.mark.parametrize("method", ["lbfgs", "bfgs"])
+def test_far_start_converges_in_float64(method):
+    """The start of test_float32_far_start_is_not_reported_as_a_minimiser is no problem in float64."""
+    res = getattr(piazzi, method)(rosen, torch.tensor([-1200.0, 1000.0], dtype=torch.float64), max_iter=5000)
+    assert res.converged and res.fun.item() < 1e-12, (res.message, res.fun.item())
+
+
+@pytest.mark.parametrize("scale", [1e3, 1e9])
+@pytest.mark.parametrize("seed", [0, 1, 148])
+def test_float32_registration_converges_at_any_loss_scale(seed, scale):
+    """The rules that end a run at a float32 noise floor must not depend on the units of the loss: a zero-residual
+    registration whose loss is multiplied by a constant still converges (a check of the gradient against a loss of
+    unit size, tried for #210, failed every such run with a loss 1,000 times larger)."""
+    residuals, manifold, T_true = registration(seed, torch.float32)
+    res = piazzi.minimize(
+        lambda T: scale * 0.5 * residuals(T).square().sum(), torch.eye(4), manifold=manifold, options={"max_iter": 2000}
+    )
+    assert res.converged, res.message
+    torch.testing.assert_close(res.x.double(), T_true, atol=1e-3, rtol=1e-3)
